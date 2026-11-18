@@ -545,6 +545,7 @@ void PluginScanner::populate_builtins_locked() {
 
     add_builtin("builtin.basic_synth", "Baccan Multi-Wave Synth", true, false);
     add_builtin("baccan.synth", "Baccan Multi-Wave Synth", true, false);
+    add_builtin("baccan.drums", "Baccan Drum Machine", true, false);
     add_builtin("builtin.delay", "Baccan Delay Pro", false, true);
     add_builtin("baccan.delay", "Baccan Delay Pro", false, true);
     add_builtin("builtin.reverb", "Baccan Reverb Pro", false, true);

@@ -235,3 +235,43 @@ TEST_CASE("Baccan FX Suite (Chorus, 3-Band EQ & Drive, Bus Compressor, Reverb Pr
         }
     }
 }
+
+TEST_CASE("Baccan Drum Machine (baccan.drums) synthesizes all 16 GM pads and 4 kits with 0 RT allocations",
+          "[audio][devices][drums][m9]") {
+    auto drums = create_builtin_device("baccan.drums", false);
+    REQUIRE(drums != nullptr);
+    CHECK(drums->kind() == DeviceKind::Instrument);
+    REQUIRE(drums->param_count() == 20U);
+    REQUIRE(drums->preset_count() == 4U);
+    drums->activate(48000.0, 256);
+
+    std::array<float, 256> out_l{};
+    std::array<float, 256> out_r{};
+    ProcessContext ctx{};
+    ctx.out_l = out_l.data();
+    ctx.out_r = out_r.data();
+    ctx.nframes = 256;
+    ctx.sample_rate = 48000.0;
+
+    // Test all 4 factory kits
+    for (std::uint32_t k = 0; k < drums->preset_count(); ++k) {
+        REQUIRE(drums->load_preset(k));
+        REQUIRE(drums->preset_name(k)[0] != '\0');
+    }
+
+    // Trigger all 16 GM pads (MIDI 36..51) with 0 RT allocations
+    REQUIRE(drums->load_preset(0U));
+    for (std::uint8_t key = 36; key <= 51; ++key) {
+        drums->reset();
+        const NoteEvent ev{NoteEventType::NoteOn, 0, key, 0, 0.9F};
+        ctx.note_events = &ev;
+        ctx.note_event_count = 1;
+        reset_rt_alloc_violations();
+        {
+            const ScopedRtAudioGuard guard;
+            drums->process(ctx);
+        }
+        CHECK(rt_alloc_violations() == 0);
+        CHECK(buffer_rms(out_l.data(), out_l.size()) > 0.005F);
+    }
+}

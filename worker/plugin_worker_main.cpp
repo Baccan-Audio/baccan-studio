@@ -7,6 +7,8 @@
 
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -64,6 +66,33 @@ int run_worker_session(std::string_view shm_name, std::string_view socket_path) 
                 } else {
                     (void)sock.send_line("ERR");
                 }
+            } else if (cmd.starts_with("LOAD_VST3 ")) {
+                const std::string_view rest = cmd.substr(10);
+                const std::size_t sep       = rest.find(' ');
+                const std::string_view bin_path =
+                    (sep != std::string_view::npos) ? rest.substr(0, sep) : rest;
+                const std::string_view cid_hex =
+                    (sep != std::string_view::npos) ? rest.substr(sep + 1) : std::string_view{};
+                if (auto loaded = baccan::plugins::Vst3Host::create(bin_path, cid_hex)) {
+                    loaded->activate(48000.0, 4096U);
+                    device = std::move(loaded);
+                    (void)sock.send_line("OK");
+                } else {
+                    (void)sock.send_line("ERR");
+                }
+            } else if (cmd.starts_with("SET_PARAM ")) {
+                std::uint32_t pid = 0U;
+                float val         = 0.0F;
+                if (std::sscanf(cmd_buf.data() + 10, "%u %f", &pid, &val) == 2 &&
+                    device != nullptr) {
+                    device->set_param_normalized(pid, val);
+                    (void)sock.send_line("OK");
+                } else {
+                    (void)sock.send_line("ERR");
+                }
+            } else if (cmd == "CRASH_TEST") {
+                // Deliberate worker process termination to verify host auto-bypass isolation (M10)
+                std::_Exit(139);
             }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(100));

@@ -2,6 +2,10 @@
 
 #include "audio/devices/basic_synth.hpp"
 #include "audio/devices/builtin_delay.hpp"
+#if __has_include("baccan_drums/drum_machine_dsp.hpp")
+#include "baccan_drums/drum_machine_dsp.hpp"
+#define BACCAN_HAS_DRUMS_DSP 1
+#endif
 #include "baccan_fx/fx_suite_dsp.hpp"
 
 #include <algorithm>
@@ -277,6 +281,11 @@ std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, b
     if (device_id == "baccan.compressor") {
         return std::make_unique<fx::BaccanCompressor>(is_on_aux);
     }
+#ifdef BACCAN_HAS_DRUMS_DSP
+    if (device_id == "baccan.drums") {
+        return std::make_unique<drums::BaccanDrums>();
+    }
+#endif
     return nullptr;
 }
 

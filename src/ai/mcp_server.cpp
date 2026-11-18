@@ -1,7 +1,10 @@
 #include "ai/mcp_server.hpp"
 
+#include "ai/ai_dsp_worker_pool.hpp"
 #include "audio/channel_strip.hpp"
 #include "audio/engine_command.hpp"
+#include "core/paths.hpp"
+#include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
 
 #include <nlohmann/json.hpp>
@@ -664,6 +667,39 @@ json build_resource_mixer_routing(
     };
 }
 
+json build_resource_mixer_analysis(const core::ProjectModel& project,
+                                   const audio::AudioGraph& graph) {
+    auto analysis_entry = [](std::uint32_t track_id, const std::string& name,
+                             const char* kind_str, float gain_db,
+                             const audio::ChannelStrip* strip) -> json {
+        const audio::StripAnalysisSnapshot a =
+            (strip != nullptr) ? strip->analysis_snapshot() : audio::StripAnalysisSnapshot{};
+        return json{
+            {"track_id", track_id},
+            {"name", name},
+            {"kind", kind_str},
+            {"gain_db", gain_db},
+            {"lufs_momentary", a.lufs_momentary},
+            {"true_peak_db", a.true_peak_db},
+            {"band_low_db", a.band_low_db},
+            {"band_mid_db", a.band_mid_db},
+            {"band_high_db", a.band_high_db},
+        };
+    };
+
+    json tracks_arr = json::array();
+    for (const auto& t : project.tracks) {
+        tracks_arr.push_back(analysis_entry(t.track_id, t.name, track_category_label(t.kind),
+                                            t.strip.gain_db, graph.find_strip(t.track_id)));
+    }
+
+    return json{
+        {"tracks", std::move(tracks_arr)},
+        {"master", analysis_entry(0U, "Master", "master", project.master.strip.gain_db,
+                                  graph.master_strip())},
+    };
+}
+
 json build_tools_list() {
     return json{
         {"tools", json::array({
@@ -830,6 +866,46 @@ json build_tools_list() {
                 }},
             },
             {
+                {"name", "ai_audio_to_midi"},
+                {"description",
+                 "Transcribes a pitched Audio Clip into MIDI notes (autocorrelation pitch + RMS onset detection) and creates an undoable MIDI clip on an Instrument track."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"clip_id", {{"type", "integer"}}},
+                        {"target_track_id", {{"type", "integer"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "ai_separate_stems"},
+                {"description",
+                 "Separates an Audio Clip into 3 stems (Bass, Mid/Harmonic, High/Percussive), exports WAV files, and creates 3 undoable Audio tracks/clips."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"clip_id", {{"type", "integer"}}},
+                        {"output_dir", {{"type", "string"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "ai_auto_mix"},
+                {"description",
+                 "Analyzes per-strip LUFS & 3-band spectral telemetry and balances track faders (plus optional baccan.eq3 spectral shaping) via undoable CommandBus mutations."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"target_lufs", {{"type", "number"}}},
+                        {"apply_eq", {{"type", "boolean"}}},
+                    }},
+                }},
+            },
+            {
                 {"name", "command_undo"},
                 {"description", "Undoes the most recent CommandBus mutation."},
                 {"inputSchema", {{"type", "object"}}},
@@ -875,7 +951,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             }},
             {"serverInfo", {
                 {"name", "baccan-studio-mcp"},
-                {"version", "0.1.5-alpha"},
+                {"version", "0.2.0-alpha"},
             }},
         }).dump();
     }
@@ -912,6 +988,11 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     {"name", "Mixer Routing & Meters"},
                     {"mimeType", "application/json"},
                 },
+                {
+                    {"uri", "baccan://mixer/analysis"},
+                    {"name", "Mixer Loudness (LUFS / True Peak) & 3-Band Spectral Analysis"},
+                    {"mimeType", "application/json"},
+                },
             })},
         }).dump();
     }
@@ -924,6 +1005,8 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             payload = build_resource_project_summary(bus_.model(), engine_);
         } else if (uri == "baccan://mixer/routing") {
             payload = build_resource_mixer_routing(bus_.model(), engine_.graph());
+        } else if (uri == "baccan://mixer/analysis") {
+            payload = build_resource_mixer_analysis(bus_.model(), engine_.graph());
         } else if (uri == "baccan://plugins/catalog") {
             payload = build_resource_plugins_catalog();
         } else if (uri.starts_with("baccan://tracks/")) {
@@ -1430,6 +1513,235 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"track_id", track_id},
                 {"lane_id", lane_id},
             }, !ok)).dump();
+        }
+
+        if (tool_name == "ai_audio_to_midi") {
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::uint32_t req_clip_id = args.value("clip_id", 0U);
+            std::uint32_t target_track_id = args.value("target_track_id", 0U);
+
+            const core::TrackModel* src_track = bus_.model().find_track(track_id);
+            const core::ClipModel* src_clip = nullptr;
+            if (src_track != nullptr) {
+                for (const auto& c : src_track->clips) {
+                    if (c.kind != core::ClipKind::Audio) {
+                        continue;
+                    }
+                    if (req_clip_id == 0U || c.clip_id == req_clip_id) {
+                        src_clip = &c;
+                        break;
+                    }
+                }
+            }
+            if (src_clip == nullptr) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "Source track not found or has no audio clips"},
+                }, true)).dump();
+            }
+
+            std::shared_ptr<const core::AudioClipBuffer> buf = src_clip->audio_buffer;
+            if (buf == nullptr && !src_clip->audio_path.empty()) {
+                buf = core::load_wav_file(src_clip->audio_path);
+            }
+            if (buf == nullptr || buf->frame_count() == 0U) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "Audio clip buffer is empty or unreadable"},
+                }, true)).dump();
+            }
+
+            const std::string clip_name = src_clip->name;
+            const double start_beat = src_clip->start_beat;
+            const double dur_beats = std::max(1.0, src_clip->length_beats);
+            const double bpm = bus_.model().transport.bpm;
+            auto notes = AiDspWorkerPool::analyze_audio_to_midi(*buf, bpm);
+
+            if (target_track_id == 0U || bus_.model().find_track(target_track_id) == nullptr) {
+                target_track_id = bus_.create_track(core::TrackCategory::Instrument,
+                                                    clip_name + " MIDI", 0x5A9BD4FFU,
+                                                    "baccan.synth");
+            }
+
+            const std::uint32_t midi_clip_id = bus_.create_midi_clip(
+                target_track_id, clip_name + " Transcribed", start_beat, dur_beats, notes);
+
+            json notes_arr = json::array();
+            for (const auto& n : notes) {
+                notes_arr.push_back({
+                    {"start_beat", n.start_beat},
+                    {"length_beats", n.length_beats},
+                    {"pitch", n.pitch},
+                    {"velocity", n.velocity},
+                });
+            }
+
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", midi_clip_id != 0U},
+                {"source_track_id", track_id},
+                {"target_track_id", target_track_id},
+                {"clip_id", midi_clip_id},
+                {"note_count", notes.size()},
+                {"notes", std::move(notes_arr)},
+            }, midi_clip_id == 0U)).dump();
+        }
+
+        if (tool_name == "ai_separate_stems") {
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::uint32_t req_clip_id = args.value("clip_id", 0U);
+            const std::string out_dir_str = args.value("output_dir", std::string{});
+
+            const core::TrackModel* src_track = bus_.model().find_track(track_id);
+            const core::ClipModel* src_clip = nullptr;
+            if (src_track != nullptr) {
+                for (const auto& c : src_track->clips) {
+                    if (c.kind != core::ClipKind::Audio) {
+                        continue;
+                    }
+                    if (req_clip_id == 0U || c.clip_id == req_clip_id) {
+                        src_clip = &c;
+                        break;
+                    }
+                }
+            }
+            if (src_clip == nullptr) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "Source track not found or has no audio clips"},
+                }, true)).dump();
+            }
+
+            std::shared_ptr<const core::AudioClipBuffer> buf = src_clip->audio_buffer;
+            if (buf == nullptr && !src_clip->audio_path.empty()) {
+                buf = core::load_wav_file(src_clip->audio_path);
+            }
+            if (buf == nullptr || buf->frame_count() == 0U) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "Audio clip buffer is empty or unreadable"},
+                }, true)).dump();
+            }
+
+            const std::string base_name = src_clip->name;
+            const double start_beat = src_clip->start_beat;
+            const double dur_beats = std::max(0.25, src_clip->length_beats);
+            const StemSeparationResult separated = AiDspWorkerPool::separate_audio_stems(*buf);
+
+            const std::filesystem::path stems_dir =
+                out_dir_str.empty() ? (core::config_dir() / "stems")
+                                    : std::filesystem::path(out_dir_str);
+            std::error_code ec;
+            std::filesystem::create_directories(stems_dir, ec);
+
+            struct StemSpec {
+                const char* suffix;
+                std::uint32_t color;
+                std::shared_ptr<core::AudioClipBuffer> buffer;
+            };
+            const std::array<StemSpec, 3> specs{{
+                {"Bass", 0xD4783DFFU, separated.bass},
+                {"Mid", 0x5A9BD4FFU, separated.mid_harmonic},
+                {"High", 0x62C370FFU, separated.high_percussive},
+            }};
+
+            json stems_arr = json::array();
+            for (const auto& spec : specs) {
+                if (spec.buffer == nullptr) {
+                    continue;
+                }
+                const std::string stem_title = base_name + " [" + spec.suffix + "]";
+                const std::filesystem::path wav_path =
+                    stems_dir / (std::string("stem_") + spec.suffix + ".wav");
+                (void)core::write_wav_file(wav_path, spec.buffer->samples_l.data(),
+                                           spec.buffer->samples_r.data(),
+                                           spec.buffer->frame_count(), spec.buffer->sample_rate);
+                const std::uint32_t stem_tid =
+                    bus_.create_track(core::TrackCategory::Audio, stem_title, spec.color);
+                const std::uint32_t stem_cid = bus_.create_audio_clip(
+                    stem_tid, stem_title, start_beat, dur_beats, wav_path.string(), spec.buffer);
+                stems_arr.push_back({
+                    {"stem", spec.suffix},
+                    {"track_id", stem_tid},
+                    {"clip_id", stem_cid},
+                    {"wav_path", wav_path.string()},
+                });
+            }
+
+            const bool is_empty = stems_arr.empty();
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", !is_empty},
+                {"source_track_id", track_id},
+                {"stems", std::move(stems_arr)},
+            }, is_empty)).dump();
+        }
+
+        if (tool_name == "ai_auto_mix") {
+            const float target_lufs = args.value("target_lufs", -14.0F);
+            const bool apply_eq = args.value("apply_eq", true);
+
+            const AutoMixPlan plan =
+                AiDspWorkerPool::compute_auto_mix_plan(bus_.model(), engine_.graph(),
+                                                       target_lufs, apply_eq);
+
+            json adj_arr = json::array();
+            for (const auto& adj : plan.adjustments) {
+                (void)bus_.set_strip_gain_db(adj.track_id, adj.new_gain_db);
+
+                bool eq_applied = false;
+                if (apply_eq && adj.apply_eq) {
+                    const core::TrackModel* trk = bus_.model().find_track(adj.track_id);
+                    if (trk != nullptr) {
+                        int eq_slot = -1;
+                        for (int s = 0; s < 4; ++s) {
+                            const auto& slot = trk->inserts[static_cast<std::size_t>(s)];
+                            if (slot.has_value() && slot->plugin_id == "baccan.eq3") {
+                                eq_slot = s;
+                                break;
+                            }
+                        }
+                        if (eq_slot < 0) {
+                            for (int s = 0; s < 4; ++s) {
+                                if (!trk->inserts[static_cast<std::size_t>(s)].has_value()) {
+                                    eq_slot = s;
+                                    break;
+                                }
+                            }
+                            if (eq_slot >= 0) {
+                                (void)bus_.load_device(adj.track_id, eq_slot, "baccan.eq3");
+                            }
+                        }
+                        if (eq_slot >= 0) {
+                            const std::vector<std::pair<std::uint32_t, float>> eq_params{
+                                {0U, adj.eq_low_norm},
+                                {1U, adj.eq_mid_norm},
+                                {2U, adj.eq_high_norm},
+                            };
+                            (void)bus_.set_device_params_batch(adj.track_id, eq_slot, eq_params);
+                            for (const auto& [pid, val] : eq_params) {
+                                engine_.submit_command(audio::EngineCommand::make_device_param(
+                                    adj.track_id, static_cast<std::int8_t>(eq_slot), pid, val));
+                            }
+                            eq_applied = true;
+                        }
+                    }
+                }
+
+                adj_arr.push_back({
+                    {"track_id", adj.track_id},
+                    {"name", adj.track_name},
+                    {"measured_lufs", adj.measured_lufs},
+                    {"old_gain_db", adj.old_gain_db},
+                    {"new_gain_db", adj.new_gain_db},
+                    {"eq_applied", eq_applied},
+                });
+            }
+
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", true},
+                {"target_lufs", plan.target_lufs},
+                {"adjusted_tracks", adj_arr.size()},
+                {"adjustments", std::move(adj_arr)},
+            })).dump();
         }
 
         if (tool_name == "command_undo") {

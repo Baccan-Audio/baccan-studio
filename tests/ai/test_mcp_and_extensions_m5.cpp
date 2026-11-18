@@ -225,7 +225,22 @@ TEST_CASE("McpServer exposes full First-Party Plugin Catalog and controls Baccan
     CHECK(set_chorus_resp["result"]["structuredContent"]["ok"].get<bool>());
     CHECK(set_chorus_resp["result"]["structuredContent"]["display"] == "95 %");
 
-    // 5. Undo the Chorus parameter edit, Chorus load, Synth batch edit, and Synth preset load
+    // 5. Load Baccan Drum Machine (baccan.drums) on Track 2, load kit "Punchy 909 Club", tweak kick_pitch
+    const auto load_drums_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"plugin_load","arguments":{"track_id":2,"slot_role":"instrument","plugin_id":"baccan.drums"}}})"));
+    CHECK(load_drums_resp["result"]["structuredContent"]["ok"].get<bool>());
+    const auto kit_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"plugin_load_preset","arguments":{"track_id":2,"slot_role":"instrument","preset_name":"Punchy 909 Club"}}})"));
+    CHECK(kit_resp["result"]["structuredContent"]["ok"].get<bool>());
+    CHECK(kit_resp["result"]["structuredContent"]["preset_name"] == "Punchy 909 Club");
+    const auto kick_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"plugin_set_param","arguments":{"track_id":2,"slot_role":"instrument","param_name":"kick_pitch","normalized_value":0.6}}})"));
+    CHECK(kick_resp["result"]["structuredContent"]["ok"].get<bool>());
+
+    // 6. Undo all edits cleanly via CommandBus
+    REQUIRE(bus.undo());
+    REQUIRE(bus.undo());
+    REQUIRE(bus.undo());
     REQUIRE(bus.undo());
     REQUIRE(bus.undo());
     REQUIRE(bus.undo());

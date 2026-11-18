@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-studio
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Open-source Linux DAW"
-    HOMEPAGE_URL "https://github.com/daino-selvatico/baccan-studio"
+    HOMEPAGE_URL "https://github.com/Baccan-Audio/baccan-studio"
     LANGUAGES C CXX)
 
 set(BACCAN_VERSION_SUFFIX "alpha" CACHE STRING "Pre-release suffix appended to the version")
@@ -51,6 +51,7 @@ target_include_directories(baccan_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/baccan-synth/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/baccan-fx/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/baccan-drums/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json PRIVATE baccan::warnings)
@@ -61,6 +62,7 @@ target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json PRIVATE ba
 # --------------------------------------------------------------------------------------------
 set(BACCAN_AUDIO_RT_SOURCES
     src/audio/rt_alloc_guard.cpp
+    src/audio/rt_thread_pool.cpp
     src/audio/transport.cpp
     src/audio/graveyard.cpp
     src/audio/channel_strip.cpp
@@ -75,9 +77,11 @@ set(BACCAN_AUDIO_RT_SOURCES
 )
 add_library(baccan_audio STATIC
     ${BACCAN_AUDIO_RT_SOURCES}
+    src/plugins/sandbox_host.cpp
     src/plugins/vst3_host.cpp
     src/plugins/plugin_scanner.cpp
     src/ai/mcp_server.cpp
+    src/ai/ai_dsp_worker_pool.cpp
     src/extensions/extension_manager.cpp
 )
 target_compile_options(baccan_audio PRIVATE -fno-rtti)
@@ -127,6 +131,7 @@ set_target_properties(hello_baccan_ext PROPERTIES
 
 add_subdirectory(plugins/baccan-synth)
 add_subdirectory(plugins/baccan-fx)
+add_subdirectory(plugins/baccan-drums)
 
 install(TARGETS baccan-studio baccan-plugin-worker RUNTIME DESTINATION bin)
 install(FILES include/baccan_sdk/baccan_extension_api.h DESTINATION include/baccan_sdk)

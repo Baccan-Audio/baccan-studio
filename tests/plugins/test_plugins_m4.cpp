@@ -5,6 +5,7 @@
 #include "plugins/clap_host.hpp"
 #include "plugins/plugin_event_loop.hpp"
 #include "plugins/plugin_scanner.hpp"
+#include "plugins/sandbox_host.hpp"
 #include "plugins/sandbox_ipc.hpp"
 #include "plugins/vst3_host.hpp"
 
@@ -409,4 +410,66 @@ TEST_CASE("SandboxShmChannel and SandboxControlSocket process audio and auto-byp
     CHECK(host_shm.bypassed_on_timeout());
     CHECK(left[0] == Catch::Approx(0.25F));
     CHECK(right[0] == Catch::Approx(-0.25F));
+}
+
+TEST_CASE("SandboxedPluginHost runs CLAP plugin out-of-process and auto-bypasses cleanly on worker crash",
+          "[plugins][sandbox][m10]") {
+    const auto clap_path = test_plugins_dir() / "test_synth.clap";
+    REQUIRE(std::filesystem::exists(clap_path));
+    REQUIRE(std::filesystem::exists(test_worker_exe()));
+
+    auto host = baccan::plugins::SandboxedPluginHost::create(
+        test_worker_exe(),
+        baccan::plugins::PluginFormat::Clap,
+        clap_path.string(),
+        "org.baccan.test.clap_synth",
+        baccan::audio::DeviceKind::Instrument);
+    REQUIRE(host != nullptr);
+    CHECK(host->ping_worker());
+    CHECK(!host->is_worker_crashed());
+
+    std::array<float, 128> out_l{};
+    std::array<float, 128> out_r{};
+    baccan::audio::NoteEvent ev{};
+    ev.type     = baccan::audio::NoteEventType::NoteOn;
+    ev.key      = 60;
+    ev.velocity = 0.9F;
+
+    baccan::audio::ProcessContext ctx{};
+    ctx.out_l            = out_l.data();
+    ctx.out_r            = out_r.data();
+    ctx.nframes          = 128U;
+    ctx.sample_rate      = 48000.0;
+    ctx.note_events      = &ev;
+    ctx.note_event_count = 1U;
+
+    baccan::audio::reset_rt_alloc_violations();
+    {
+        const baccan::audio::ScopedRtAudioGuard rt_guard;
+        host->process(ctx);
+    }
+    CHECK(baccan::audio::rt_alloc_violations() == 0U);
+    CHECK(!host->is_worker_crashed());
+    CHECK(rms_energy(out_l.data(), out_l.size()) > 0.05F);
+
+    // Deliberately crash the isolated worker process and verify host survives with dry bypass
+    host->trigger_worker_crash_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    std::array<float, 128> dry_in{};
+    dry_in.fill(0.35F);
+    ctx.in_l             = dry_in.data();
+    ctx.in_r             = dry_in.data();
+    ctx.note_events      = nullptr;
+    ctx.note_event_count = 0U;
+
+    baccan::audio::reset_rt_alloc_violations();
+    {
+        const baccan::audio::ScopedRtAudioGuard rt_guard;
+        host->process(ctx);
+    }
+    CHECK(baccan::audio::rt_alloc_violations() == 0U);
+    CHECK(host->is_worker_crashed());
+    CHECK(out_l[0] == Catch::Approx(0.35F));
+    CHECK(out_r[0] == Catch::Approx(0.35F));
 }

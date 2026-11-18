@@ -3,6 +3,7 @@
 #include "audio/channel_strip.hpp"
 #include "audio/engine_command.hpp"
 #include "audio/graveyard.hpp"
+#include "audio/rt_thread_pool.hpp"
 #include "audio/transport.hpp"
 #include "core/project_model.hpp"
 
@@ -165,6 +166,10 @@ public:
 
     [[nodiscard]] const GraphPlan* active_plan_rt() const noexcept { return active_plan_; }
 
+    /// Non-RT: enables or disables lock-free multi-core Stage 1 execution (M10).
+    void set_multicore_enabled(bool enabled, std::size_t worker_count = 2U);
+    [[nodiscard]] bool is_multicore_enabled() const noexcept { return rt_pool_.is_running(); }
+
 private:
     [[nodiscard]] ChannelStrip* find_strip_rt(std::uint32_t track_id) const noexcept;
     GraphPlan* compile_plan();
@@ -181,6 +186,8 @@ private:
     std::vector<TrackSchedule> staged_schedules_;
     std::vector<ScheduledAutomationLane> staged_automation_lanes_;
     std::vector<GarbageItem> pending_retire_;
+
+    RtThreadPool rt_pool_;
 
     GraphPlan* active_plan_ = nullptr;
     std::atomic<GraphPlan*> pending_plan_{nullptr};

@@ -60,6 +60,7 @@ add_executable(baccan_tests
     audio/test_automation_m6.cpp
     plugins/test_plugins_m4.cpp
     ai/test_mcp_and_extensions_m5.cpp
+    ai/test_ai_layer2_m11.cpp
 )
 target_compile_definitions(baccan_tests PRIVATE
     BACCAN_TEST_PLUGINS_DIR="${BACCAN_TEST_PLUGINS_OUTPUT_DIR}"

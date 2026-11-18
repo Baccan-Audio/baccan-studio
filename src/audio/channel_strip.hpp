@@ -128,7 +128,15 @@ public:
     [[nodiscard]] const float* post_fader_r() const noexcept { return post_fader_r_.data(); }
 
     [[nodiscard]] MeterSnapshot meter_snapshot() const noexcept { return meter_.snapshot(); }
-    void reset_meter() noexcept { meter_.reset(); }
+    [[nodiscard]] StripAnalysisSnapshot analysis_snapshot() const noexcept {
+        return analyzer_.snapshot();
+    }
+    void reset_meter() noexcept {
+        meter_.reset();
+        analyzer_.reset();
+        band_lp_low_ = 0.0F;
+        band_lp_mid_ = 0.0F;
+    }
 
     /// Converts dB to linear amplitude (`<= kMinGainDb` yields 0.0F).
     [[nodiscard]] static float db_to_linear(float db) noexcept;
@@ -166,6 +174,11 @@ private:
     std::vector<float> post_fader_r_;
 
     AtomicMeter meter_;
+    AtomicStripAnalyzer analyzer_;
+    float band_lp_low_ = 0.0F;
+    float band_lp_mid_ = 0.0F;
+    float band_coeff_low_ = 0.032F;
+    float band_coeff_mid_ = 0.408F;
 };
 
 } // namespace baccan::audio

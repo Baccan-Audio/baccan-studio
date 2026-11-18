@@ -1,10 +1,10 @@
-# Roadmap — Baccan Studio v0.1.0-alpha
+# Roadmap — Baccan Studio v0.2.0-alpha
 
 > **Living document.** Update it in every PR that completes (or changes) an item.
-> Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/daino-selvatico/baccan-studio/milestones).
+> Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-19 · **Current milestone:** M9 — `baccan-drums` First-Party Drum Machine & Sampler (`v0.2.0-alpha`)
+**Last updated:** 2026-11-19 · **Current milestone:** **`v0.2.0-alpha` released!** (M0–M11 complete)
 
 ## Legend
 
@@ -49,10 +49,10 @@ flowchart LR
 | M6 — Automation Lanes (Timeline, RT Evaluation, MCP/CLI) | `v0.2.0-alpha.1` | 🟢 done |
 | M7 — Integrated Browser Panel (Samples, Presets, Plugins + Audio Preview) | `v0.2.0-alpha.2` | 🟢 done |
 | M8 — Live Audio Recording (PipeWire/JACK Inputs + Arm/Rec) | `v0.2.0-alpha.3` | 🟢 done |
-| M9 — `baccan-drums` First-Party Drum Machine & Sampler (`@Baccan-Audio`) | `v0.2.0-alpha.4` | 🟡 in progress |
-| M10 — Real Out-of-Process Plugin Sandboxing & Multi-core Stage 1 | `v0.2.0-alpha.5` | ⬜ todo |
-| M11 — AI Layer 2 (`AiDspWorkerPool`: LUFS/FFT Smart Mix, Audio-to-MIDI, Stems) | `v0.2.0-alpha.6` | ⬜ todo |
-| **v0.2.0-alpha release** | `v0.2.0-alpha` | ⬜ todo |
+| M9 — `baccan-drums` First-Party Drum Machine & Sampler (`@Baccan-Audio`) | `v0.2.0-alpha.4` | 🟢 done |
+| M10 — Real Out-of-Process Plugin Sandboxing & Multi-core Stage 1 | `v0.2.0-alpha.5` | 🟢 done |
+| M11 — AI Layer 2 (`AiDspWorkerPool`: LUFS/FFT Smart Mix, Audio-to-MIDI, Stems) | `v0.2.0-alpha.6` | 🟢 done |
+| **v0.2.0-alpha release** | `v0.2.0-alpha` | 🟢 released |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -290,13 +290,13 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 **Goal:** 16-pad first-party Drum Machine & WAV Sampler (`Baccan-Audio/baccan-drums` submodule + `baccan-drums.clap`) with built-in analog drum synthesis (Kick, Snare, Closed/Open Hat, Clap, Toms, Rim, Perc) + per-pad WAV sample loading, pitch, decay, pan, level, and 100 % MCP/CLI control (AGENTS.md Invariant #7).
 
-- [ ] `plugins/baccan-drums` submodule repository under `Baccan-Audio/baccan-drums` + standalone `baccan-drums.clap`
-- [ ] 16-pad polyphonic drum engine (GM MIDI notes 36–51) with built-in drum synthesis & optional WAV sample slot per pad + factory kits/presets
-- [ ] Full `baccan://plugins/catalog` + MCP & `baccan_ctl.py` control over all pad parameters and kits
+- [x] `plugins/baccan-drums` submodule repository under `Baccan-Audio/baccan-drums` + standalone `baccan-drums.clap`
+- [x] 16-pad polyphonic drum engine (GM MIDI notes 36–51) with built-in drum synthesis & optional WAV sample slot per pad + factory kits/presets
+- [x] Full `baccan://plugins/catalog` + MCP & `baccan_ctl.py` control over all pad parameters and kits
 
 ### Acceptance — M9
 
-- [ ] `baccan.drums` synthesizes all 16 drum pads with 0 RT allocations, ships with ≥ 4 factory kits, and passes full MCP/CLI parameter & preset tests
+- [x] `baccan.drums` synthesizes all 16 drum pads with 0 RT allocations, ships with ≥ 4 factory kits, and passes full MCP/CLI parameter & preset tests
 
 ---
 
@@ -304,13 +304,13 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 **Goal:** real crash-isolated out-of-process execution for CLAP/VST3/yabridge plugins via `baccan-plugin-worker` + lock-free multi-core Stage 1 audio graph execution.
 
-- [ ] `SandboxedPluginHost` (`AudioDevice` wrapper) driving `baccan-plugin-worker` over `shm_open` + atomic/futex wakeup with automatic dry bypass and crash recovery
-- [ ] Lock-free `RtThreadPool` executing Stage 1 Source Tracks in parallel with 0 RT allocations
+- [x] `SandboxedPluginHost` (`AudioDevice` wrapper) driving `baccan-plugin-worker` over `shm_open` + atomic/futex wakeup with automatic dry bypass and crash recovery
+- [x] Lock-free `RtThreadPool` executing Stage 1 Source Tracks in parallel with 0 RT allocations
 
 ### Acceptance — M10
 
-- [ ] A plugin crashing during `process()` inside the worker is auto-bypassed without crashing or stalling `baccan-studio`
-- [ ] Multi-core Stage 1 renders identically to single-threaded Stage 1 with 0 RT allocations
+- [x] A plugin crashing during `process()` inside the worker is auto-bypassed without crashing or stalling `baccan-studio`
+- [x] Multi-core Stage 1 renders identically to single-threaded Stage 1 with 0 RT allocations
 
 ---
 
@@ -318,14 +318,14 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 **Goal:** `AiDspWorkerPool` for asynchronous audio analysis and music intelligence, plus LUFS/spectral telemetry exposed to AI agents via MCP for autonomous smart mixing.
 
-- [ ] Real-time loudness (LUFS / True Peak) & 3-band spectral energy analyzer per strip exposed via `baccan://mixer/analysis`
-- [ ] `AiDspWorkerPool` asynchronous background job queue with progress reporting
-- [ ] Built-in DSP **Audio-to-MIDI** (pitch/onset detection) and **Stem Separation** (harmonic/percussive + mid/side/band separation + ONNX hook) callable from UI, MCP (`ai_audio_to_midi`, `ai_separate_stems`, `ai_auto_mix`), and CLI
+- [x] Real-time loudness (LUFS / True Peak) & 3-band spectral energy analyzer per strip exposed via `baccan://mixer/analysis`
+- [x] `AiDspWorkerPool` asynchronous background job queue with progress reporting
+- [x] Built-in DSP **Audio-to-MIDI** (pitch/onset detection) and **Stem Separation** (harmonic/percussive + mid/side/band separation + ONNX hook) callable from UI, MCP (`ai_audio_to_midi`, `ai_separate_stems`, `ai_auto_mix`), and CLI
 
 ### Acceptance — M11
 
-- [ ] AI agents can read `baccan://mixer/analysis` and autonomously balance a multi-track mix using `baccan.eq3`, `baccan.compressor`, and channel strips via `CommandBus`
-- [ ] `ai_audio_to_midi` transcribes a pitched audio clip into a MIDI clip on an Instrument track (undoable)
+- [x] AI agents can read `baccan://mixer/analysis` and autonomously balance a multi-track mix using `baccan.eq3`, `baccan.compressor`, and channel strips via `CommandBus`
+- [x] `ai_audio_to_midi` transcribes a pitched audio clip into a MIDI clip on an Instrument track (undoable)
 
 ---
 

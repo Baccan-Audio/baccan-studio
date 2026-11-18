@@ -7,6 +7,47 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.2.0-alpha] - 2026-11-19
+
+First **v0.2.0-alpha** milestone release consolidating **M5.5 → M11** under the **Baccan Audio** (`@Baccan-Audio`) organization:
+
+- **First-Party Plugin Suite (Git submodules + standalone CLAP 1.2.2 bundles, 100 % AI/MCP & CLI controllable):**
+  - `baccan-synth` (27-param dual-oscillator multi-wave unison polysynth, 8 presets)
+  - `baccan-fx` (5-effect suite: Reverb Pro, Delay Pro, Stereo Chorus, 3-Band EQ & Drive, Bus Compressor & Limiter)
+  - `baccan-drums` (16-pad GM MIDI drum machine & WAV sampler, 20 params, 4 factory kits)
+- **Production DAW Workflow:** Real-time Automation Lanes (M6), Integrated Browser Panel with zero-alloc WAV audition & drag-and-drop (M7), and Live Stereo Audio Recording from PipeWire/JACK with Arm/Rec & undoable WAV commit (M8).
+- **Engine Resilience & Parallelism:** Crash-isolated out-of-process `SandboxedPluginHost` (`baccan-plugin-worker`) and lock-free multi-core Stage 1 `RtThreadPool` in `AudioGraph` (M10).
+- **AI Layer 2 & Smart Mixing:** Per-strip LUFS / True Peak / 3-band spectral telemetry (`baccan://mixer/analysis`), `AiDspWorkerPool` (Audio-to-MIDI, 3-Stem Separation, Smart Auto-Mix), full MCP & `tools/baccan_ctl.py` CLI integration (M11).
+
+## [0.2.0-alpha.6] - 2026-11-19
+
+### Added
+
+- **M11 — AI Layer 2 & Smart Mixing (`AiDspWorkerPool` + Spectral/LUFS Telemetry):**
+  - Lock-free per-strip loudness (momentary LUFS, True Peak dB) and 3-band spectral energy (`< 250 Hz`, `250–4000 Hz`, `> 4000 Hz`) analyzer in `ChannelStrip` (`AtomicStripAnalyzer`, 0 RT allocations), exposed via MCP resource `baccan://mixer/analysis`.
+  - `AiDspWorkerPool` (`src/ai/ai_dsp_worker_pool.*`): background asynchronous job queue (`submit_job`, `job_status`, `wait_for_job`) plus pure-C++ DSP engines for **Audio-to-MIDI** (YIN pitch + RMS onset detection), **3-Stem Separation** (Bass, Mid/Harmonic, High/Percussive with clean reconstruction), and **Smart Auto-Mix** (LUFS balancing + spectral `baccan.eq3` shaping).
+  - MCP tools `ai_audio_to_midi`, `ai_separate_stems`, and `ai_auto_mix` (all mutations routed through `CommandBus` with full Undo/Redo) and matching CLI commands (`analyze`, `audio-to-midi`, `separate-stems`, `auto-mix`) in `tools/baccan_ctl.py`.
+  - Automated Catch2 test suite in `tests/ai/test_ai_layer2_m11.cpp` verifying 0-allocation RT spectral metering, pitched Audio-to-MIDI transcription, 3-stem WAV separation, and undoable Auto-Mix.
+
+## [0.2.0-alpha.5] - 2026-11-19
+
+### Added
+
+- **M10 — Out-of-Process Plugin Sandboxing & Multi-core Stage 1:**
+  - `SandboxedPluginHost` (`src/plugins/sandbox_host.*`): crash-isolated `AudioDevice` wrapper spawning `baccan-plugin-worker` over `SandboxShmChannel` + `SandboxControlSocket` (`LOAD_CLAP`, `LOAD_VST3`, `SET_PARAM`, `PING`, `SHUTDOWN`), automatically dry-bypassing with 0 RT allocations if a hosted plugin crashes or times out.
+  - Lock-free `RtThreadPool` (`src/audio/rt_thread_pool.*`) with even/odd atomic generation fencing (TSan/ASan/UBSan clean, 0 RT allocations) wired into `AudioGraph::process_rt()` Stage 1 (`AudioGraph::set_multicore_enabled(bool, worker_count)`), producing bit-identical output to single-threaded execution.
+  - Automated crash-isolation and multi-core bit-identity tests in `tests/plugins/test_plugins_m4.cpp` and `tests/audio/test_audio_graph.cpp` (47/47 Catch2 tests passing across GCC Debug/Release and Clang 21).
+
+## [0.2.0-alpha.4] - 2026-11-19
+
+### Added
+
+- **M9 — `baccan-drums` First-Party 16-Pad Drum Machine & Sampler (`Baccan-Audio/baccan-drums` submodule + `baccan-drums.clap`):**
+  - 16-pad polyphonic drum synthesizer and optional per-pad WAV sampler (`baccan.drums`) mapped to GM MIDI notes 36–51 (Kick, Rimshot, Analog Snare, Hand Clap, Electric Snare, Low/Mid/High Toms, Closed/Pedal/Open Hi-Hat with closed-hat choke, Crash, Ride, Cowbell, Conga, Shaker) with 0 RT heap allocations.
+  - 20 self-describing parameters across 5 groups (`KICK`, `SNARE & CLAP`, `HATS & CYMBALS`, `TOMS & PERC`, `MASTER`) and 4 factory kits (*Classic 808 Analog*, *Punchy 909 Club*, *Lo-Fi Dusty Kit*, *Industrial Crunch*).
+  - Standalone CLAP 1.2.2 bundle `baccan-drums.clap` built from the `Baccan-Audio/baccan-drums` Git submodule (`plugins/baccan-drums`).
+  - 100 % AI/MCP & CLI inspectability and control (`baccan://plugins/catalog`, `plugin_load_preset`, `plugin_set_param` by slug e.g. `"kick_pitch"`, `tools/baccan_ctl.py`) and BrowserPanel preset integration (45/45 Catch2 tests passing across GCC and Clang 21).
+
 ## [0.2.0-alpha.3] - 2026-11-19
 
 ### Added

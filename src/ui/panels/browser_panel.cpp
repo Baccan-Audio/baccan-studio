@@ -16,8 +16,9 @@ namespace baccan::ui {
 
 namespace {
 
-constexpr std::array<std::string_view, 6> kFirstPartyPresetPlugins{
+constexpr std::array<std::string_view, 7> kFirstPartyPresetPlugins{
     "baccan.synth",
+    "baccan.drums",
     "baccan.reverb",
     "baccan.delay",
     "baccan.chorus",

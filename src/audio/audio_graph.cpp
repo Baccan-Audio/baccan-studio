@@ -891,6 +891,14 @@ void AudioGraph::schedule_timeline_rt(const Transport& transport, std::uint32_t 
     expected_sample_pos_rt_ = s0 + nframes;
 }
 
+void AudioGraph::set_multicore_enabled(bool enabled, std::size_t worker_count) {
+    if (enabled) {
+        rt_pool_.start(worker_count);
+    } else {
+        rt_pool_.stop();
+    }
+}
+
 void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, double sample_rate,
                             double bpm, Graveyard& graveyard) noexcept {
     swap_pending_plan_rt(graveyard);
@@ -919,16 +927,38 @@ void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, d
     }
     plan.master->clear_buffers(nframes);
 
-    // ---- Stage 1: Source Tracks (SPEC GR-1) ---------------------------------------------------
-    for (ChannelStrip* src : plan.sources) {
+    // ---- Stage 1: Source Tracks (SPEC GR-1, lock-free multi-core when enabled, M10) -----------
+    struct Stage1Context {
+        ChannelStrip* const* sources;
+        std::uint32_t nframes;
+        double sample_rate;
+        double bpm;
+        bool any_solo;
+    };
+    Stage1Context s1_ctx{plan.sources.data(), nframes, sample_rate, bpm, any_solo};
+
+    auto stage1_task = [](std::size_t idx, void* user_data) noexcept {
+        const auto* c = static_cast<const Stage1Context*>(user_data);
+        ChannelStrip* src = c->sources[idx];
         if (src->kind() == TrackKind::Instrument && src->instrument() == nullptr) {
-            src->clear_buffers(nframes);
+            src->clear_buffers(c->nframes);
         }
-        src->process_pre_fader(nframes, sample_rate, bpm);
+        src->process_pre_fader(c->nframes, c->sample_rate, c->bpm);
+        const bool audible = !src->is_muted() && (!c->any_solo || src->is_soloed());
+        src->process_post_fader(c->nframes, audible);
+    };
 
+    if (rt_pool_.is_running() && plan.sources.size() >= 2U) {
+        rt_pool_.parallel_for_rt(plan.sources.size(), stage1_task, &s1_ctx);
+    } else {
+        for (std::size_t i = 0; i < plan.sources.size(); ++i) {
+            stage1_task(i, &s1_ctx);
+        }
+    }
+
+    // Deterministic sequential accumulation into Master bus (bit-identical to single-core)
+    for (const ChannelStrip* src : plan.sources) {
         const bool audible = !src->is_muted() && (!any_solo || src->is_soloed());
-        src->process_post_fader(nframes, audible);
-
         if (audible) {
             plan.master->accumulate_input(src->post_fader_l(), src->post_fader_r(), nframes, 1.0F);
         }

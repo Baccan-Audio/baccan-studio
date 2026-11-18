@@ -42,6 +42,14 @@ void ChannelStrip::prepare(double sample_rate, std::uint32_t max_frames) {
     gain_smoother_.reset(db_to_linear(gain_db_.load(std::memory_order_relaxed)));
     pan_smoother_.reset(pan_.load(std::memory_order_relaxed));
 
+    const double two_pi = 2.0 * std::numbers::pi;
+    band_coeff_low_ = static_cast<float>(
+        std::clamp(1.0 - std::exp(-two_pi * 250.0 / sample_rate_), 0.0001, 0.999));
+    band_coeff_mid_ = static_cast<float>(
+        std::clamp(1.0 - std::exp(-two_pi * 4000.0 / sample_rate_), 0.0001, 0.999));
+    band_lp_low_ = 0.0F;
+    band_lp_mid_ = 0.0F;
+
     if (instrument_ != nullptr) {
         instrument_->activate(sample_rate_, max_frames_);
     }
@@ -183,6 +191,9 @@ void ChannelStrip::process_post_fader(std::uint32_t nframes, bool audible) noexc
     float peak_r = 0.0F;
     float sum_sq_l = 0.0F;
     float sum_sq_r = 0.0F;
+    float sum_sq_low = 0.0F;
+    float sum_sq_mid = 0.0F;
+    float sum_sq_high = 0.0F;
 
     for (std::uint32_t i = 0; i < count; ++i) {
         const float g = gain_smoother_.next();
@@ -206,12 +217,40 @@ void ChannelStrip::process_post_fader(std::uint32_t nframes, bool audible) noexc
         }
         sum_sq_l += out_l * out_l;
         sum_sq_r += out_r * out_r;
+
+        // 3-band 1-pole spectral splitter on mono sum (<250 Hz, 250..4000 Hz, >4000 Hz)
+        const float mono = 0.5F * (out_l + out_r);
+        band_lp_low_ += band_coeff_low_ * (mono - band_lp_low_);
+        band_lp_mid_ += band_coeff_mid_ * (mono - band_lp_mid_);
+        const float b_low = band_lp_low_;
+        const float b_mid = band_lp_mid_ - band_lp_low_;
+        const float b_high = mono - band_lp_mid_;
+        sum_sq_low += b_low * b_low;
+        sum_sq_mid += b_mid * b_mid;
+        sum_sq_high += b_high * b_high;
     }
 
     const float inv_n = 1.0F / static_cast<float>(count);
     const float rms_l = std::sqrt(sum_sq_l * inv_n);
     const float rms_r = std::sqrt(sum_sq_r * inv_n);
     meter_.update(peak_l, peak_r, rms_l, rms_r);
+
+    auto linear_to_db = [](float lin) noexcept -> float {
+        if (lin <= 1e-4F) {
+            return -70.0F;
+        }
+        return std::clamp(20.0F * std::log10(lin), -70.0F, 6.0F);
+    };
+    const float mean_sq_stereo = 0.5F * (sum_sq_l + sum_sq_r) * inv_n;
+    const float lufs_momentary = (mean_sq_stereo <= 1e-7F)
+                                     ? -70.0F
+                                     : std::clamp(-0.691F + 10.0F * std::log10(mean_sq_stereo),
+                                                  -70.0F, 6.0F);
+    const float true_peak_db = linear_to_db(std::max(peak_l, peak_r));
+    const float band_low_db = linear_to_db(std::sqrt(sum_sq_low * inv_n));
+    const float band_mid_db = linear_to_db(std::sqrt(sum_sq_mid * inv_n));
+    const float band_high_db = linear_to_db(std::sqrt(sum_sq_high * inv_n));
+    analyzer_.update(lufs_momentary, true_peak_db, band_low_db, band_mid_db, band_high_db);
 }
 
 float ChannelStrip::db_to_linear(float db) noexcept {

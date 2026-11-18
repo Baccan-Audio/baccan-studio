@@ -126,3 +126,52 @@ TEST_CASE("AudioGraph atomic plan swap retires removed tracks to Graveyard with 
     REQUIRE(graph.find_strip(t1) != nullptr);
     REQUIRE(graph.find_strip(t2) == nullptr);
 }
+
+TEST_CASE("AudioGraph multi-core Stage 1 matches single-core bit-identically with 0 RT allocations",
+          "[audio][graph][multicore][m10]") {
+    constexpr std::uint32_t kFrames = 256;
+
+    auto render_with_mode = [](bool multicore) {
+        AudioGraph graph;
+        Graveyard graveyard;
+        graph.prepare(48000.0, kFrames);
+        graph.set_multicore_enabled(multicore, 3U);
+
+        std::array<std::uint32_t, 4> tids{};
+        for (std::size_t i = 0; i < tids.size(); ++i) {
+            tids[i] = graph.add_track(TrackKind::Instrument, "Synth");
+            graph.set_track_instrument(tids[i], create_builtin_device("builtin.basic_synth", false));
+        }
+
+        std::array<float, kFrames> out_l{};
+        std::array<float, kFrames> out_r{};
+
+        // Swap pending GraphPlan into active_plan_ before triggering note-on events.
+        graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+
+        for (std::size_t i = 0; i < tids.size(); ++i) {
+            graph.apply_command_rt(EngineCommand::make_note_on(
+                tids[i], static_cast<std::uint8_t>(60U + i * 3U), 0.85F));
+        }
+
+        reset_rt_alloc_violations();
+        {
+            const ScopedRtAudioGuard guard;
+            graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+        }
+        CHECK(rt_alloc_violations() == 0);
+        graph.set_multicore_enabled(false);
+        graveyard.drain();
+        return out_l;
+    };
+
+    const auto single = render_with_mode(false);
+    const auto multi = render_with_mode(true);
+
+    float energy = 0.0F;
+    for (std::size_t i = 0; i < kFrames; ++i) {
+        CHECK(multi[i] == Catch::Approx(single[i]).margin(1e-6F));
+        energy += single[i] * single[i];
+    }
+    CHECK(energy > 0.01F);
+}

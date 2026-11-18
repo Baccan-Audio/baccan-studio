@@ -192,6 +192,48 @@ def main() -> int:
     p_clear_auto.add_argument("--track", type=int, required=True, help="Target track_id")
     p_clear_auto.add_argument("lane_id", type=int, help="Automation lane_id to remove")
 
+    sub.add_parser(
+        "analyze",
+        help="Show per-track and Master LUFS, True Peak, and 3-band spectral levels",
+    )
+
+    p_a2m = sub.add_parser(
+        "audio-to-midi",
+        help="Transcribe a pitched audio clip into a MIDI clip on an Instrument track",
+    )
+    p_a2m.add_argument("--track", type=int, required=True, help="Source track_id")
+    p_a2m.add_argument("--clip", type=int, default=None, help="Source audio clip_id")
+    p_a2m.add_argument(
+        "--target-track",
+        type=int,
+        default=None,
+        help="Optional destination Instrument track_id",
+    )
+
+    p_stems = sub.add_parser(
+        "separate-stems",
+        help="Separate an audio clip into Bass, Mid, and High WAV stem tracks",
+    )
+    p_stems.add_argument("--track", type=int, required=True, help="Source track_id")
+    p_stems.add_argument("--clip", type=int, default=None, help="Source audio clip_id")
+    p_stems.add_argument("--output-dir", default=None, help="Directory for exported stem WAVs")
+
+    p_automix = sub.add_parser(
+        "auto-mix",
+        help="Balance track faders and optional 3-band EQ toward a target LUFS",
+    )
+    p_automix.add_argument(
+        "--target-lufs",
+        type=float,
+        default=-14.0,
+        help="Target momentary loudness in LUFS (default: -14.0)",
+    )
+    p_automix.add_argument(
+        "--no-eq",
+        action="store_true",
+        help="Disable automatic baccan.eq3 spectral shaping",
+    )
+
     sub.add_parser("undo", help="Undo the last CommandBus action")
     sub.add_parser("redo", help="Redo the last undone CommandBus action")
 
@@ -339,6 +381,103 @@ def main() -> int:
             )
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
+
+        if args.cmd == "analyze":
+            data = client.read_resource("baccan://mixer/analysis")
+            if args.json:
+                print(json.dumps(data, indent=2))
+                return 0
+            entries = list(data.get("tracks", []))
+            if "master" in data and data["master"] is not None:
+                entries.append(data["master"])
+            print(
+                f"{'ID':>4}  {'Name':<20}  {'Kind':<10}  {'Gain(dB)':>8}  "
+                f"{'LUFS':>7}  {'TruePk':>7}  {'Low':>7}  {'Mid':>7}  {'High':>7}"
+            )
+            print("-" * 92)
+            for row in entries:
+                print(
+                    f"{row.get('track_id', 0):>4}  "
+                    f"{str(row.get('name', ''))[:20]:<20}  "
+                    f"{str(row.get('kind', '')):<10}  "
+                    f"{row.get('gain_db', 0.0):>8.2f}  "
+                    f"{row.get('lufs_momentary', -70.0):>7.2f}  "
+                    f"{row.get('true_peak_db', -70.0):>7.2f}  "
+                    f"{row.get('band_low_db', -70.0):>7.2f}  "
+                    f"{row.get('band_mid_db', -70.0):>7.2f}  "
+                    f"{row.get('band_high_db', -70.0):>7.2f}"
+                )
+            return 0
+
+        if args.cmd == "audio-to-midi":
+            call_args = {"track_id": args.track}
+            if args.clip is not None:
+                call_args["clip_id"] = args.clip
+            if args.target_track is not None:
+                call_args["target_track_id"] = args.target_track
+            res = client.call_tool("ai_audio_to_midi", call_args)
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'ai_audio_to_midi failed')}", file=sys.stderr)
+                return 1
+            print(
+                f"Created MIDI clip {res.get('clip_id')} on track {res.get('target_track_id')} "
+                f"({res.get('note_count', 0)} notes)"
+            )
+            return 0
+
+        if args.cmd == "separate-stems":
+            call_args = {"track_id": args.track}
+            if args.clip is not None:
+                call_args["clip_id"] = args.clip
+            if args.output_dir is not None:
+                call_args["output_dir"] = args.output_dir
+            res = client.call_tool("ai_separate_stems", call_args)
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'ai_separate_stems failed')}", file=sys.stderr)
+                return 1
+            print(f"Separated stems for source track {res.get('source_track_id')}:")
+            for stem in res.get("stems", []):
+                print(
+                    f"  {stem.get('stem', ''):<6} track_id={stem.get('track_id')} "
+                    f"clip_id={stem.get('clip_id')} wav={stem.get('wav_path')}"
+                )
+            return 0
+
+        if args.cmd == "auto-mix":
+            res = client.call_tool(
+                "ai_auto_mix",
+                {
+                    "target_lufs": args.target_lufs,
+                    "apply_eq": not args.no_eq,
+                },
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'ai_auto_mix failed')}", file=sys.stderr)
+                return 1
+            print(
+                f"Auto-Mix target {res.get('target_lufs', args.target_lufs):.1f} LUFS: "
+                f"{res.get('adjusted_tracks', 0)} track(s) adjusted"
+            )
+            for adj in res.get("adjustments", []):
+                old_db = adj.get("old_gain_db", 0.0)
+                new_db = adj.get("new_gain_db", 0.0)
+                delta = new_db - old_db
+                eq_str = " [EQ applied]" if adj.get("eq_applied") else ""
+                print(
+                    f"  Track {adj.get('track_id')} ({adj.get('name', '')}): "
+                    f"LUFS={adj.get('measured_lufs', -70.0):.2f} | "
+                    f"gain {old_db:+.2f} dB -> {new_db:+.2f} dB ({delta:+.2f} dB){eq_str}"
+                )
+            return 0
 
         if args.cmd == "undo":
             res = client.call_tool("command_undo", {})
