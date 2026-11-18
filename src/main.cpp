@@ -1,0 +1,70 @@
+#include "baccan/version.hpp"
+#include "ui/app_shell.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+
+namespace {
+
+void print_help() {
+    std::printf("Usage: baccan-studio [options]\n"
+                "\n"
+                "Options:\n"
+                "  --project=FILE       load a .baccan.json project on startup\n"
+                "  --save-project=FILE  save the active project to FILE (.baccan.json)\n"
+                "  --export-wav=FILE    offline-render the project to a stereo WAV file\n"
+                "  --frames=N           render N frames and exit (smoke test)\n"
+                "  --screenshot=FILE    with --frames, save a BMP of the main window\n"
+                "  --config-dir=DIR     use DIR instead of ~/.config/baccan-studio\n"
+                "  --reset-layout       discard the saved layout\n"
+                "  --version            print the version and exit\n"
+                "  --help               show this help\n"
+                "\n"
+                "Environment:\n"
+                "  BACCAN_VIDEO_DRIVER  x11 | auto | wayland (overrides the setting)\n");
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.starts_with(prefix);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    baccan::ui::AppOptions options;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            print_help();
+            return 0;
+        }
+        if (arg == "--version" || arg == "-v") {
+            std::printf("%s %s\n", baccan::kAppName, baccan::kVersionString);
+            return 0;
+        }
+        if (arg == "--reset-layout") {
+            options.reset_layout = true;
+        } else if (starts_with(arg, "--frames=")) {
+            options.max_frames = std::atoi(argv[i] + 9);
+        } else if (starts_with(arg, "--screenshot=")) {
+            options.screenshot_path = arg.substr(13);
+        } else if (starts_with(arg, "--config-dir=")) {
+            options.config_dir = arg.substr(13);
+        } else if (starts_with(arg, "--project=")) {
+            options.project_path = arg.substr(10);
+        } else if (starts_with(arg, "--save-project=")) {
+            options.save_project_path = arg.substr(15);
+        } else if (starts_with(arg, "--export-wav=")) {
+            options.export_wav_path = arg.substr(13);
+        } else {
+            std::fprintf(stderr, "baccan: unknown option '%s'\n", argv[i]);
+            print_help();
+            return 2;
+        }
+    }
+
+    baccan::ui::AppShell app(std::move(options));
+    return app.run();
+}

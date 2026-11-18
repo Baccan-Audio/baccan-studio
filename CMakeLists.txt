@@ -1,0 +1,105 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(baccan-studio
+    VERSION 0.1.0
+    DESCRIPTION "Open-source Linux DAW"
+    HOMEPAGE_URL "https://github.com/daino-selvatico/baccan-studio"
+    LANGUAGES C CXX)
+
+set(BACCAN_VERSION_SUFFIX "alpha" CACHE STRING "Pre-release suffix appended to the version")
+
+# --------------------------------------------------------------------------------------------
+# Options
+# --------------------------------------------------------------------------------------------
+option(BACCAN_WERROR      "Treat warnings as errors on project targets" ON)
+option(BACCAN_BUILD_TESTS "Build unit tests"                          ON)
+set(BACCAN_SANITIZER "" CACHE STRING "Sanitizers for project targets (e.g. address;undefined or realtime)")
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+include(BaccanWarnings)
+include(BaccanDependencies)
+
+# --------------------------------------------------------------------------------------------
+# Generated version header
+# --------------------------------------------------------------------------------------------
+configure_file(src/core/version.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/baccan/version.hpp" @ONLY)
+
+# --------------------------------------------------------------------------------------------
+# baccan_core — platform-independent, no SDL/ImGui
+# --------------------------------------------------------------------------------------------
+add_library(baccan_core STATIC
+    src/core/app_settings.cpp
+    src/core/paths.cpp
+    src/core/video_driver.cpp
+    src/core/project_model.cpp
+    src/core/command_bus.cpp
+    src/core/wav_io.cpp
+    src/core/project_io.cpp
+)
+target_include_directories(baccan_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json PRIVATE baccan::warnings)
+
+# --------------------------------------------------------------------------------------------
+# baccan_audio — real-time DSP engine, graph and built-in devices (-fno-exceptions -fno-rtti, SPEC ST-3)
+# --------------------------------------------------------------------------------------------
+add_library(baccan_audio STATIC
+    src/audio/rt_alloc_guard.cpp
+    src/audio/transport.cpp
+    src/audio/graveyard.cpp
+    src/audio/channel_strip.cpp
+    src/audio/audio_graph.cpp
+    src/audio/audio_engine.cpp
+    src/audio/devices/basic_synth.cpp
+    src/audio/devices/builtin_delay.cpp
+    src/audio/devices/builtin_reverb.cpp
+)
+target_compile_options(baccan_audio PRIVATE -fno-exceptions -fno-rtti)
+target_link_libraries(baccan_audio
+    PUBLIC  baccan_core
+    PRIVATE PkgConfig::JACK baccan::warnings)
+
+# --------------------------------------------------------------------------------------------
+# baccan_ui — SDL3 + OpenGL + Dear ImGui shell and panels
+# --------------------------------------------------------------------------------------------
+add_library(baccan_ui STATIC
+    src/ui/app_shell.cpp
+    src/ui/theme.cpp
+    src/ui/panel_host.cpp
+    src/ui/widgets.cpp
+    src/ui/panels/transport_bar.cpp
+    src/ui/panels/timeline_view.cpp
+    src/ui/panels/mixer_view.cpp
+    src/ui/panels/device_panel.cpp
+    src/ui/panels/piano_roll_view.cpp
+)
+target_link_libraries(baccan_ui
+    PUBLIC  baccan_core baccan_audio
+    PRIVATE baccan::imgui SDL3::SDL3 OpenGL::GL baccan::warnings)
+
+# --------------------------------------------------------------------------------------------
+# baccan-studio executable
+# --------------------------------------------------------------------------------------------
+add_executable(baccan-studio src/main.cpp)
+target_link_libraries(baccan-studio PRIVATE baccan_ui baccan::warnings)
+
+install(TARGETS baccan-studio RUNTIME DESTINATION bin)
+
+# --------------------------------------------------------------------------------------------
+# Tests
+# --------------------------------------------------------------------------------------------
+if(BACCAN_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

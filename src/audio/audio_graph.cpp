@@ -1,0 +1,841 @@
+#include "audio/audio_graph.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <string_view>
+
+namespace baccan::audio {
+
+namespace {
+
+TrackKind to_audio_kind(core::TrackCategory cat) noexcept {
+    switch (cat) {
+    case core::TrackCategory::Instrument:
+        return TrackKind::Instrument;
+    case core::TrackCategory::Audio:
+        return TrackKind::Audio;
+    case core::TrackCategory::Aux:
+        return TrackKind::Aux;
+    }
+    return TrackKind::Instrument;
+}
+
+} // namespace
+
+AudioGraph::AudioGraph()
+    : master_(std::make_unique<ChannelStrip>(ChannelStrip::kMasterTrackId, TrackKind::Master,
+                                             "Master", 0xD49B3DFF)) {
+    master_->prepare(sample_rate_, max_frames_);
+    active_plan_ = compile_plan();
+}
+
+AudioGraph::~AudioGraph() {
+    const GraphPlan* pending = pending_plan_.exchange(nullptr, std::memory_order_acq_rel);
+    delete pending;
+    delete active_plan_;
+    active_plan_ = nullptr;
+    for (const GarbageItem& item : pending_retire_) {
+        if (item.ptr != nullptr && item.destroy != nullptr) {
+            item.destroy(item.ptr);
+        }
+    }
+    pending_retire_.clear();
+}
+
+void AudioGraph::prepare(double sample_rate, std::uint32_t max_frames) {
+    sample_rate_ = sample_rate > 1000.0 ? sample_rate : 48000.0;
+    max_frames_ = std::max(max_frames, ChannelStrip::kDefaultMaxFrames);
+    master_->prepare(sample_rate_, max_frames_);
+    for (auto& strip : strips_) {
+        strip->prepare(sample_rate_, max_frames_);
+    }
+    publish_plan();
+}
+
+void AudioGraph::sync_from_project(const core::ProjectModel& project) {
+    // 1. Remove strips that are no longer in `project.tracks` (or changed TrackKind).
+    for (auto it = strips_.begin(); it != strips_.end();) {
+        const std::uint32_t tid = (*it)->track_id();
+        const core::TrackModel* tm = project.find_track(tid);
+        if (tm == nullptr || to_audio_kind(tm->kind) != (*it)->kind()) {
+            GarbageItem item;
+            item.ptr = static_cast<void*>(it->release());
+            item.destroy = [](void* p) noexcept { delete static_cast<ChannelStrip*>(p); };
+            it = strips_.erase(it);
+            pending_retire_.push_back(item);
+        } else {
+            ++it;
+        }
+    }
+
+    const auto retire_device = [this](std::unique_ptr<AudioDevice> old_dev) {
+        if (old_dev != nullptr) {
+            GarbageItem item;
+            item.ptr = static_cast<void*>(old_dev.release());
+            item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
+            pending_retire_.push_back(item);
+        }
+    };
+
+    // 2. Create or update strips in exact project order.
+    std::vector<std::unique_ptr<ChannelStrip>> ordered_strips;
+    ordered_strips.reserve(project.tracks.size());
+    std::uint32_t max_id = 0;
+
+    for (const core::TrackModel& tm : project.tracks) {
+        max_id = std::max(max_id, tm.track_id);
+        std::unique_ptr<ChannelStrip> strip_owner;
+        for (auto& existing : strips_) {
+            if (existing != nullptr && existing->track_id() == tm.track_id) {
+                strip_owner = std::move(existing);
+                break;
+            }
+        }
+        if (strip_owner == nullptr) {
+            strip_owner = std::make_unique<ChannelStrip>(tm.track_id, to_audio_kind(tm.kind),
+                                                         tm.name, tm.color_rgba);
+            strip_owner->prepare(sample_rate_, max_frames_);
+        }
+
+        ChannelStrip& s = *strip_owner;
+        s.set_name(tm.name);
+        s.set_color_rgba(tm.color_rgba);
+        s.set_gain_db(tm.strip.gain_db);
+        s.set_pan(tm.strip.pan);
+        s.set_mute(tm.strip.mute);
+        s.set_solo(tm.strip.solo);
+
+        // Sync Instrument slot
+        if (s.kind() == TrackKind::Instrument) {
+            if (tm.instrument.has_value() && !tm.instrument->plugin_id.empty()) {
+                if (s.instrument() == nullptr ||
+                    std::string_view(s.instrument()->id()) != tm.instrument->plugin_id) {
+                    retire_device(
+                        s.set_instrument(create_builtin_device(tm.instrument->plugin_id, false)));
+                }
+                if (AudioDevice* inst = s.instrument(); inst != nullptr) {
+                    for (const auto& [pid, val] : tm.instrument->params) {
+                        inst->set_param_normalized(pid, val);
+                    }
+                }
+            } else if (s.instrument() != nullptr) {
+                retire_device(s.set_instrument(nullptr));
+            }
+        }
+
+        // Sync FX Insert slots
+        const bool is_aux = (s.kind() == TrackKind::Aux);
+        for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
+            if (idx < tm.inserts.size() && tm.inserts[idx].has_value() &&
+                !tm.inserts[idx]->plugin_id.empty()) {
+                const auto& ins_model = *tm.inserts[idx];
+                if (s.insert(idx) == nullptr ||
+                    std::string_view(s.insert(idx)->id()) != ins_model.plugin_id) {
+                    retire_device(
+                        s.set_insert(idx, create_builtin_device(ins_model.plugin_id, is_aux)));
+                }
+                if (AudioDevice* fx = s.insert(idx); fx != nullptr) {
+                    for (const auto& [pid, val] : ins_model.params) {
+                        fx->set_param_normalized(pid, val);
+                    }
+                }
+            } else if (s.insert(idx) != nullptr) {
+                retire_device(s.set_insert(idx, nullptr));
+            }
+        }
+
+        // Sync Sends
+        for (std::size_t idx = 0; idx < ChannelStrip::kMaxSends; ++idx) {
+            SendSlot& slot = s.send(idx);
+            if (idx < tm.sends.size() && s.kind() != TrackKind::Aux) {
+                const core::SendModel& sm = tm.sends[idx];
+                slot.target_aux_id = sm.aux_track_id;
+                slot.gain_db.store(
+                    std::clamp(sm.gain_db, ChannelStrip::kMinGainDb, ChannelStrip::kMaxGainDb),
+                    std::memory_order_release);
+                slot.pre_fader.store(sm.pre_fader, std::memory_order_release);
+                slot.enabled.store(sm.aux_track_id != 0 && sm.enabled, std::memory_order_release);
+            } else {
+                slot.target_aux_id = 0;
+                slot.enabled.store(false, std::memory_order_release);
+            }
+        }
+
+        ordered_strips.push_back(std::move(strip_owner));
+    }
+    strips_ = std::move(ordered_strips);
+    next_track_id_ = std::max(next_track_id_, max_id + 1);
+
+    // 3. Sync Master strip
+    master_->set_gain_db(project.master.strip.gain_db);
+    master_->set_pan(project.master.strip.pan);
+    master_->set_mute(project.master.strip.mute);
+    for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
+        if (idx < project.master.inserts.size() && project.master.inserts[idx].has_value() &&
+            !project.master.inserts[idx]->plugin_id.empty()) {
+            const auto& ins_model = *project.master.inserts[idx];
+            if (master_->insert(idx) == nullptr ||
+                std::string_view(master_->insert(idx)->id()) != ins_model.plugin_id) {
+                retire_device(
+                    master_->set_insert(idx, create_builtin_device(ins_model.plugin_id, false)));
+            }
+            if (AudioDevice* fx = master_->insert(idx); fx != nullptr) {
+                for (const auto& [pid, val] : ins_model.params) {
+                    fx->set_param_normalized(pid, val);
+                }
+            }
+        } else if (master_->insert(idx) != nullptr) {
+            retire_device(master_->set_insert(idx, nullptr));
+        }
+    }
+
+    // 4. Compile per-track timeline schedules (MIDI note events & RAM audio clips)
+    staged_schedules_.clear();
+    for (const core::TrackModel& tm : project.tracks) {
+        if (tm.kind == core::TrackCategory::Aux || tm.clips.empty()) {
+            continue;
+        }
+        ChannelStrip* strip = find_strip(tm.track_id);
+        if (strip == nullptr) {
+            continue;
+        }
+        TrackSchedule sched;
+        sched.track_id = tm.track_id;
+        sched.strip = strip;
+
+        for (const core::ClipModel& clip : tm.clips) {
+            if (clip.length_beats <= 0.0) {
+                continue;
+            }
+            const double clip_start = std::max(0.0, clip.start_beat);
+            const double clip_end = clip_start + clip.length_beats;
+
+            if (clip.kind == core::ClipKind::Midi && tm.kind == core::TrackCategory::Instrument) {
+                for (const core::MidiNote& n : clip.notes) {
+                    if (n.length_beats <= 0.0 || n.start_beat >= clip.length_beats) {
+                        continue;
+                    }
+                    const double on_beat = clip_start + std::max(0.0, n.start_beat);
+                    const double off_beat = std::min(clip_end, on_beat + n.length_beats);
+                    if (off_beat <= on_beat) {
+                        continue;
+                    }
+                    const float vel =
+                        std::clamp(static_cast<float>(n.velocity) / 127.0F, 0.01F, 1.0F);
+                    sched.midi_events.push_back(
+                        ScheduledMidiEvent{on_beat, NoteEventType::NoteOn, n.pitch, vel});
+                    sched.midi_events.push_back(
+                        ScheduledMidiEvent{off_beat, NoteEventType::NoteOff, n.pitch, 0.0F});
+                }
+            } else if (clip.kind == core::ClipKind::Audio &&
+                       tm.kind == core::TrackCategory::Audio && clip.audio_buffer != nullptr) {
+                sched.audio_clips.push_back(
+                    ScheduledAudioClip{clip_start, clip.length_beats, clip.audio_buffer});
+            }
+        }
+
+        std::ranges::sort(sched.midi_events,
+                          [](const ScheduledMidiEvent& a, const ScheduledMidiEvent& b) {
+                              if (std::fabs(a.beat - b.beat) > 1e-7) {
+                                  return a.beat < b.beat;
+                              }
+                              // Emit NoteOff before NoteOn at identical timestamps so retriggered
+                              // notes do not get immediately cut off.
+                              return static_cast<int>(a.type) > static_cast<int>(b.type);
+                          });
+
+        if (!sched.midi_events.empty() || !sched.audio_clips.empty()) {
+            staged_schedules_.push_back(std::move(sched));
+        }
+    }
+
+    publish_plan();
+}
+
+std::uint32_t AudioGraph::add_track(TrackKind kind, std::string_view name,
+                                    std::uint32_t color_rgba) {
+    if (kind == TrackKind::Master) {
+        return 0;
+    }
+    const std::uint32_t id = next_track_id_++;
+    auto strip = std::make_unique<ChannelStrip>(id, kind, name, color_rgba);
+    strip->prepare(sample_rate_, max_frames_);
+    strips_.push_back(std::move(strip));
+    publish_plan();
+    return id;
+}
+
+bool AudioGraph::remove_track(std::uint32_t track_id) {
+    if (track_id == ChannelStrip::kMasterTrackId) {
+        return false;
+    }
+    const auto it =
+        std::ranges::find_if(strips_, [track_id](const std::unique_ptr<ChannelStrip>& s) {
+            return s->track_id() == track_id;
+        });
+    if (it == strips_.end()) {
+        return false;
+    }
+
+    for (auto& s : strips_) {
+        for (std::size_t i = 0; i < ChannelStrip::kMaxSends; ++i) {
+            if (s->send(i).target_aux_id == track_id) {
+                s->send(i).target_aux_id = 0;
+                s->send(i).enabled.store(false, std::memory_order_release);
+            }
+        }
+    }
+
+    std::erase_if(staged_schedules_,
+                  [track_id](const TrackSchedule& sc) { return sc.track_id == track_id; });
+
+    GarbageItem item;
+    item.ptr = static_cast<void*>(it->release());
+    item.destroy = [](void* p) noexcept { delete static_cast<ChannelStrip*>(p); };
+    strips_.erase(it);
+    pending_retire_.push_back(item);
+
+    publish_plan();
+    return true;
+}
+
+ChannelStrip* AudioGraph::find_strip(std::uint32_t track_id) const noexcept {
+    if (track_id == ChannelStrip::kMasterTrackId) {
+        return master_.get();
+    }
+    for (const auto& s : strips_) {
+        if (s->track_id() == track_id) {
+            return s.get();
+        }
+    }
+    return nullptr;
+}
+
+bool AudioGraph::configure_send(std::uint32_t source_track_id, std::size_t send_index,
+                                std::uint32_t target_aux_id, float gain_db, bool pre_fader,
+                                bool enabled) {
+    if (send_index >= ChannelStrip::kMaxSends) {
+        return false;
+    }
+    ChannelStrip* src = find_strip(source_track_id);
+    if (src == nullptr) {
+        return false;
+    }
+    if (src->kind() != TrackKind::Instrument && src->kind() != TrackKind::Audio) {
+        return false;
+    }
+
+    if (target_aux_id != 0) {
+        if (target_aux_id == source_track_id) {
+            return false;
+        }
+        const ChannelStrip* dst = find_strip(target_aux_id);
+        if (dst == nullptr || dst->kind() != TrackKind::Aux) {
+            return false;
+        }
+
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;
+        for (const auto& s : strips_) {
+            for (std::size_t i = 0; i < ChannelStrip::kMaxSends; ++i) {
+                const std::uint32_t tgt = (s->track_id() == source_track_id && i == send_index)
+                                              ? target_aux_id
+                                              : s->send(i).target_aux_id;
+                if (tgt != 0) {
+                    edges.emplace_back(s->track_id(), tgt);
+                }
+            }
+        }
+        if (has_routing_cycle(edges)) {
+            return false;
+        }
+    }
+
+    SendSlot& slot = src->send(send_index);
+    slot.target_aux_id = target_aux_id;
+    slot.gain_db.store(std::clamp(gain_db, ChannelStrip::kMinGainDb, ChannelStrip::kMaxGainDb),
+                       std::memory_order_release);
+    slot.pre_fader.store(pre_fader, std::memory_order_release);
+    slot.enabled.store(target_aux_id != 0 && enabled, std::memory_order_release);
+
+    publish_plan();
+    return true;
+}
+
+bool AudioGraph::set_track_instrument(std::uint32_t track_id, std::unique_ptr<AudioDevice> device) {
+    ChannelStrip* strip = find_strip(track_id);
+    if (strip == nullptr || strip->kind() != TrackKind::Instrument) {
+        return false;
+    }
+    std::unique_ptr<AudioDevice> old = strip->set_instrument(std::move(device));
+    if (old != nullptr) {
+        GarbageItem item;
+        item.ptr = static_cast<void*>(old.release());
+        item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
+        pending_retire_.push_back(item);
+    }
+    publish_plan();
+    return true;
+}
+
+bool AudioGraph::set_track_insert(std::uint32_t track_id, std::size_t slot_index,
+                                  std::unique_ptr<AudioDevice> device) {
+    ChannelStrip* strip = find_strip(track_id);
+    if (strip == nullptr || slot_index >= ChannelStrip::kMaxInserts) {
+        return false;
+    }
+    std::unique_ptr<AudioDevice> old = strip->set_insert(slot_index, std::move(device));
+    if (old != nullptr) {
+        GarbageItem item;
+        item.ptr = static_cast<void*>(old.release());
+        item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
+        pending_retire_.push_back(item);
+    }
+    publish_plan();
+    return true;
+}
+
+bool AudioGraph::has_routing_cycle(
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& edges) {
+    if (edges.empty()) {
+        return false;
+    }
+    std::vector<std::uint32_t> nodes;
+    nodes.reserve(edges.size() * 2);
+    for (const auto& [u, v] : edges) {
+        if (u == v) {
+            return true;
+        }
+        nodes.push_back(u);
+        nodes.push_back(v);
+    }
+    std::ranges::sort(nodes);
+    const auto dup = std::ranges::unique(nodes);
+    nodes.erase(dup.begin(), dup.end());
+
+    const auto index_of = [&](std::uint32_t id) noexcept -> std::size_t {
+        const auto it = std::ranges::lower_bound(nodes, id);
+        return static_cast<std::size_t>(it - nodes.begin());
+    };
+
+    std::vector<std::size_t> in_degree(nodes.size(), 0);
+    for (const auto& [src, dst] : edges) {
+        (void)src;
+        ++in_degree[index_of(dst)];
+    }
+
+    std::vector<std::size_t> queue;
+    queue.reserve(nodes.size());
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (in_degree[i] == 0) {
+            queue.push_back(i);
+        }
+    }
+
+    std::size_t head = 0;
+    while (head < queue.size()) {
+        const std::uint32_t u_id = nodes[queue[head++]];
+        for (const auto& [src, dst] : edges) {
+            if (src == u_id) {
+                const std::size_t v_idx = index_of(dst);
+                if (--in_degree[v_idx] == 0) {
+                    queue.push_back(v_idx);
+                }
+            }
+        }
+    }
+    return queue.size() != nodes.size();
+}
+
+GraphPlan* AudioGraph::compile_plan() {
+    auto* plan = new GraphPlan();
+    plan->master = master_.get();
+    plan->all_strips.push_back(master_.get());
+
+    for (const auto& s : strips_) {
+        plan->all_strips.push_back(s.get());
+        if (s->kind() == TrackKind::Instrument || s->kind() == TrackKind::Audio) {
+            plan->sources.push_back(s.get());
+        } else if (s->kind() == TrackKind::Aux) {
+            plan->auxes.push_back(s.get());
+        }
+    }
+
+    for (ChannelStrip* src : plan->sources) {
+        for (std::size_t i = 0; i < ChannelStrip::kMaxSends; ++i) {
+            const std::uint32_t target_id = src->send(i).target_aux_id;
+            if (target_id != 0) {
+                for (ChannelStrip* aux : plan->auxes) {
+                    if (aux->track_id() == target_id) {
+                        plan->sends.push_back(ResolvedSend{src, aux, i});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    plan->schedules = staged_schedules_;
+    plan->retire_on_activate = std::move(pending_retire_);
+    pending_retire_.clear();
+    return plan;
+}
+
+void AudioGraph::publish_plan() {
+    GraphPlan* next = compile_plan();
+    GraphPlan* unconsumed = pending_plan_.exchange(next, std::memory_order_acq_rel);
+    if (unconsumed != nullptr) {
+        for (GarbageItem& item : unconsumed->retire_on_activate) {
+            if (item.ptr != nullptr) {
+                pending_retire_.push_back(item);
+                item.ptr = nullptr;
+            }
+        }
+        delete unconsumed;
+        if (!pending_retire_.empty()) {
+            GraphPlan* merged = compile_plan();
+            const GraphPlan* prev = pending_plan_.exchange(merged, std::memory_order_acq_rel);
+            delete prev;
+        }
+    }
+}
+
+void AudioGraph::swap_pending_plan_rt(Graveyard& graveyard) noexcept {
+    GraphPlan* next = pending_plan_.exchange(nullptr, std::memory_order_acquire);
+    if (next == nullptr) {
+        return;
+    }
+    if (active_plan_ != nullptr) {
+        graveyard.retire(active_plan_);
+    }
+    for (GarbageItem& item : next->retire_on_activate) {
+        if (item.ptr != nullptr && graveyard.retire_item(item)) {
+            item.ptr = nullptr;
+        }
+    }
+    active_plan_ = next;
+}
+
+ChannelStrip* AudioGraph::find_strip_rt(std::uint32_t track_id) const noexcept {
+    if (active_plan_ == nullptr) {
+        return nullptr;
+    }
+    if (track_id == ChannelStrip::kMasterTrackId) {
+        return active_plan_->master;
+    }
+    const auto it =
+        std::ranges::find_if(active_plan_->all_strips, [track_id](const ChannelStrip* s) {
+            return s != nullptr && s->track_id() == track_id;
+        });
+    return it != active_plan_->all_strips.end() ? *it : nullptr;
+}
+
+void AudioGraph::apply_command_rt(const EngineCommand& cmd) noexcept {
+    ChannelStrip* strip = find_strip_rt(cmd.track_id);
+    if (strip == nullptr) {
+        return;
+    }
+    switch (cmd.type) {
+    case EngineCommandType::NoteOn: {
+        NoteEvent ev;
+        ev.type = NoteEventType::NoteOn;
+        ev.key = cmd.u8_a;
+        ev.channel = cmd.u8_b;
+        ev.velocity = cmd.float_a;
+        ev.sample_offset = 0;
+        strip->push_block_note(ev);
+        break;
+    }
+    case EngineCommandType::NoteOff: {
+        NoteEvent ev;
+        ev.type = NoteEventType::NoteOff;
+        ev.key = cmd.u8_a;
+        ev.channel = cmd.u8_b;
+        ev.velocity = 0.0F;
+        ev.sample_offset = 0;
+        strip->push_block_note(ev);
+        break;
+    }
+    case EngineCommandType::AllNotesOff: {
+        NoteEvent ev;
+        ev.type = NoteEventType::AllNotesOff;
+        ev.sample_offset = 0;
+        strip->push_block_note(ev);
+        break;
+    }
+    case EngineCommandType::SetStripGainDb:
+        strip->set_gain_db(cmd.float_a);
+        break;
+    case EngineCommandType::SetStripPan:
+        strip->set_pan(cmd.float_a);
+        break;
+    case EngineCommandType::SetStripMute:
+        strip->set_mute(cmd.u8_a != 0);
+        break;
+    case EngineCommandType::SetStripSolo:
+        strip->set_solo(cmd.u8_a != 0);
+        break;
+    case EngineCommandType::SetSendGainDb:
+        if (cmd.u8_a < ChannelStrip::kMaxSends) {
+            strip->send(cmd.u8_a).gain_db.store(
+                std::clamp(cmd.float_a, ChannelStrip::kMinGainDb, ChannelStrip::kMaxGainDb),
+                std::memory_order_release);
+        }
+        break;
+    case EngineCommandType::SetSendEnabled:
+        if (cmd.u8_a < ChannelStrip::kMaxSends) {
+            strip->send(cmd.u8_a).enabled.store(cmd.u8_b != 0, std::memory_order_release);
+        }
+        break;
+    case EngineCommandType::SetSendPreFader:
+        if (cmd.u8_a < ChannelStrip::kMaxSends) {
+            strip->send(cmd.u8_a).pre_fader.store(cmd.u8_b != 0, std::memory_order_release);
+        }
+        break;
+    case EngineCommandType::SetDeviceParam: {
+        AudioDevice* dev = strip->device_at_slot(static_cast<int>(cmd.i8_a));
+        if (dev != nullptr) {
+            dev->set_param_normalized(cmd.param_id, cmd.float_a);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void AudioGraph::emit_all_notes_off_rt(std::uint32_t sample_offset) noexcept {
+    if (active_plan_ == nullptr) {
+        return;
+    }
+    NoteEvent ev;
+    ev.type = NoteEventType::AllNotesOff;
+    ev.sample_offset = sample_offset;
+    for (ChannelStrip* src : active_plan_->sources) {
+        if (src != nullptr && src->kind() == TrackKind::Instrument) {
+            src->push_block_note(ev);
+        }
+    }
+}
+
+void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double sample_rate,
+                                     double bpm, std::uint32_t frame_offset,
+                                     std::uint32_t seg_frames) noexcept {
+    if (active_plan_ == nullptr || seg_frames == 0 || beat_end <= beat_start ||
+        sample_rate <= 0.0 || bpm <= 0.0) {
+        return;
+    }
+
+    const double samples_per_beat = (60.0 / bpm) * sample_rate;
+    const double beats_per_sample = (bpm / 60.0) / sample_rate;
+
+    for (const TrackSchedule& sched : active_plan_->schedules) {
+        if (sched.strip == nullptr) {
+            continue;
+        }
+
+        // 1. Schedule MIDI note events falling in [beat_start, beat_end)
+        for (const ScheduledMidiEvent& ev : sched.midi_events) {
+            if (ev.beat < beat_start) {
+                continue;
+            }
+            if (ev.beat >= beat_end) {
+                break;
+            }
+            const auto rel_frame =
+                static_cast<std::uint32_t>(std::clamp((ev.beat - beat_start) * samples_per_beat,
+                                                      0.0, static_cast<double>(seg_frames - 1)));
+            NoteEvent note_ev;
+            note_ev.type = ev.type;
+            note_ev.channel = 0;
+            note_ev.key = ev.key;
+            note_ev.sample_offset = frame_offset + rel_frame;
+            note_ev.velocity = ev.velocity;
+            sched.strip->push_block_note(note_ev);
+        }
+
+        // 2. Mix preloaded RAM Audio Clips overlapping [beat_start, beat_end)
+        for (const ScheduledAudioClip& ac : sched.audio_clips) {
+            if (ac.buffer == nullptr) {
+                continue;
+            }
+            const std::size_t total_frames = ac.buffer->frame_count();
+            if (total_frames == 0) {
+                continue;
+            }
+            const double clip_end = ac.start_beat + ac.length_beats;
+            if (clip_end <= beat_start || ac.start_beat >= beat_end) {
+                continue;
+            }
+
+            const double sec_per_beat = 60.0 / bpm;
+            const auto clip_sr = static_cast<double>(ac.buffer->sample_rate);
+            for (std::uint32_t f = 0; f < seg_frames; ++f) {
+                const double b = beat_start + static_cast<double>(f) * beats_per_sample;
+                if (b < ac.start_beat || b >= clip_end) {
+                    continue;
+                }
+                const double src_pos = (b - ac.start_beat) * sec_per_beat * clip_sr;
+                if (src_pos < 0.0) {
+                    continue;
+                }
+                const auto idx0 = static_cast<std::size_t>(src_pos);
+                if (idx0 >= total_frames) {
+                    continue;
+                }
+                const std::size_t idx1 = std::min(idx0 + 1, total_frames - 1);
+                const auto frac = static_cast<float>(src_pos - std::floor(src_pos));
+                const float sl = ac.buffer->samples_l[idx0] +
+                                 frac * (ac.buffer->samples_l[idx1] - ac.buffer->samples_l[idx0]);
+                const float sr = ac.buffer->samples_r[idx0] +
+                                 frac * (ac.buffer->samples_r[idx1] - ac.buffer->samples_r[idx0]);
+                sched.strip->add_input_sample(frame_offset + f, sl, sr);
+            }
+        }
+    }
+}
+
+void AudioGraph::schedule_timeline_rt(const Transport& transport, std::uint32_t nframes) noexcept {
+    if (active_plan_ == nullptr || nframes == 0) {
+        return;
+    }
+    const bool playing = transport.is_playing();
+    if (!playing) {
+        if (was_playing_rt_) {
+            emit_all_notes_off_rt(0);
+            was_playing_rt_ = false;
+        }
+        return;
+    }
+
+    const std::uint64_t s0 = transport.sample_position();
+    if (!was_playing_rt_ || s0 != expected_sample_pos_rt_) {
+        if (was_playing_rt_) {
+            emit_all_notes_off_rt(0);
+        }
+        was_playing_rt_ = true;
+    }
+
+    const double sr = transport.sample_rate();
+    const double bpm = transport.bpm();
+
+    if (transport.loop_enabled()) {
+        const std::uint64_t loop_start = transport.beats_to_samples(transport.loop_start_beats());
+        const std::uint64_t loop_end = transport.beats_to_samples(transport.loop_end_beats());
+        if (loop_end > loop_start && s0 < loop_end && (s0 + nframes) >= loop_end) {
+            const auto seg1 = static_cast<std::uint32_t>(loop_end - s0);
+            const std::uint32_t seg2 = nframes - seg1;
+            if (seg1 > 0) {
+                schedule_segment_rt(transport.samples_to_beats(s0),
+                                    transport.samples_to_beats(loop_end), sr, bpm, 0, seg1);
+            }
+            emit_all_notes_off_rt(seg1);
+            if (seg2 > 0) {
+                schedule_segment_rt(transport.samples_to_beats(loop_start),
+                                    transport.samples_to_beats(loop_start + seg2), sr, bpm, seg1,
+                                    seg2);
+            }
+            expected_sample_pos_rt_ = loop_start + seg2;
+            return;
+        }
+    }
+
+    schedule_segment_rt(transport.samples_to_beats(s0), transport.samples_to_beats(s0 + nframes),
+                        sr, bpm, 0, nframes);
+    expected_sample_pos_rt_ = s0 + nframes;
+}
+
+void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, double sample_rate,
+                            double bpm, Graveyard& graveyard) noexcept {
+    swap_pending_plan_rt(graveyard);
+
+    if (out_l == nullptr || out_r == nullptr || nframes == 0) {
+        return;
+    }
+    if (active_plan_ == nullptr || active_plan_->master == nullptr) {
+        std::fill_n(out_l, nframes, 0.0F);
+        std::fill_n(out_r, nframes, 0.0F);
+        return;
+    }
+
+    GraphPlan& plan = *active_plan_;
+
+    bool any_solo = false;
+    for (const ChannelStrip* src : plan.sources) {
+        if (src->is_soloed()) {
+            any_solo = true;
+            break;
+        }
+    }
+
+    for (ChannelStrip* aux : plan.auxes) {
+        aux->clear_buffers(nframes);
+    }
+    plan.master->clear_buffers(nframes);
+
+    // ---- Stage 1: Source Tracks (SPEC GR-1) ---------------------------------------------------
+    for (ChannelStrip* src : plan.sources) {
+        if (src->kind() == TrackKind::Instrument && src->instrument() == nullptr) {
+            src->clear_buffers(nframes);
+        }
+        src->process_pre_fader(nframes, sample_rate, bpm);
+
+        const bool audible = !src->is_muted() && (!any_solo || src->is_soloed());
+        src->process_post_fader(nframes, audible);
+
+        if (audible) {
+            plan.master->accumulate_input(src->post_fader_l(), src->post_fader_r(), nframes, 1.0F);
+        }
+    }
+
+    // ---- Route Pre-Fader & Post-Fader Sends into Aux Tracks (SPEC SN-1..SN-3) -----------------
+    for (const ResolvedSend& route : plan.sends) {
+        ChannelStrip* src = route.source;
+        ChannelStrip* aux = route.target_aux;
+        const SendSlot& slot = src->send(route.send_index);
+        if (!slot.enabled.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        const bool src_audible = !src->is_muted() && (!any_solo || src->is_soloed());
+        if (!src_audible) {
+            continue;
+        }
+        const float send_gain =
+            ChannelStrip::db_to_linear(slot.gain_db.load(std::memory_order_relaxed));
+        if (send_gain <= 0.0F) {
+            continue;
+        }
+        if (slot.pre_fader.load(std::memory_order_relaxed)) {
+            aux->accumulate_input(src->pre_fader_l(), src->pre_fader_r(), nframes, send_gain);
+        } else {
+            aux->accumulate_input(src->post_fader_l(), src->post_fader_r(), nframes, send_gain);
+        }
+    }
+
+    for (ChannelStrip* src : plan.sources) {
+        src->clear_buffers(nframes);
+    }
+
+    // ---- Stage 2: Aux / Return Tracks (SPEC GR-2) ---------------------------------------------
+    for (ChannelStrip* aux : plan.auxes) {
+        aux->process_pre_fader(nframes, sample_rate, bpm);
+        const bool aux_audible = !aux->is_muted();
+        aux->process_post_fader(nframes, aux_audible);
+        if (aux_audible) {
+            plan.master->accumulate_input(aux->post_fader_l(), aux->post_fader_r(), nframes, 1.0F);
+        }
+    }
+
+    // ---- Stage 3: Master Bus (SPEC GR-3) ------------------------------------------------------
+    plan.master->process_pre_fader(nframes, sample_rate, bpm);
+    plan.master->process_post_fader(nframes, !plan.master->is_muted());
+
+    const std::uint32_t count = std::min(nframes, ChannelStrip::kDefaultMaxFrames);
+    std::copy_n(plan.master->post_fader_l(), count, out_l);
+    std::copy_n(plan.master->post_fader_r(), count, out_r);
+    if (nframes > count) {
+        std::fill_n(out_l + count, nframes - count, 0.0F);
+        std::fill_n(out_r + count, nframes - count, 0.0F);
+    }
+}
+
+} // namespace baccan::audio

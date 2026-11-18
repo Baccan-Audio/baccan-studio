@@ -1,0 +1,27 @@
+# AGENTS.md — Instructions for AI development agents
+
+This file is read by development agents (Antigravity and similar) before touching the code.
+The rules here are **binding**.
+
+## Work order
+
+1. Read [ROADMAP.md](ROADMAP.md) and work **only** on the current milestone, in the listed order.
+2. Do not start the next milestone until the current one's *Acceptance* section is fully satisfied (clean build + green tests).
+3. When done, update ROADMAP, CHANGELOG and, if needed, `docs/`. Close the matching GitHub issue.
+4. Everything in the repository is written in **English**.
+
+## Non-negotiable invariants
+
+1. **Real-time safety** — in `AudioEngine::process()` and everything it calls: no heap (`new/delete/malloc/free`, resizing `std::vector`/`std::string`), no blocking locks, no I/O, logging or blocking syscalls. Details: [docs/AUDIO_ENGINE.md](docs/AUDIO_ENGINE.md).
+2. **Cross-thread communication** only via lock-free SPSC queues, atomics, or immutable execution plans swapped atomically. Removed nodes go to the *graveyard* queue.
+3. **Single CommandBus** — every `ProjectModel` mutation (from UI, MCP or extensions) goes through the `CommandBus` and is undoable.
+4. **1:1 routing** — every Source Track has exactly one Channel Strip; Aux tracks receive only via Sends; the graph rejects cycles.
+5. **Stable C ABI** for `baccan_extension_api.h`: never break compatibility without bumping `BACCAN_EXT_API_VERSION`.
+6. **Clean build**: `-Wall -Wextra -Werror` on project targets (not on third-party dependencies).
+
+## References
+
+- Specification: [SPEC.md](SPEC.md)
+- Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Decisions: [docs/DECISIONS.md](docs/DECISIONS.md)
+- Original Italian draft (read-only archive): [docs/reference/spec-v0.1-originale.txt](docs/reference/spec-v0.1-originale.txt)

@@ -1,0 +1,655 @@
+{
+  "app": {
+    "name": "Baccan Studio",
+    "version": "0.1.0-alpha"
+  },
+  "aux_tracks": [
+    {
+      "color": "#408CE6",
+      "id": 3,
+      "inserts": [
+        {
+          "instance_id": 3,
+          "params": [
+            {
+              "id": 0,
+              "value": 0.7799999713897705
+            },
+            {
+              "id": 1,
+              "value": 0.3799999952316284
+            },
+            {
+              "id": 2,
+              "value": 1.0
+            },
+            {
+              "id": 3,
+              "value": 1.0
+            }
+          ],
+          "plugin_id": "builtin.reverb",
+          "slot_index": 0
+        }
+      ],
+      "kind": "aux",
+      "name": "Aux Reverb",
+      "strip": {
+        "gain_db": -2.0,
+        "mute": false,
+        "pan": 0.0,
+        "solo": false
+      }
+    },
+    {
+      "color": "#7A68C8",
+      "id": 4,
+      "inserts": [
+        {
+          "instance_id": 4,
+          "params": [
+            {
+              "id": 0,
+              "value": 0.4300000071525574
+            },
+            {
+              "id": 1,
+              "value": 0.4000000059604645
+            },
+            {
+              "id": 2,
+              "value": 0.6499999761581421
+            },
+            {
+              "id": 3,
+              "value": 1.0
+            }
+          ],
+          "plugin_id": "builtin.delay",
+          "slot_index": 0
+        }
+      ],
+      "kind": "aux",
+      "name": "Aux Delay",
+      "strip": {
+        "gain_db": -4.0,
+        "mute": false,
+        "pan": 0.0,
+        "solo": false
+      }
+    }
+  ],
+  "format_version": 1,
+  "master": {
+    "inserts": [],
+    "strip": {
+      "gain_db": 0.0,
+      "mute": false,
+      "pan": 0.0,
+      "solo": false
+    }
+  },
+  "title": "Baccan First Playable Demo",
+  "tracks": [
+    {
+      "clips": [
+        {
+          "id": 1,
+          "length_beats": 16.0,
+          "name": "Baccan Lead Motif",
+          "notes": [
+            {
+              "id": 1,
+              "length_beats": 0.75,
+              "pitch": 69,
+              "start_beat": 0.0,
+              "velocity": 105
+            },
+            {
+              "id": 2,
+              "length_beats": 0.75,
+              "pitch": 72,
+              "start_beat": 1.0,
+              "velocity": 100
+            },
+            {
+              "id": 3,
+              "length_beats": 1.25,
+              "pitch": 76,
+              "start_beat": 2.0,
+              "velocity": 112
+            },
+            {
+              "id": 4,
+              "length_beats": 0.45,
+              "pitch": 79,
+              "start_beat": 3.5,
+              "velocity": 98
+            },
+            {
+              "id": 5,
+              "length_beats": 1.25,
+              "pitch": 77,
+              "start_beat": 4.0,
+              "velocity": 110
+            },
+            {
+              "id": 6,
+              "length_beats": 0.45,
+              "pitch": 76,
+              "start_beat": 5.5,
+              "velocity": 100
+            },
+            {
+              "id": 7,
+              "length_beats": 0.9,
+              "pitch": 72,
+              "start_beat": 6.0,
+              "velocity": 102
+            },
+            {
+              "id": 8,
+              "length_beats": 0.9,
+              "pitch": 69,
+              "start_beat": 7.0,
+              "velocity": 95
+            },
+            {
+              "id": 9,
+              "length_beats": 0.75,
+              "pitch": 67,
+              "start_beat": 8.0,
+              "velocity": 102
+            },
+            {
+              "id": 10,
+              "length_beats": 0.75,
+              "pitch": 72,
+              "start_beat": 9.0,
+              "velocity": 106
+            },
+            {
+              "id": 11,
+              "length_beats": 1.25,
+              "pitch": 76,
+              "start_beat": 10.0,
+              "velocity": 114
+            },
+            {
+              "id": 12,
+              "length_beats": 0.45,
+              "pitch": 79,
+              "start_beat": 11.5,
+              "velocity": 118
+            },
+            {
+              "id": 13,
+              "length_beats": 1.25,
+              "pitch": 74,
+              "start_beat": 12.0,
+              "velocity": 110
+            },
+            {
+              "id": 14,
+              "length_beats": 0.45,
+              "pitch": 71,
+              "start_beat": 13.5,
+              "velocity": 100
+            },
+            {
+              "id": 15,
+              "length_beats": 0.9,
+              "pitch": 67,
+              "start_beat": 14.0,
+              "velocity": 98
+            },
+            {
+              "id": 16,
+              "length_beats": 0.95,
+              "pitch": 69,
+              "start_beat": 15.0,
+              "velocity": 108
+            }
+          ],
+          "start_beat": 0.0,
+          "type": "midi"
+        }
+      ],
+      "color": "#E0A030",
+      "id": 1,
+      "inserts": [],
+      "instrument": {
+        "instance_id": 1,
+        "params": [
+          {
+            "id": 0,
+            "value": 0.3400000035762787
+          },
+          {
+            "id": 1,
+            "value": 0.5
+          },
+          {
+            "id": 2,
+            "value": 0.5199999809265137
+          },
+          {
+            "id": 3,
+            "value": 0.7400000095367432
+          },
+          {
+            "id": 4,
+            "value": 0.2800000011920929
+          },
+          {
+            "id": 5,
+            "value": 0.7200000286102295
+          },
+          {
+            "id": 6,
+            "value": 0.03999999910593033
+          },
+          {
+            "id": 7,
+            "value": 0.3199999928474426
+          },
+          {
+            "id": 8,
+            "value": 0.6499999761581421
+          },
+          {
+            "id": 9,
+            "value": 0.2800000011920929
+          },
+          {
+            "id": 10,
+            "value": 0.7200000286102295
+          },
+          {
+            "id": 11,
+            "value": 0.699999988079071
+          }
+        ],
+        "plugin_id": "builtin.basic_synth"
+      },
+      "kind": "instrument",
+      "name": "Lead Synth",
+      "sends": [
+        {
+          "aux_track_id": 3,
+          "enabled": true,
+          "gain_db": -5.0,
+          "pre_fader": false
+        },
+        {
+          "aux_track_id": 4,
+          "enabled": true,
+          "gain_db": -9.0,
+          "pre_fader": false
+        }
+      ],
+      "strip": {
+        "gain_db": -1.5,
+        "mute": false,
+        "pan": -0.10000000149011612,
+        "solo": false
+      }
+    },
+    {
+      "clips": [
+        {
+          "id": 2,
+          "length_beats": 16.0,
+          "name": "Harmonic Progression",
+          "notes": [
+            {
+              "id": 17,
+              "length_beats": 1.0,
+              "pitch": 57,
+              "start_beat": 0.0,
+              "velocity": 88
+            },
+            {
+              "id": 18,
+              "length_beats": 1.0,
+              "pitch": 60,
+              "start_beat": 0.0,
+              "velocity": 88
+            },
+            {
+              "id": 19,
+              "length_beats": 1.0,
+              "pitch": 64,
+              "start_beat": 0.0,
+              "velocity": 88
+            },
+            {
+              "id": 20,
+              "length_beats": 1.0,
+              "pitch": 57,
+              "start_beat": 1.5,
+              "velocity": 88
+            },
+            {
+              "id": 21,
+              "length_beats": 1.0,
+              "pitch": 60,
+              "start_beat": 1.5,
+              "velocity": 88
+            },
+            {
+              "id": 22,
+              "length_beats": 1.0,
+              "pitch": 64,
+              "start_beat": 1.5,
+              "velocity": 88
+            },
+            {
+              "id": 23,
+              "length_beats": 0.85,
+              "pitch": 57,
+              "start_beat": 3.0,
+              "velocity": 88
+            },
+            {
+              "id": 24,
+              "length_beats": 0.85,
+              "pitch": 60,
+              "start_beat": 3.0,
+              "velocity": 88
+            },
+            {
+              "id": 25,
+              "length_beats": 0.85,
+              "pitch": 64,
+              "start_beat": 3.0,
+              "velocity": 88
+            },
+            {
+              "id": 26,
+              "length_beats": 1.0,
+              "pitch": 53,
+              "start_beat": 4.0,
+              "velocity": 88
+            },
+            {
+              "id": 27,
+              "length_beats": 1.0,
+              "pitch": 57,
+              "start_beat": 4.0,
+              "velocity": 88
+            },
+            {
+              "id": 28,
+              "length_beats": 1.0,
+              "pitch": 60,
+              "start_beat": 4.0,
+              "velocity": 88
+            },
+            {
+              "id": 29,
+              "length_beats": 1.0,
+              "pitch": 53,
+              "start_beat": 5.5,
+              "velocity": 88
+            },
+            {
+              "id": 30,
+              "length_beats": 1.0,
+              "pitch": 57,
+              "start_beat": 5.5,
+              "velocity": 88
+            },
+            {
+              "id": 31,
+              "length_beats": 1.0,
+              "pitch": 60,
+              "start_beat": 5.5,
+              "velocity": 88
+            },
+            {
+              "id": 32,
+              "length_beats": 0.85,
+              "pitch": 53,
+              "start_beat": 7.0,
+              "velocity": 88
+            },
+            {
+              "id": 33,
+              "length_beats": 0.85,
+              "pitch": 57,
+              "start_beat": 7.0,
+              "velocity": 88
+            },
+            {
+              "id": 34,
+              "length_beats": 0.85,
+              "pitch": 60,
+              "start_beat": 7.0,
+              "velocity": 88
+            },
+            {
+              "id": 35,
+              "length_beats": 1.0,
+              "pitch": 48,
+              "start_beat": 8.0,
+              "velocity": 88
+            },
+            {
+              "id": 36,
+              "length_beats": 1.0,
+              "pitch": 55,
+              "start_beat": 8.0,
+              "velocity": 88
+            },
+            {
+              "id": 37,
+              "length_beats": 1.0,
+              "pitch": 60,
+              "start_beat": 8.0,
+              "velocity": 88
+            },
+            {
+              "id": 38,
+              "length_beats": 1.0,
+              "pitch": 48,
+              "start_beat": 9.5,
+              "velocity": 88
+            },
+            {
+              "id": 39,
+              "length_beats": 1.0,
+              "pitch": 55,
+              "start_beat": 9.5,
+              "velocity": 88
+            },
+            {
+              "id": 40,
+              "length_beats": 1.0,
+              "pitch": 60,
+              "start_beat": 9.5,
+              "velocity": 88
+            },
+            {
+              "id": 41,
+              "length_beats": 0.85,
+              "pitch": 48,
+              "start_beat": 11.0,
+              "velocity": 88
+            },
+            {
+              "id": 42,
+              "length_beats": 0.85,
+              "pitch": 55,
+              "start_beat": 11.0,
+              "velocity": 88
+            },
+            {
+              "id": 43,
+              "length_beats": 0.85,
+              "pitch": 60,
+              "start_beat": 11.0,
+              "velocity": 88
+            },
+            {
+              "id": 44,
+              "length_beats": 1.0,
+              "pitch": 55,
+              "start_beat": 12.0,
+              "velocity": 88
+            },
+            {
+              "id": 45,
+              "length_beats": 1.0,
+              "pitch": 59,
+              "start_beat": 12.0,
+              "velocity": 88
+            },
+            {
+              "id": 46,
+              "length_beats": 1.0,
+              "pitch": 62,
+              "start_beat": 12.0,
+              "velocity": 88
+            },
+            {
+              "id": 47,
+              "length_beats": 1.0,
+              "pitch": 55,
+              "start_beat": 13.5,
+              "velocity": 88
+            },
+            {
+              "id": 48,
+              "length_beats": 1.0,
+              "pitch": 59,
+              "start_beat": 13.5,
+              "velocity": 88
+            },
+            {
+              "id": 49,
+              "length_beats": 1.0,
+              "pitch": 62,
+              "start_beat": 13.5,
+              "velocity": 88
+            },
+            {
+              "id": 50,
+              "length_beats": 0.85,
+              "pitch": 55,
+              "start_beat": 15.0,
+              "velocity": 88
+            },
+            {
+              "id": 51,
+              "length_beats": 0.85,
+              "pitch": 59,
+              "start_beat": 15.0,
+              "velocity": 88
+            },
+            {
+              "id": 52,
+              "length_beats": 0.85,
+              "pitch": 62,
+              "start_beat": 15.0,
+              "velocity": 88
+            }
+          ],
+          "start_beat": 0.0,
+          "type": "midi"
+        }
+      ],
+      "color": "#4EA3D9",
+      "id": 2,
+      "inserts": [],
+      "instrument": {
+        "instance_id": 2,
+        "params": [
+          {
+            "id": 0,
+            "value": 0.6000000238418579
+          },
+          {
+            "id": 1,
+            "value": 0.5
+          },
+          {
+            "id": 2,
+            "value": 0.47999998927116394
+          },
+          {
+            "id": 3,
+            "value": 0.6399999856948853
+          },
+          {
+            "id": 4,
+            "value": 0.20000000298023224
+          },
+          {
+            "id": 5,
+            "value": 0.75
+          },
+          {
+            "id": 6,
+            "value": 0.019999999552965164
+          },
+          {
+            "id": 7,
+            "value": 0.20000000298023224
+          },
+          {
+            "id": 8,
+            "value": 0.25
+          },
+          {
+            "id": 9,
+            "value": 0.25
+          },
+          {
+            "id": 10,
+            "value": 0.6800000071525574
+          },
+          {
+            "id": 11,
+            "value": 0.75
+          }
+        ],
+        "plugin_id": "builtin.basic_synth"
+      },
+      "kind": "instrument",
+      "name": "Pluck Chords",
+      "sends": [
+        {
+          "aux_track_id": 3,
+          "enabled": true,
+          "gain_db": -7.0,
+          "pre_fader": false
+        },
+        {
+          "aux_track_id": 4,
+          "enabled": true,
+          "gain_db": -6.0,
+          "pre_fader": false
+        }
+      ],
+      "strip": {
+        "gain_db": -3.0,
+        "mute": false,
+        "pan": 0.15000000596046448,
+        "solo": false
+      }
+    }
+  ],
+  "transport": {
+    "bpm": 120.0,
+    "loop": {
+      "enabled": true,
+      "end_beat": 16.0,
+      "start_beat": 0.0
+    },
+    "time_signature": [
+      4,
+      4
+    ]
+  }
+}

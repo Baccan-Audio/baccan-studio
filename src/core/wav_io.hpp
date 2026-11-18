@@ -1,0 +1,21 @@
+#pragma once
+
+#include "core/project_model.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+
+namespace baccan::core {
+
+/// Decodes a WAV file (16/24/32-bit PCM or 32-bit IEEE float, mono or stereo) into RAM for an
+/// Audio Clip (SPEC CL-2). Returns nullptr if the file cannot be read or is not a valid WAV.
+std::shared_ptr<AudioClipBuffer> load_wav_file(const std::filesystem::path& path);
+
+/// Writes stereo floating-point samples (`[-1.0, 1.0]`) to a 16-bit PCM stereo RIFF/WAVE file
+/// (SPEC PS-6, D-008).
+bool write_wav_file(const std::filesystem::path& path, const float* left, const float* right,
+                    std::size_t frame_count, std::uint32_t sample_rate = 48000);
+
+} // namespace baccan::core

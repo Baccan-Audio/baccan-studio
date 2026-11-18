@@ -1,0 +1,235 @@
+Specifica Tecnica & Blueprint per Agente AI (Antigravity)
+Progetto: Baccan Studio — Open-Source Linux DAW (Prototipo v0.1)
+Curiosità sul nome (da includere nel README.md del repository):Il nome Baccan Studio nasce dal genovese (zeneize) baccàn, parola dal doppio significato perfetto per una workstation musicale: richiama da un lato il "baccano" e l'energia sonora, ma nella tradizione marittima ligure o Baccàn è soprattutto il capitano, colui che tiene il timone e comanda la nave — un rimando diretto al Master e al controllo totale sul proprio suono.
+________________
+
+
+1. Visione del Progetto e Obiettivi MVP
+Realizzare il prototipo funzionante (v0.1) di Baccan Studio, una Digital Audio Workstation (DAW) nativa per Linux, open source, scritta in C++20, con rendering UI interamente accelerato via GPU.
+Il workflow combina il meglio di due mondi:
+* Gestione Finestre alla FL Studio: tutte le viste principali (Timeline, Mixer, Piano Roll, Browser) e tutte le finestre dei plugin possono essere "staccate" (Detached) in qualsiasi momento come finestre native indipendenti del sistema operativo su setup multi-monitor.
+* Architettura Tracce & Mixer ordinata alla Bitwig / Ableton: collegamento automatico 1:1 tra ogni traccia della Timeline (Audio o Instrument) e il rispettivo canale nel Mixer (niente assegnazioni manuali caotiche), affiancato da Tracce Ausiliarie (Aux / Return Bus) dedicate agli effetti in parallelo tramite mandate (Send Pre/Post-Fader).
+
+
+Il prototipo deve nascere con quattro pilastri architetturali fin dal giorno zero:
+
+
+1. Motore Audio Real-Time Lock-Free nativo per PipeWire/JACK e ALSA con grafo DAG a stadi paralleli (Source Tracks -> Aux Bus -> Master).
+2. UI GPU-Accelerated moderna e familiare con supporto multi-viewport (finestre detached) e embedding X11 robusto per plugin nativi e Windows (Kontakt, reFX Nexus tramite Wine/yabridge).
+3. Sistema di Estensioni di Terze Parti (Baccan Extension SDK) basato su ABI C stabile per permettere a sviluppatori esterni di estendere UI, MIDI, controller e workflow senza ricompilare il core.
+4. Predisposizione AI a Due Livelli (Two-Layer AI Architecture): un server MCP (Model Context Protocol) integrato per il controllo semantico e compositivo della DAW da parte di agenti AI, affiancato da un layer asincrono per worker DSP/AI pesanti fuori dal thread real-time.
+
+
+________________
+
+
+2. Stack Tecnologico Obbligatorio (Vincoli per l'Agente)
+* Linguaggio & Namespace: C++20 (-std=c++20, -Wall -Wextra -Werror, zero eccezioni e zero RTTI nel modulo DSP real-time), namespace principale baccan.
+* Build System: CMake (>= 3.25) + Ninja, gestione dipendenze tramite FetchContent o sottomoduli Git puliti.
+* Windowing & GPU Rendering: SDL3 + Vulkan (con fallback OpenGL 4.6) + Dear ImGui (branch docking) con ImGuiConfigFlags_ViewportsEnable e ImGuiConfigFlags_DockingEnable attivi, arricchito da un tema custom moderno e rendering vettoriale custom tramite ImDrawList per timeline, waveform, meter a 60/120 FPS e knob.
+* Audio & MIDI Backend: libjack (compatibile nativamente con PipeWire tramite pipewire-jack) come backend primario + ALSA (libasound) come fallback hardware diretto.
+* Plugin Audio Supportati:
+   * CLAP (tramite header ufficiali clap C ABI - priorità 1 per l'implementazione dell'host).
+   * VST3 (tramite vst3sdk ufficiale Steinberg per Linux x86_64-linux).
+   * Compatibilità Windows VST3/CLAP (Kontakt / Nexus): garantita nativamente supportando i .so generati da yabridge, eseguendo i plugin in processi worker dedicati (Out-of-Process Sandboxing) e gestendo l'embedding grafico X11 (XEmbed / kPlatformTypeX11EmbedWindowID).
+* IPC & AI Protocol:nlohmann/json per serializzazione progetto (.baccan.json) e protocollo JSON-RPC 2.0 / MCP su stdio e socket locale Unix/HTTP SSE.
+
+
+________________
+
+
+3. Regole Architetturali Ferree (Invarianti di Sistema)
+3.1 Real-Time Audio Safety (Zero Compromessi)
+All'interno del callback AudioEngine::process(uint32_t nframes) eseguito dal thread real-time di PipeWire/JACK/ALSA è TASSATIVAMENTE VIETATO:
+
+
+* Allocare o deallocare memoria sull'heap (new, delete, malloc, free, ridimensionamento di std::vector o std::string).
+* Acquisire lock bloccanti (std::mutex, pthread_mutex_lock, std::condition_variable).
+* Effettuare operazioni di I/O su disco, socket di rete, logging sincrono o system call bloccanti.
+
+
+Pattern di comunicazione obbligatorio:
+
+
+* UI / MCP Thread -> Audio Thread: coda circolare lock-free SPSC (Single-Producer Single-Consumer) di comandi tipizzati (EngineCommand a dimensione fissa o puntatori a piani di esecuzione DAG immutabili pre-allocati sul main thread e scambiati atomicamente).
+* Audio Thread -> UI Thread (Metering, Posizione Playhead, Oscilloscopi): buffer atomici o ring buffer SPSC lock-free dedicati alla telemetria visiva, letti dalla GPU a ogni frame senza rallentare il DSP.
+* Garbage Collection dei Nodi Audio: i nodi, le tracce o i plugin rimossi dal grafo audio non vengono distrutti nel thread audio, ma spinti in una coda SPSC "graveyard" svuotata periodicamente da un thread di manutenzione non real-time.
+3.2 Modello di Routing 1:1 + Tracce Ausiliarie (Aux / Return Bus)
+Baccan Studio adotta un modello di routing rigoroso, pulito e privo di assegnazioni manuali ridondanti:
+1. Source Tracks (Audio Track & Instrument Track): ogni traccia creata nella Timeline possiede un track_id univoco e genera automaticamente la propria Channel Strip corrispondente 1:1 nel Mixer (condividendo nome, colore, ordine, catena Insert, Pan, Fader, Mute/Solo e Meter).
+   1. Instrument Track: riceve Clip/input MIDI -> alimenta 1 slot Instrument Plugin (CLAP/VST3 o Synth interno) -> attraversa N slot Audio FX Insert in serie -> Fader/Pan -> uscita verso Master + eventuali Send.
+   2. Audio Track: legge Clip Audio / input scheda -> attraversa N slot Audio FX Insert in serie -> Fader/Pan -> uscita verso Master + eventuali Send.
+2. Aux / Return Tracks (Elaborazione Parallela): tracce dedicate agli effetti paralleli (es. riverberi, delay, New York compression). Ogni Source Track può attivare mandate Send (configurabili Pre-Fader o Post-Fader con gain indipendente) verso qualsiasi Aux Track.
+3. Ordine Topologico del Grafo DSP (3 Stadi):
+   1. Stadio 1: tutte le Source Tracks vengono processate (indipendenti tra loro, pronte per esecuzione multi-core).
+   2. Stadio 2: tutte le Aux Tracks accumulano i buffer pesati dai Send attivi, processano la propria catena di FX Insert in parallelo e applicano il proprio Fader/Pan.
+   3. Stadio 3: il Master Bus somma le uscite Post-Fader di Source Tracks e Aux Tracks, processa gli Insert Master e scrive nei buffer di uscita PipeWire/JACK/ALSA. Il grafo rifiuta cicli di feedback tra Aux Tracks.
+3.3 Gestione Finestre "Detached" & Compatibilità X11 / Wayland per Kontakt e Nexus
+* Poiché i plugin Windows eseguiti sotto Wine/yabridge (inclusi Native Instruments Kontakt e reFX Nexus) utilizzano superfici Win32/Direct2D/OpenGL mappate su finestre X11, su sessioni Linux Wayland Baccan Studio inizializza SDL3 preferendo il backend X11/XWayland (SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11") configurabile da impostazioni) per l'MVP.
+* Questo garantisce contemporaneamente:
+   1. Posizionamento assoluto (X, Y) multi-monitor affidabile per tutte le finestre Detached (Timeline, Mixer, Piano Roll, Plugin).
+   2. Incastonamento nativo senza crash o schermi bianchi delle GUI dei plugin tramite window handle X11 (Window XID) passato a clap_gui->set_parent() e IPlugView::attached(), con integrazione dei file descriptor POSIX (clap_host_posix_fd_support / IRunLoop VST3) nel loop eventi principale.
+3.4 Out-of-Process Plugin Hosting (Audio Sandbox)
+Ogni istanza (o gruppo configurabile) di plugin di terze parti può girare in un eseguibile figlio leggero (baccan-plugin-worker):
+
+
+* Control Plane: Unix Domain Socket per caricamento binario .so/.vst3/.clap, salvataggio stato chunk, apertura/ridimensionamento GUI.
+* Audio Data Plane: blocco di memoria condivisa POSIX (shm_open + mmap) contenente i buffer audio float32 multi-canale e gli eventi MIDI/parametri del blocco corrente, sincronizzato tramite semafori leggeri/futex con timeout di sicurezza (se un plugin Windows va in freeze o crash, il motore audio fa bypass automatico dello slot senza interrompere la riproduzione di Baccan Studio).
+
+
+________________
+
+
+4. Struttura del Repository (Layout CMake)
+
+
+baccan-studio/
+├── CMakeLists.txt
+├── README.md                        # Include visione del progetto e curiosità sul nome genovese "Baccàn"
+├── SPEC.md                          # Questo documento di specifica per gli agenti di sviluppo
+├── include/
+│   └── baccan_sdk/
+│       └── baccan_extension_api.h   # Header C puro per estensioni DAW di terze parti
+├── src/
+│   ├── main.cpp                     # Entry point di baccan-studio
+│   ├── core/
+│   │   ├── spsc_queue.hpp           # Ring buffer lock-free SPSC
+│   │   ├── command_bus.hpp          # Dispatcher centrale (UI + MCP + Estensioni -> ProjectModel / Undo-Redo)
+│   │   └── project_model.hpp        # Modello dati 1:1 Tracks (Audio/Instrument), Aux Tracks, Sends e Master
+│   ├── audio/
+│   │   ├── audio_engine.hpp/.cpp    # Gestione PipeWire/JACK e ALSA
+│   │   ├── audio_graph.hpp/.cpp     # Grafo DAG a 3 stadi (Sources -> Aux -> Master) lock-free per il thread RT
+│   │   ├── transport.hpp/.cpp       # BPM, sample position, loop points, metronomo
+│   │   └── channel_strip.hpp/.cpp   # Instrument slot, FX Inserts, Pre/Post Sends, Gain, Pan, Mute/Solo, Peak/RMS
+│   ├── plugins/
+│   │   ├── plugin_scanner.hpp/.cpp  # Scansione asincrona ~/.clap, ~/.vst3, /usr/lib/clap, /usr/lib/vst3 (inclusi wrapper yabridge)
+│   │   ├── clap_host.hpp/.cpp       # Implementazione completa host CLAP + POSIX FD + X11 GUI
+│   │   ├── vst3_host.hpp/.cpp       # Implementazione host VST3 + IRunLoop Linux + X11 GUI
+│   │   └── sandbox_ipc.hpp/.cpp     # Shared memory + Unix socket per isolamento crash plugin
+│   ├── ui/
+│   │   ├── app_shell.hpp/.cpp       # Ciclo SDL3 + Vulkan/OpenGL + ImGui Multi-Viewport
+│   │   ├── theme.hpp/.cpp           # Stile moderno scuro ad alto contrasto, font nitidi, rendering vettoriale
+│   │   ├── panels/
+│   │   │   ├── transport_bar.cpp    # Play, Stop, Rec, BPM, CPU Load, XRun counter
+│   │   │   ├── timeline_view.cpp    # Tracce Audio/Instrument 1:1 + corsie Aux opzionali, Clip MIDI/Audio, zoom GPU
+│   │   │   ├── mixer_view.cpp       # Strip sincronizzate 1:1 con la Timeline, sezione Aux Returns, Send knobs, "Detached"
+│   │   │   ├── piano_roll_view.cpp  # Editor note MIDI e velocity con finestra staccabile
+│   │   │   └── plugin_window.cpp    # Finestra host nativa/X11 sempre staccabile fuori dalla main window
+│   ├── extensions/
+│   │   └── extension_manager.cpp    # Caricamento dinamico (.so) di estensioni da ~/.config/baccan-studio/extensions/
+│   └── ai/
+│       ├── mcp_server.hpp/.cpp      # Layer 1 AI: Server Model Context Protocol (JSON-RPC 2.0)
+│       └── ai_dsp_worker.hpp/.cpp   # Layer 2 AI: Task runner asincrono per elaborazione generativa/audio offline
+└── worker/
+    └── plugin_worker_main.cpp       # Eseguibile baccan-plugin-worker per sandboxing dei plugin
+
+________________
+
+
+5. Specifica dei Moduli Chiave di Estendibilità e AI
+5.1 Architettura "Two-Layer AI" (Integrazione Nativa)
+Baccan Studio espone un'architettura AI nativa divisa in due livelli netti:
+
+
+Layer 1 — Control & Compositional Layer (Embedded MCP Server):
+Un server MCP (Model Context Protocol) integrato gira su un thread di servizio dedicato (trasporto Unix Socket / SSE locale per client esterni o agenti desktop/IDE, più client interno). Tutte le mutazioni passano attraverso il CommandBus centrale della DAW (garantendo thread-safety e supporto immediato a Undo/Redo per ogni azione compiuta dall'AI!):
+
+
+* MCP Resources esposte (sola lettura strutturata):
+   * baccan://project/summary -> BPM, signature, durata, lista tracce (Audio, Instrument, Aux) e stato transport.
+   * baccan://tracks/{track_id} -> tipo traccia, clip presenti, note MIDI, parametri strip 1:1, mandate Send attive e catena plugin.
+   * baccan://plugins/{instance_id}/parameters -> elenco completo parametri esposti dal VST3/CLAP con ID, nome, valore normalizzato e stringa leggibile (es. "Cutoff: 1240 Hz").
+   * baccan://mixer/routing -> matrice completa Source Tracks -> Sends (Pre/Post) -> Aux Tracks -> Master e livelli dBFS di picco/RMS recenti.
+* MCP Tools esposti (azioni atomiche e batch):
+   * transport_set_state(playing, bpm, position_beats)
+   * track_create(name, kind, color) (dove kind è "instrument", "audio" oppure "aux")
+   * clip_create_midi(track_id, start_beat, length_beats, notes_array)
+   * plugin_load(track_id, slot_role, slot_index, plugin_id) (dove slot_role è "instrument" o "insert_fx")
+   * plugin_set_param(instance_id, param_id, normalized_value)
+   * mixer_set_strip(track_id, gain_db, pan, mute, solo)
+   * send_set_routing(source_track_id, aux_track_id, enabled, gain_db, pre_fader)
+
+
+Layer 2 — Generative & DSP AI Worker Layer (Asincrono / Offline & Near-Real-Time):
+Un gestore di job in background (AiDspWorkerPool) che può comunicare con runtime AI locali (es. server ONNX Runtime / Ollama / modelli audio custom via IPC o gRPC/HTTP locale) passando path o buffer audio renderizzati in RAM:
+
+
+* Permette a moduli futuri o estensioni di eseguire Stem Separation, Audio-to-MIDI, generazione sample o Smart Mixing su una traccia/clip e re-iniettare il risultato nella Timeline come nuove tracce tramite il CommandBus, con zero impatto sul thread audio real-time.
+5.2 SDK per Estensioni di Terze Parti (baccan_extension_api.h)
+Oltre ai plugin audio standard (CLAP/VST3), Baccan Studio permette a sviluppatori terzi di creare Estensioni DAW tramite include/baccan_sdk/baccan_extension_api.h con ABI C pura e versionata:
+
+
+
+
+
+
+
+
+#ifndef BACCAN_EXTENSION_API_H
+#define BACCAN_EXTENSION_API_H
+
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
+#define BACCAN_EXT_API_VERSION 1
+
+
+typedef struct BaccanHostApi {
+    uint32_t api_version;
+    void (*register_action)(const char* action_id, const char* label, void (*callback)(void* user_data), void* user_data);
+    void (*register_custom_panel)(const char* panel_id, const char* title, void (*render_cb)(void* imgui_ctx, void* user_data), void* user_data);
+    bool (*dispatch_json_command)(const char* json_cmd, char* response_buf, size_t buf_size);
+} BaccanHostApi;
+
+
+// Simbolo esportato da ogni estensione .so in ~/.config/baccan-studio/extensions/
+bool baccan_extension_init(const BaccanHostApi* host);
+void baccan_extension_shutdown(void);
+
+
+#ifdef __cplusplus
+}
+#endif
+
+
+#endif // BACCAN_EXTENSION_API_H
+
+Grazie a dispatch_json_command condiviso con il motore MCP, qualsiasi estensione di terze parti ha automaticamente accesso alle stesse identiche primitive sicure di controllo di tracce 1:1, Aux Sends, MIDI, mixer e plugin.
+
+
+________________
+
+
+6. Piano di Implementazione Step-by-Step per Antigravity (Milestones)
+Istruzioni operative per l'agente Antigravity: implementa il prototipo Baccan Studio seguendo rigorosamente l'ordine delle milestone sottostanti, verificando la compilazione pulita e i test al termine di ogni fase prima di procedere alla successiva. Crea subito anche un README.md curato che includa la nota etimologica genovese su Baccàn.
+Milestone 1: Scaffolding CMake, README, App Shell GPU & Finestre Detached
+4. Configura CMakeLists.txt (target principale baccan-studio) con C++20, SDL3, OpenGL/Vulkan backend, Dear ImGui (docking branch con ViewportsEnable) e genera README.md con la curiosità su Baccàn.
+5. Implementa AppShell con forzatura opzionale backend X11 sotto Wayland per garantire finestre OS indipendenti posizionabili ovunque.
+6. Crea il layout base con Docking centrale e 3 pannelli: Transport Bar, Timeline View e Mixer View, ciascuno dotato di un toggle "Detached (Finestra Indipendente)" che sgancia il pannello fuori dalla main window salvandone stato e geometria.
+7. Verifica:baccan-studio compila senza warning, gira a 60+ FPS con accelerazione GPU e permette di trascinare il Mixer fuori dalla finestra principale su un secondo schermo.
+Milestone 2: Motore Audio PipeWire/JACK, Grafo 1:1 + Aux Lock-Free & Synth di Test
+1. Implementa SpscQueue<T> (con unit test dedicati per concorrenza) e AudioEngine collegato a libjack (testabile direttamente su PipeWire).
+2. Implementa AudioGraph a 3 stadi (Source Tracks -> Aux Return Tracks con Send Pre/Post-Fader -> Master Bus), Transport atomico e un synth polifonico interno di test (saw/sine + ADSR) più un effetto delay/reverb interno minimale per testare subito le mandate parallele sulle tracce Aux.
+3. Sincronizza 1:1 le tracce create con le Channel Strip della MixerView (distinguendo visivamente Source Tracks, Aux Tracks e Master) con calcolo Peak/RMS atomico e meter fluidi GPU.
+4. Verifica: creando una Instrument Track e una Aux Track con effetto in parallelo, il suono esce tramite PipeWire con 0 allocazioni sul thread RT e il potenziometro Send dosa correttamente il segnale verso il bus Aux.
+Milestone 3: Timeline View, Clip MIDI/Audio & Piano Roll Staccabile
+1. Completa ProjectModel e CommandBus (con supporto Undo/Redo e salvataggio/caricamento progetto in .baccan.json).
+2. Implementa nella TimelineView la creazione di tracce (che appaiono istantaneamente nel Mixer) e l'editing su griglia temporale di Clip MIDI e Clip Audio WAV pre-caricate in RAM.
+3. Implementa la PianoRollView (apribile con doppio click su una Clip MIDI e staccabile su finestra separata) per inserire, cancellare e allungare note MIDI riprodotte in tempo reale dal motore audio.
+Milestone 4: Hosting Plugin CLAP & VST3 + Supporto Windows (yabridge / X11 GUI)
+1. Implementa PluginScanner come processo separato (così un plugin difettoso durante la scansione non chiude la DAW) che indicizza i plugin CLAP e VST3 presenti nei path standard Linux (inclusi i .so generati da yabridge per Kontakt e Nexus).
+2. Implementa ClapHost (e successivamente Vst3Host) caricabili nello slot Instrument delle Instrument Tracks e negli slot FX Insert di Source Tracks, Aux Tracks e Master.
+3. Implementa PluginWindow: una finestra nativa OS dedicata per la GUI del plugin che passa l'X11 Window ID al plugin e registra i timer/FD POSIX nel loop principale della UI.
+4. Prepara lo scheletro IPC (shm_open + Unix socket) per l'hosting out-of-process baccan-plugin-worker.
+Milestone 5: Server MCP (AI Layer) & SDK Estensioni di Terze Parti
+1. Implementa McpServer conforme a JSON-RPC 2.0 che espone le Resources baccan:// e i Tools definiti nella Sezione 5.1 (incluso il controllo dei Send verso le tracce Aux), instradando ogni modifica verso il CommandBus.
+2. Implementa ExtensionManager che carica file .so tramite baccan_extension_api.h, e compila un'estensione di esempio (hello_baccan_ext.so) che registra un pannello custom nella DAW.
+3. Scrivi uno script Python di test (tools/test_mcp_client.py) che si collega via MCP a Baccan Studio, crea una Instrument Track, una Aux Track per il riverbero parallelo, imposta il Send, inserisce una progressione di accordi MIDI e avvia il Play.

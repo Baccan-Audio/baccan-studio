@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: Docs lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Markdown lint
+        uses: DavidAnson/markdownlint-cli2-action@v19
+        with:
+          config: .markdownlint.yaml
+          globs: |
+            *.md
+            docs/**/*.md
+      - name: Link check
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --offline --no-progress '*.md' 'docs/**/*.md'
+          fail: true
+
+  build:
+    name: Build & test (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for CMake project
+        id: guard
+        run: |
+          if [ -f CMakeLists.txt ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; echo "No CMakeLists.txt yet — skipping build."; fi
+
+      - name: Install dependencies
+        if: steps.guard.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang \
+            libjack-jackd2-dev libasound2-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev \
+            libgl1-mesa-dev libvulkan-dev libwayland-dev libxkbcommon-dev
+
+      - name: Configure
+        if: steps.guard.outputs.present == 'true'
+        env:
+          CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
+          CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+
+      - name: Build
+        if: steps.guard.outputs.present == 'true'
+        run: cmake --build build
+
+      - name: Test
+        if: steps.guard.outputs.present == 'true'
+        run: ctest --test-dir build --output-on-failure

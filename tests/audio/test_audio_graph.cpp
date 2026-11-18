@@ -1,0 +1,128 @@
+#include "audio/audio_graph.hpp"
+#include "audio/rt_alloc_guard.hpp"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <cstdint>
+
+using namespace baccan::audio;
+using Catch::Approx;
+
+TEST_CASE("AudioGraph rejects Aux-to-Aux sends and routing cycles (SPEC RO-2, RO-3)",
+          "[audio][graph]") {
+    REQUIRE_FALSE(AudioGraph::has_routing_cycle({{1, 2}, {2, 3}}));
+    REQUIRE(AudioGraph::has_routing_cycle({{1, 1}}));
+    REQUIRE(AudioGraph::has_routing_cycle({{1, 2}, {2, 1}}));
+    REQUIRE(AudioGraph::has_routing_cycle({{1, 2}, {2, 3}, {3, 1}}));
+
+    AudioGraph graph;
+    const std::uint32_t src_id = graph.add_track(TrackKind::Instrument, "Synth");
+    const std::uint32_t aux1_id = graph.add_track(TrackKind::Aux, "Aux 1");
+    const std::uint32_t aux2_id = graph.add_track(TrackKind::Aux, "Aux 2");
+
+    // Valid: Source -> Aux
+    REQUIRE(graph.configure_send(src_id, 0, aux1_id, -6.0F, false, true));
+
+    // Invalid: Aux -> Aux (rejected by RO-2 / RO-3)
+    REQUIRE_FALSE(graph.configure_send(aux1_id, 0, aux2_id, 0.0F, false, true));
+
+    // Invalid: Source -> Source
+    REQUIRE_FALSE(graph.configure_send(src_id, 1, src_id, 0.0F, false, true));
+
+    // Invalid: Master -> Aux
+    REQUIRE_FALSE(
+        graph.configure_send(ChannelStrip::kMasterTrackId, 0, aux1_id, 0.0F, false, true));
+}
+
+TEST_CASE("AudioGraph 3-stage routing, Send knob scaling and Pre/Post-Fader behaviour",
+          "[audio][graph]") {
+    constexpr std::uint32_t kFrames = 128;
+    AudioGraph graph;
+    Graveyard graveyard;
+    graph.prepare(48000.0, kFrames);
+
+    const std::uint32_t src_id = graph.add_track(TrackKind::Audio, "Audio In");
+    const std::uint32_t aux_id = graph.add_track(TrackKind::Aux, "Aux Return");
+
+    ChannelStrip* src = graph.find_strip(src_id);
+    ChannelStrip* aux = graph.find_strip(aux_id);
+    REQUIRE(src != nullptr);
+    REQUIRE(aux != nullptr);
+
+    std::array<float, kFrames> ones{};
+    ones.fill(0.5F);
+    std::array<float, kFrames> out_l{};
+    std::array<float, kFrames> out_r{};
+
+    // 1. Send disabled -> Aux receives 0, Master receives only Source (0.5).
+    graph.configure_send(src_id, 0, aux_id, 0.0F, false, false);
+    src->accumulate_input(ones.data(), ones.data(), kFrames, 1.0F);
+    graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    REQUIRE(aux->meter_snapshot().peak_l == Approx(0.0F));
+    REQUIRE(out_l[kFrames - 1] == Approx(0.5F).margin(1e-3F));
+
+    // 2. Send enabled at 0 dB (unity) -> Aux receives 0.5, Master sums Source (0.5) + Aux (0.5)
+    // = 1.0.
+    graph.configure_send(src_id, 0, aux_id, 0.0F, false, true);
+    src->accumulate_input(ones.data(), ones.data(), kFrames, 1.0F);
+    graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    const float aux_peak_0db = aux->meter_snapshot().peak_l;
+    REQUIRE(aux_peak_0db == Approx(0.5F).margin(1e-3F));
+    REQUIRE(out_l[kFrames - 1] == Approx(1.0F).margin(1e-3F));
+
+    // 3. Send knob scaled to -6.0 dB (~0.501187x) -> Aux peak scales down by half!
+    aux->reset_meter();
+    graph.apply_command_rt(EngineCommand::make_send_gain_db(src_id, 0, -6.0F));
+    src->accumulate_input(ones.data(), ones.data(), kFrames, 1.0F);
+    graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    const float expected_aux = 0.5F * ChannelStrip::db_to_linear(-6.0F);
+    REQUIRE(aux->meter_snapshot().peak_l == Approx(expected_aux).margin(1e-3F));
+
+    // 4. Post-fader vs Pre-fader send when Source fader is pulled to -60 dB (-inf):
+    // First pull Source fader to -60 dB and run a few blocks so the fader smoother settles to 0.
+    graph.apply_command_rt(EngineCommand::make_strip_gain_db(src_id, -60.0F));
+    for (int i = 0; i < 16; ++i) {
+        src->accumulate_input(ones.data(), ones.data(), kFrames, 1.0F);
+        graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    }
+    aux->reset_meter();
+    src->accumulate_input(ones.data(), ones.data(), kFrames, 1.0F);
+    graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    // Post-fader send is silent when Source fader is at -inf.
+    REQUIRE(aux->meter_snapshot().peak_l < 1e-3F);
+
+    // Switch Send to Pre-Fader: Aux receives signal even with Source fader at -inf!
+    graph.apply_command_rt(EngineCommand::make_send_pre_fader(src_id, 0, true));
+    aux->reset_meter();
+    src->accumulate_input(ones.data(), ones.data(), kFrames, 1.0F);
+    graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    REQUIRE(aux->meter_snapshot().peak_l == Approx(expected_aux).margin(1e-3F));
+}
+
+TEST_CASE("AudioGraph atomic plan swap retires removed tracks to Graveyard with 0 RT allocations",
+          "[audio][graph][rt]") {
+    constexpr std::uint32_t kFrames = 128;
+    AudioGraph graph;
+    Graveyard graveyard;
+    graph.prepare(48000.0, kFrames);
+
+    const std::uint32_t t1 = graph.add_track(TrackKind::Instrument, "Track 1");
+    const std::uint32_t t2 = graph.add_track(TrackKind::Instrument, "Track 2");
+    REQUIRE(graph.remove_track(t2));
+
+    std::array<float, kFrames> out_l{};
+    std::array<float, kFrames> out_r{};
+
+    reset_rt_alloc_violations();
+    {
+        const ScopedRtAudioGuard guard;
+        graph.process_rt(out_l.data(), out_r.data(), kFrames, 48000.0, 120.0, graveyard);
+    }
+    REQUIRE(rt_alloc_violations() == 0);
+    REQUIRE(graveyard.pending_count() >= 2); // Old plan + removed Track 2
+    REQUIRE(graveyard.drain() >= 2);
+    REQUIRE(graph.find_strip(t1) != nullptr);
+    REQUIRE(graph.find_strip(t2) == nullptr);
+}

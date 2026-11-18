@@ -1,0 +1,463 @@
+#include "core/project_io.hpp"
+
+#include "baccan/version.hpp"
+#include "core/wav_io.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace baccan::core {
+
+namespace {
+
+using json = nlohmann::json;
+
+std::string color_to_hex(std::uint32_t rgba) {
+    char buf[16]{};
+    const unsigned r = (rgba >> 24U) & 0xFFU;
+    const unsigned g = (rgba >> 16U) & 0xFFU;
+    const unsigned b = (rgba >> 8U) & 0xFFU;
+    const unsigned a = rgba & 0xFFU;
+    if (a == 0xFFU) {
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
+    } else {
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X%02X", r, g, b, a);
+    }
+    return buf;
+}
+
+std::uint32_t hex_to_color(std::string_view hex, std::uint32_t fallback = 0xE0A030FF) noexcept {
+    if (hex.size() != 7 && hex.size() != 9) {
+        return fallback;
+    }
+    if (hex[0] != '#') {
+        return fallback;
+    }
+    std::uint32_t val = 0;
+    const auto [ptr, ec] = std::from_chars(hex.data() + 1, hex.data() + hex.size(), val, 16);
+    if (ec != std::errc{} || ptr != hex.data() + hex.size()) {
+        return fallback;
+    }
+    if (hex.size() == 7) {
+        return (static_cast<std::uint32_t>(val) << 8U) | 0xFFU;
+    }
+    return static_cast<std::uint32_t>(val);
+}
+
+const char* category_to_str(TrackCategory kind) noexcept {
+    switch (kind) {
+    case TrackCategory::Instrument:
+        return "instrument";
+    case TrackCategory::Audio:
+        return "audio";
+    case TrackCategory::Aux:
+        return "aux";
+    }
+    return "instrument";
+}
+
+TrackCategory str_to_category(std::string_view s) noexcept {
+    if (s == "audio") {
+        return TrackCategory::Audio;
+    }
+    if (s == "aux") {
+        return TrackCategory::Aux;
+    }
+    return TrackCategory::Instrument;
+}
+
+json strip_to_json(const StripModel& strip) {
+    return json{
+        {"gain_db", strip.gain_db},
+        {"pan", strip.pan},
+        {"mute", strip.mute},
+        {"solo", strip.solo},
+    };
+}
+
+StripModel strip_from_json(const json& j) {
+    StripModel s;
+    if (!j.is_object()) {
+        return s;
+    }
+    s.gain_db = j.value("gain_db", 0.0F);
+    s.pan = j.value("pan", 0.0F);
+    s.mute = j.value("mute", false);
+    s.solo = j.value("solo", false);
+    return s;
+}
+
+json device_to_json(const DeviceInstanceModel& dev) {
+    json params_arr = json::array();
+    for (const auto& [pid, val] : dev.params) {
+        params_arr.push_back(json{{"id", pid}, {"value", val}});
+    }
+    json out{
+        {"instance_id", dev.instance_id},
+        {"plugin_id", dev.plugin_id},
+        {"params", std::move(params_arr)},
+    };
+    if (!dev.state_b64.empty()) {
+        out["state_b64"] = dev.state_b64;
+    }
+    return out;
+}
+
+std::optional<DeviceInstanceModel> device_from_json(const json& j) {
+    if (!j.is_object() || !j.contains("plugin_id") || !j["plugin_id"].is_string()) {
+        return std::nullopt;
+    }
+    DeviceInstanceModel dev;
+    dev.instance_id = j.value("instance_id", 1U);
+    dev.plugin_id = j["plugin_id"].get<std::string>();
+    dev.state_b64 = j.value("state_b64", std::string{});
+    if (j.contains("params") && j["params"].is_array()) {
+        for (const auto& p : j["params"]) {
+            if (p.is_object() && p.contains("id") && p.contains("value")) {
+                dev.params.emplace_back(p["id"].get<std::uint32_t>(), p["value"].get<float>());
+            }
+        }
+    }
+    return dev;
+}
+
+json track_to_json(const TrackModel& trk) {
+    json inserts_arr = json::array();
+    for (std::size_t i = 0; i < TrackModel::kMaxInserts; ++i) {
+        if (const auto& slot_opt = trk.inserts[i]; slot_opt.has_value()) {
+            json ins = device_to_json(*slot_opt);
+            ins["slot_index"] = i;
+            inserts_arr.push_back(std::move(ins));
+        }
+    }
+
+    json sends_arr = json::array();
+    for (const SendModel& snd : trk.sends) {
+        sends_arr.push_back(json{
+            {"aux_track_id", snd.aux_track_id},
+            {"enabled", snd.enabled},
+            {"gain_db", snd.gain_db},
+            {"pre_fader", snd.pre_fader},
+        });
+    }
+
+    json clips_arr = json::array();
+    for (const ClipModel& clp : trk.clips) {
+        json cj{
+            {"id", clp.clip_id},
+            {"type", clp.kind == ClipKind::Audio ? "audio" : "midi"},
+            {"name", clp.name},
+            {"start_beat", clp.start_beat},
+            {"length_beats", clp.length_beats},
+        };
+        if (clp.kind == ClipKind::Midi) {
+            json notes_arr = json::array();
+            for (const MidiNote& n : clp.notes) {
+                notes_arr.push_back(json{
+                    {"id", n.note_id},
+                    {"pitch", n.pitch},
+                    {"velocity", n.velocity},
+                    {"start_beat", n.start_beat},
+                    {"length_beats", n.length_beats},
+                });
+            }
+            cj["notes"] = std::move(notes_arr);
+        } else {
+            cj["audio_path"] = clp.audio_path;
+        }
+        clips_arr.push_back(std::move(cj));
+    }
+
+    json out{
+        {"id", trk.track_id},
+        {"kind", category_to_str(trk.kind)},
+        {"name", trk.name},
+        {"color", color_to_hex(trk.color_rgba)},
+        {"strip", strip_to_json(trk.strip)},
+        {"inserts", std::move(inserts_arr)},
+    };
+    if (trk.instrument.has_value()) {
+        out["instrument"] = device_to_json(*trk.instrument);
+    }
+    if (trk.kind != TrackCategory::Aux) {
+        out["sends"] = std::move(sends_arr);
+        out["clips"] = std::move(clips_arr);
+    }
+    return out;
+}
+
+TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir) {
+    TrackModel trk;
+    trk.track_id = j.value("id", 1U);
+    trk.kind = str_to_category(j.value("kind", std::string{"instrument"}));
+    trk.name = j.value("name", std::string{"Track"});
+    trk.color_rgba = hex_to_color(j.value("color", std::string{"#E0A030"}));
+    if (j.contains("strip")) {
+        trk.strip = strip_from_json(j["strip"]);
+    }
+    if (j.contains("instrument")) {
+        trk.instrument = device_from_json(j["instrument"]);
+    }
+    if (j.contains("inserts") && j["inserts"].is_array()) {
+        std::size_t fallback_slot = 0;
+        for (const auto& ins_j : j["inserts"]) {
+            const std::size_t slot = ins_j.value("slot_index", fallback_slot);
+            if (slot < TrackModel::kMaxInserts) {
+                trk.inserts[slot] = device_from_json(ins_j);
+            }
+            ++fallback_slot;
+        }
+    }
+    if (j.contains("sends") && j["sends"].is_array()) {
+        for (const auto& sj : j["sends"]) {
+            if (sj.is_object()) {
+                SendModel s;
+                s.aux_track_id = sj.value("aux_track_id", 0U);
+                s.enabled = sj.value("enabled", true);
+                s.gain_db = sj.value("gain_db", -6.0F);
+                s.pre_fader = sj.value("pre_fader", false);
+                trk.sends.push_back(s);
+            }
+        }
+    }
+    if (j.contains("clips") && j["clips"].is_array()) {
+        for (const auto& cj : j["clips"]) {
+            if (!cj.is_object()) {
+                continue;
+            }
+            ClipModel clp;
+            clp.clip_id = cj.value("id", 1U);
+            const std::string ctype = cj.value("type", std::string{"midi"});
+            clp.kind = (ctype == "audio") ? ClipKind::Audio : ClipKind::Midi;
+            clp.name = cj.value("name", std::string{"Clip"});
+            clp.start_beat = cj.value("start_beat", 0.0);
+            clp.length_beats = cj.value("length_beats", 4.0);
+            if (clp.kind == ClipKind::Midi && cj.contains("notes") && cj["notes"].is_array()) {
+                for (const auto& nj : cj["notes"]) {
+                    if (nj.is_object()) {
+                        MidiNote n;
+                        n.note_id = nj.value("id", 1U);
+                        n.pitch = nj.value("pitch", static_cast<std::uint8_t>(60));
+                        n.velocity = nj.value("velocity", static_cast<std::uint8_t>(100));
+                        n.start_beat = nj.value("start_beat", 0.0);
+                        n.length_beats = nj.value("length_beats", 1.0);
+                        clp.notes.push_back(n);
+                    }
+                }
+            } else if (clp.kind == ClipKind::Audio) {
+                clp.audio_path = cj.value("audio_path", std::string{});
+                if (!clp.audio_path.empty()) {
+                    std::filesystem::path wav_p(clp.audio_path);
+                    if (wav_p.is_relative() && !base_dir.empty()) {
+                        wav_p = base_dir / wav_p;
+                    }
+                    clp.audio_buffer = load_wav_file(wav_p);
+                }
+            }
+            trk.clips.push_back(std::move(clp));
+        }
+    }
+    return trk;
+}
+
+} // namespace
+
+std::string project_to_json_string(const ProjectModel& project) {
+    json tracks_arr = json::array();
+    json aux_arr = json::array();
+    for (const TrackModel& trk : project.tracks) {
+        if (trk.kind == TrackCategory::Aux) {
+            aux_arr.push_back(track_to_json(trk));
+        } else {
+            tracks_arr.push_back(track_to_json(trk));
+        }
+    }
+
+    json master_inserts = json::array();
+    for (std::size_t i = 0; i < MasterModel::kMaxInserts; ++i) {
+        if (const auto& slot_opt = project.master.inserts[i]; slot_opt.has_value()) {
+            json ins = device_to_json(*slot_opt);
+            ins["slot_index"] = i;
+            master_inserts.push_back(std::move(ins));
+        }
+    }
+
+    const json root{
+        {"format_version", project.format_version},
+        {"title", project.title},
+        {"app", {{"name", kAppName}, {"version", kVersionString}}},
+        {"transport",
+         {
+             {"bpm", project.transport.bpm},
+             {"time_signature", {project.transport.time_sig_num, project.transport.time_sig_den}},
+             {"loop",
+              {
+                  {"enabled", project.transport.loop_enabled},
+                  {"start_beat", project.transport.loop_start_beats},
+                  {"end_beat", project.transport.loop_end_beats},
+              }},
+         }},
+        {"tracks", std::move(tracks_arr)},
+        {"aux_tracks", std::move(aux_arr)},
+        {"master",
+         {
+             {"strip", strip_to_json(project.master.strip)},
+             {"inserts", std::move(master_inserts)},
+         }},
+    };
+    return root.dump(2) + "\n";
+}
+
+std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
+                                                     const std::filesystem::path& base_dir,
+                                                     std::string* error_out) {
+    const json root = json::parse(json_text, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        if (error_out != nullptr) {
+            *error_out = "Invalid JSON syntax";
+        }
+        return std::nullopt;
+    }
+
+    if (!root.contains("format_version") || !root["format_version"].is_number_integer()) {
+        if (error_out != nullptr) {
+            *error_out = "Missing integer format_version";
+        }
+        return std::nullopt;
+    }
+    const int ver = root["format_version"].get<int>();
+    if (ver < 1 || ver > ProjectModel::kCurrentFormatVersion) {
+        if (error_out != nullptr) {
+            *error_out = "Unsupported format_version";
+        }
+        return std::nullopt;
+    }
+
+    ProjectModel proj;
+    proj.format_version = ver;
+    proj.title = root.value("title", std::string{"Untitled"});
+
+    if (root.contains("transport") && root["transport"].is_object()) {
+        const json& tp = root["transport"];
+        proj.transport.bpm = std::clamp(tp.value("bpm", 120.0), 20.0, 999.0);
+        if (tp.contains("time_signature") && tp["time_signature"].is_array() &&
+            tp["time_signature"].size() == 2) {
+            proj.transport.time_sig_num = tp["time_signature"][0].get<std::uint8_t>();
+            proj.transport.time_sig_den = tp["time_signature"][1].get<std::uint8_t>();
+        }
+        if (tp.contains("loop") && tp["loop"].is_object()) {
+            const json& lp = tp["loop"];
+            proj.transport.loop_enabled = lp.value("enabled", false);
+            proj.transport.loop_start_beats = lp.value("start_beat", 0.0);
+            proj.transport.loop_end_beats = lp.value("end_beat", 16.0);
+        }
+    }
+
+    if (root.contains("tracks") && root["tracks"].is_array()) {
+        for (const auto& tj : root["tracks"]) {
+            if (tj.is_object()) {
+                proj.tracks.push_back(track_from_json(tj, base_dir));
+            }
+        }
+    }
+    if (root.contains("aux_tracks") && root["aux_tracks"].is_array()) {
+        for (const auto& aj : root["aux_tracks"]) {
+            if (aj.is_object()) {
+                TrackModel aux = track_from_json(aj, base_dir);
+                aux.kind = TrackCategory::Aux;
+                proj.tracks.push_back(std::move(aux));
+            }
+        }
+    }
+
+    if (root.contains("master") && root["master"].is_object()) {
+        const json& mj = root["master"];
+        if (mj.contains("strip")) {
+            proj.master.strip = strip_from_json(mj["strip"]);
+        }
+        if (mj.contains("inserts") && mj["inserts"].is_array()) {
+            std::size_t fallback_slot = 0;
+            for (const auto& ins_j : mj["inserts"]) {
+                const std::size_t slot = ins_j.value("slot_index", fallback_slot);
+                if (slot < MasterModel::kMaxInserts) {
+                    proj.master.inserts[slot] = device_from_json(ins_j);
+                }
+                ++fallback_slot;
+            }
+        }
+    }
+
+    // Recompute monotonic next IDs from loaded entities.
+    std::uint32_t max_trk = 0;
+    std::uint32_t max_clp = 0;
+    std::uint32_t max_note = 0;
+    std::uint32_t max_inst = 0;
+    for (const TrackModel& trk : proj.tracks) {
+        max_trk = std::max(max_trk, trk.track_id);
+        if (trk.instrument.has_value()) {
+            max_inst = std::max(max_inst, trk.instrument->instance_id);
+        }
+        for (const auto& ins : trk.inserts) {
+            if (ins.has_value()) {
+                max_inst = std::max(max_inst, ins->instance_id);
+            }
+        }
+        for (const ClipModel& clp : trk.clips) {
+            max_clp = std::max(max_clp, clp.clip_id);
+            for (const MidiNote& n : clp.notes) {
+                max_note = std::max(max_note, n.note_id);
+            }
+        }
+    }
+    for (const auto& ins : proj.master.inserts) {
+        if (ins.has_value()) {
+            max_inst = std::max(max_inst, ins->instance_id);
+        }
+    }
+    proj.next_track_id = max_trk + 1;
+    proj.next_clip_id = max_clp + 1;
+    proj.next_note_id = max_note + 1;
+    proj.next_instance_id = max_inst + 1;
+
+    return proj;
+}
+
+bool save_project_file(const ProjectModel& project, const std::filesystem::path& file_path,
+                       std::string* error_out) {
+    if (file_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(file_path.parent_path(), ec);
+    }
+    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (error_out != nullptr) {
+            *error_out = "Cannot open file for writing: " + file_path.string();
+        }
+        return false;
+    }
+    const std::string text = project_to_json_string(project);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return out.good();
+}
+
+std::optional<ProjectModel> load_project_file(const std::filesystem::path& file_path,
+                                              std::string* error_out) {
+    const std::ifstream in(file_path);
+    if (!in) {
+        if (error_out != nullptr) {
+            *error_out = "Cannot open project file: " + file_path.string();
+        }
+        return std::nullopt;
+    }
+    std::stringstream buf;
+    buf << in.rdbuf();
+    return project_from_json_string(buf.str(), file_path.parent_path(), error_out);
+}
+
+} // namespace baccan::core

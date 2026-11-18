@@ -1,0 +1,389 @@
+#include "audio/audio_engine.hpp"
+
+#include "audio/devices/device.hpp"
+#include "audio/rt_alloc_guard.hpp"
+#include "core/wav_io.hpp"
+
+#include <jack/jack.h>
+#include <jack/midiport.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <vector>
+
+namespace baccan::audio {
+
+namespace {
+
+void silence_jack_error(const char* /*msg*/) noexcept {
+}
+
+} // namespace
+
+AudioEngine::AudioEngine() = default;
+
+AudioEngine::~AudioEngine() {
+    stop();
+}
+
+void AudioEngine::setup_default_m2_session() {
+    const std::uint32_t lead_id = graph_.add_track(TrackKind::Instrument, "Lead Synth", 0xD49B3DFF);
+    const std::uint32_t pluck_id =
+        graph_.add_track(TrackKind::Instrument, "Pluck Synth", 0x4EA3D9FF);
+    const std::uint32_t aux_rev_id = graph_.add_track(TrackKind::Aux, "Aux Reverb", 0x4E8E9EFF);
+    const std::uint32_t aux_dly_id = graph_.add_track(TrackKind::Aux, "Aux Delay", 0x7A68C8FF);
+
+    graph_.set_track_instrument(lead_id, create_builtin_device("builtin.basic_synth", false));
+    if (auto pluck_synth = create_builtin_device("builtin.basic_synth", false)) {
+        pluck_synth->set_param_normalized(0, 0.60F); // Square
+        pluck_synth->set_param_normalized(6, 0.02F); // Fast attack
+        pluck_synth->set_param_normalized(7, 0.18F); // Short decay
+        pluck_synth->set_param_normalized(8, 0.25F); // Lower sustain
+        graph_.set_track_instrument(pluck_id, std::move(pluck_synth));
+    }
+
+    graph_.set_track_insert(aux_rev_id, 0, create_builtin_device("builtin.reverb", true));
+    graph_.set_track_insert(aux_dly_id, 0, create_builtin_device("builtin.delay", true));
+
+    graph_.configure_send(lead_id, 0, aux_rev_id, -6.0F, false, true);
+    graph_.configure_send(lead_id, 1, aux_dly_id, -12.0F, false, false);
+
+    graph_.configure_send(pluck_id, 0, aux_rev_id, -9.0F, false, true);
+    graph_.configure_send(pluck_id, 1, aux_dly_id, -6.0F, false, true);
+
+    set_active_midi_track_id(lead_id);
+}
+
+bool AudioEngine::start(bool allow_fallback) {
+    stop();
+    graveyard_.start_maintenance_thread();
+
+    jack_set_error_function(&silence_jack_error);
+    jack_set_info_function(&silence_jack_error);
+
+    auto status = static_cast<jack_status_t>(0);
+    jack_client_t* client = jack_client_open("Baccan Studio", JackNoStartServer, &status);
+    jack_client_ = client;
+
+    if (client != nullptr) {
+        const std::uint32_t sr = jack_get_sample_rate(client);
+        const std::uint32_t buf_size = jack_get_buffer_size(client);
+        telemetry_.sample_rate.store(sr, std::memory_order_release);
+        telemetry_.buffer_size.store(buf_size, std::memory_order_release);
+        transport_.set_sample_rate(static_cast<double>(sr));
+        graph_.prepare(static_cast<double>(sr), buf_size);
+
+        out_port_l_ = jack_port_register(client, "master_out_L", JACK_DEFAULT_AUDIO_TYPE,
+                                         JackPortIsOutput, 0);
+        out_port_r_ = jack_port_register(client, "master_out_R", JACK_DEFAULT_AUDIO_TYPE,
+                                         JackPortIsOutput, 0);
+        midi_in_port_ =
+            jack_port_register(client, "midi_in", JACK_DEFAULT_MIDI_TYPE, JackPortIsInput, 0);
+
+        jack_set_process_callback(client, &AudioEngine::jack_process_cb, this);
+        jack_set_xrun_callback(client, &AudioEngine::jack_xrun_cb, this);
+        jack_set_sample_rate_callback(client, &AudioEngine::jack_sample_rate_cb, this);
+        jack_set_buffer_size_callback(client, &AudioEngine::jack_buffer_size_cb, this);
+
+        if (out_port_l_ != nullptr && out_port_r_ != nullptr && jack_activate(client) == 0) {
+            const auto* port_l = static_cast<const jack_port_t*>(out_port_l_);
+            const auto* port_r = static_cast<const jack_port_t*>(out_port_r_);
+            if (const char** playback_ports = jack_get_ports(
+                    client, nullptr, JACK_DEFAULT_AUDIO_TYPE, JackPortIsPhysical | JackPortIsInput);
+                playback_ports != nullptr) {
+                if (playback_ports[0] != nullptr) {
+                    jack_connect(client, jack_port_name(port_l), playback_ports[0]);
+                }
+                if (playback_ports[1] != nullptr) {
+                    jack_connect(client, jack_port_name(port_r), playback_ports[1]);
+                } else if (playback_ports[0] != nullptr) {
+                    jack_connect(client, jack_port_name(port_r), playback_ports[0]);
+                }
+                jack_free(static_cast<void*>(playback_ports));
+            }
+
+            if (midi_in_port_ != nullptr) {
+                const auto* port_midi = static_cast<const jack_port_t*>(midi_in_port_);
+                if (const char** midi_ports =
+                        jack_get_ports(client, nullptr, JACK_DEFAULT_MIDI_TYPE,
+                                       JackPortIsPhysical | JackPortIsOutput);
+                    midi_ports != nullptr) {
+                    for (std::size_t i = 0; midi_ports[i] != nullptr; ++i) {
+                        jack_connect(client, midi_ports[i], jack_port_name(port_midi));
+                    }
+                    jack_free(static_cast<void*>(midi_ports));
+                }
+            }
+
+            telemetry_.jack_connected.store(true, std::memory_order_release);
+            telemetry_.backend_running.store(true, std::memory_order_release);
+            return true;
+        }
+
+        jack_client_close(client);
+        jack_client_ = nullptr;
+        out_port_l_ = nullptr;
+        out_port_r_ = nullptr;
+        midi_in_port_ = nullptr;
+    }
+
+    if (!allow_fallback) {
+        graveyard_.stop_maintenance_thread();
+        return false;
+    }
+
+    constexpr std::uint32_t kFallbackSr = 48000;
+    constexpr std::uint32_t kFallbackFrames = 512;
+    telemetry_.sample_rate.store(kFallbackSr, std::memory_order_release);
+    telemetry_.buffer_size.store(kFallbackFrames, std::memory_order_release);
+    telemetry_.jack_connected.store(false, std::memory_order_release);
+    telemetry_.backend_running.store(true, std::memory_order_release);
+    transport_.set_sample_rate(static_cast<double>(kFallbackSr));
+    graph_.prepare(static_cast<double>(kFallbackSr), kFallbackFrames);
+
+    fallback_running_.store(true, std::memory_order_release);
+    fallback_thread_ = std::thread([this]() {
+        std::array<float, kFallbackFrames> out_l{};
+        std::array<float, kFallbackFrames> out_r{};
+        while (fallback_running_.load(std::memory_order_acquire)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            process_block(out_l.data(), out_r.data(), kFallbackFrames);
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            const double budget_us =
+                (static_cast<double>(kFallbackFrames) / static_cast<double>(kFallbackSr)) * 1e6;
+            const auto used_us = static_cast<double>(
+                std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+            telemetry_.cpu_load_percent.store(
+                static_cast<float>(std::clamp((used_us / budget_us) * 100.0, 0.0, 100.0)),
+                std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    return true;
+}
+
+void AudioEngine::stop() noexcept {
+    fallback_running_.store(false, std::memory_order_release);
+    if (fallback_thread_.joinable()) {
+        fallback_thread_.join();
+    }
+
+    if (jack_client_ != nullptr) {
+        auto* client = static_cast<jack_client_t*>(jack_client_);
+        jack_deactivate(client);
+        jack_client_close(client);
+        jack_client_ = nullptr;
+        out_port_l_ = nullptr;
+        out_port_r_ = nullptr;
+        midi_in_port_ = nullptr;
+    }
+
+    telemetry_.jack_connected.store(false, std::memory_order_release);
+    telemetry_.backend_running.store(false, std::memory_order_release);
+    graveyard_.stop_maintenance_thread();
+}
+
+int AudioEngine::jack_process_cb(std::uint32_t nframes, void* arg) noexcept {
+    auto* self = static_cast<AudioEngine*>(arg);
+    if (self == nullptr || self->out_port_l_ == nullptr || self->out_port_r_ == nullptr) {
+        return 0;
+    }
+    auto* port_l = static_cast<jack_port_t*>(self->out_port_l_);
+    auto* port_r = static_cast<jack_port_t*>(self->out_port_r_);
+    auto* client = static_cast<jack_client_t*>(self->jack_client_);
+    auto* out_l = static_cast<float*>(jack_port_get_buffer(port_l, nframes));
+    auto* out_r = static_cast<float*>(jack_port_get_buffer(port_r, nframes));
+    self->process_jack_midi_rt(nframes);
+    self->process_block(out_l, out_r, nframes);
+    self->telemetry_.cpu_load_percent.store(jack_cpu_load(client), std::memory_order_relaxed);
+    return 0;
+}
+
+int AudioEngine::jack_xrun_cb(void* arg) noexcept {
+    auto* self = static_cast<AudioEngine*>(arg);
+    if (self != nullptr) {
+        self->telemetry_.xrun_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+int AudioEngine::jack_sample_rate_cb(std::uint32_t nframes, void* arg) noexcept {
+    auto* self = static_cast<AudioEngine*>(arg);
+    if (self != nullptr && nframes > 0) {
+        self->telemetry_.sample_rate.store(nframes, std::memory_order_release);
+        self->transport_.set_sample_rate(static_cast<double>(nframes));
+    }
+    return 0;
+}
+
+int AudioEngine::jack_buffer_size_cb(std::uint32_t nframes, void* arg) noexcept {
+    auto* self = static_cast<AudioEngine*>(arg);
+    if (self != nullptr && nframes > 0) {
+        self->telemetry_.buffer_size.store(nframes, std::memory_order_release);
+    }
+    return 0;
+}
+
+void AudioEngine::process_jack_midi_rt(std::uint32_t nframes) noexcept {
+    if (midi_in_port_ == nullptr) {
+        return;
+    }
+    auto* port_midi = static_cast<jack_port_t*>(midi_in_port_);
+    void* port_buf = jack_port_get_buffer(port_midi, nframes);
+    if (port_buf == nullptr) {
+        return;
+    }
+    const std::uint32_t target_track = active_midi_track_id_.load(std::memory_order_relaxed);
+    const jack_nframes_t event_count = jack_midi_get_event_count(port_buf);
+    for (jack_nframes_t i = 0; i < event_count; ++i) {
+        jack_midi_event_t ev{};
+        if (jack_midi_event_get(&ev, port_buf, i) != 0 || ev.size < 1 || ev.buffer == nullptr) {
+            continue;
+        }
+        const std::uint8_t status = ev.buffer[0] & 0xF0U;
+        const std::uint8_t ch = ev.buffer[0] & 0x0FU;
+        if (status == 0x90U && ev.size >= 3) {
+            const std::uint8_t key = ev.buffer[1] & 0x7FU;
+            const std::uint8_t vel = ev.buffer[2] & 0x7FU;
+            if (vel > 0) {
+                graph_.apply_command_rt(EngineCommand::make_note_on(
+                    target_track, key, static_cast<float>(vel) / 127.0F, ch));
+            } else {
+                graph_.apply_command_rt(EngineCommand::make_note_off(target_track, key, ch));
+            }
+        } else if (status == 0x80U && ev.size >= 3) {
+            const std::uint8_t key = ev.buffer[1] & 0x7FU;
+            graph_.apply_command_rt(EngineCommand::make_note_off(target_track, key, ch));
+        } else if (status == 0xB0U && ev.size >= 3) {
+            const std::uint8_t cc = ev.buffer[1] & 0x7FU;
+            if (cc == 120U || cc == 123U) {
+                graph_.apply_command_rt(EngineCommand::make_all_notes_off(target_track));
+            }
+        }
+    }
+}
+
+void AudioEngine::drain_commands_rt() noexcept {
+    EngineCommand cmd;
+    while (command_queue_.try_pop(cmd)) {
+        switch (cmd.type) {
+        case EngineCommandType::Play:
+            transport_.set_playing(cmd.u8_a != 0);
+            break;
+        case EngineCommandType::Stop:
+            transport_.stop_and_rewind();
+            break;
+        case EngineCommandType::SetRecording:
+            transport_.set_recording(cmd.u8_a != 0);
+            if (cmd.u8_a != 0) {
+                transport_.set_playing(true);
+            }
+            break;
+        case EngineCommandType::SetBpm:
+            transport_.set_bpm(static_cast<double>(cmd.float_a));
+            break;
+        case EngineCommandType::SeekSamples:
+            transport_.set_sample_position(cmd.u64_a);
+            break;
+        case EngineCommandType::SetLoop:
+            transport_.set_loop(cmd.u8_a != 0, static_cast<double>(cmd.float_a),
+                                static_cast<double>(cmd.float_b));
+            break;
+        default:
+            graph_.apply_command_rt(cmd);
+            break;
+        }
+    }
+}
+
+void AudioEngine::sync_from_project(const core::ProjectModel& project) {
+    transport_.set_bpm(project.transport.bpm);
+    transport_.set_time_signature(project.transport.time_sig_num, project.transport.time_sig_den);
+    transport_.set_loop(project.transport.loop_enabled, project.transport.loop_start_beats,
+                        project.transport.loop_end_beats);
+    graph_.sync_from_project(project);
+
+    // Ensure active_midi_track_id_ points to a valid Instrument track if possible.
+    const std::uint32_t cur_midi = active_midi_track_id_.load(std::memory_order_acquire);
+    const ChannelStrip* cur_strip = graph_.find_strip(cur_midi);
+    if (cur_strip == nullptr || cur_strip->kind() != TrackKind::Instrument) {
+        for (const auto& s : graph_.strips()) {
+            if (s->kind() == TrackKind::Instrument) {
+                active_midi_track_id_.store(s->track_id(), std::memory_order_release);
+                break;
+            }
+        }
+    }
+}
+
+bool AudioEngine::render_offline_to_wav(const core::ProjectModel& project,
+                                        const std::filesystem::path& wav_path,
+                                        double duration_beats, std::uint32_t sample_rate) {
+    if (sample_rate < 8000) {
+        return false;
+    }
+
+    double render_beats = duration_beats;
+    if (render_beats <= 0.0) {
+        double max_clip_end = 4.0;
+        for (const core::TrackModel& trk : project.tracks) {
+            for (const core::ClipModel& clp : trk.clips) {
+                max_clip_end = std::max(max_clip_end, clp.start_beat + clp.length_beats);
+            }
+        }
+        if (project.transport.loop_enabled) {
+            max_clip_end = std::max(max_clip_end, project.transport.loop_end_beats);
+        }
+        render_beats = max_clip_end + 2.0; // +2 beats for reverb/release tail
+    }
+
+    constexpr std::uint32_t kBlockFrames = 256;
+    AudioEngine offline;
+    offline.transport().set_sample_rate(static_cast<double>(sample_rate));
+    offline.graph().prepare(static_cast<double>(sample_rate), kBlockFrames);
+    offline.sync_from_project(project);
+    // Disable looping during bounce so we render linearly from beat 0 to render_beats.
+    offline.transport().set_loop(false, 0.0, render_beats);
+    offline.transport().set_sample_position(0);
+    offline.transport().set_playing(true);
+
+    const std::uint64_t total_frames = offline.transport().beats_to_samples(render_beats);
+    if (total_frames == 0 || total_frames > 48000ULL * 600ULL) {
+        return false;
+    }
+
+    std::vector<float> left(static_cast<std::size_t>(total_frames), 0.0F);
+    std::vector<float> right(static_cast<std::size_t>(total_frames), 0.0F);
+
+    std::uint64_t rendered = 0;
+    while (rendered < total_frames) {
+        const auto chunk = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(kBlockFrames, total_frames - rendered));
+        offline.process_block(left.data() + rendered, right.data() + rendered, chunk);
+        rendered += chunk;
+    }
+    offline.graveyard().drain();
+
+    return core::write_wav_file(wav_path, left.data(), right.data(),
+                                static_cast<std::size_t>(total_frames), sample_rate);
+}
+
+void AudioEngine::process_block(float* out_l, float* out_r, std::uint32_t nframes) noexcept {
+    const ScopedRtAudioGuard rt_guard;
+
+    graph_.swap_pending_plan_rt(graveyard_);
+    drain_commands_rt();
+    graph_.schedule_timeline_rt(transport_, nframes);
+
+    graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(), transport_.bpm(),
+                      graveyard_);
+    transport_.advance(nframes);
+
+    if (out_l != nullptr && out_r != nullptr && nframes > 0) {
+        telemetry_.scope_queue.try_push(StereoFrame{out_l[0], out_r[0]});
+    }
+    telemetry_.callbacks_processed.fetch_add(1, std::memory_order_relaxed);
+}
+
+} // namespace baccan::audio
