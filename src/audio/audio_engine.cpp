@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <numbers>
 #include <vector>
 
 namespace baccan::audio {
@@ -290,9 +292,68 @@ void AudioEngine::drain_commands_rt() noexcept {
             transport_.set_loop(cmd.u8_a != 0, static_cast<double>(cmd.float_a),
                                 static_cast<double>(cmd.float_b));
             break;
+        case EngineCommandType::SetMetronome:
+            transport_.set_metronome_enabled(cmd.u8_a != 0);
+            break;
         default:
             graph_.apply_command_rt(cmd);
             break;
+        }
+    }
+}
+
+void AudioEngine::mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept {
+    if (out_l == nullptr || out_r == nullptr || nframes == 0) {
+        return;
+    }
+    if (!transport_.is_playing() || !transport_.metronome_enabled()) {
+        metro_env_ = 0.0F;
+        last_metro_beat_ = -1;
+        return;
+    }
+
+    const double sr = transport_.sample_rate();
+    const double bpm = transport_.bpm();
+    if (sr <= 1000.0 || bpm <= 0.0) {
+        return;
+    }
+
+    const auto sr_f = static_cast<float>(sr);
+    const float decay = std::exp(-1.0F / (0.016F * sr_f));
+    const int beats_per_bar = std::max(1, static_cast<int>(transport_.time_sig_numerator()));
+    const std::uint64_t s0 = transport_.sample_position();
+    const bool loop_en = transport_.loop_enabled();
+    const std::uint64_t loop_start = transport_.beats_to_samples(transport_.loop_start_beats());
+    const std::uint64_t loop_end = transport_.beats_to_samples(transport_.loop_end_beats());
+
+    for (std::uint32_t i = 0; i < nframes; ++i) {
+        std::uint64_t s = s0 + i;
+        if (loop_en && loop_end > loop_start && s >= loop_end) {
+            s = loop_start + ((s - loop_start) % (loop_end - loop_start));
+        }
+
+        const double beat = (static_cast<double>(s) / sr) * (bpm / 60.0);
+        const auto whole_beat = static_cast<std::int64_t>(std::floor(beat));
+        const double frac = beat - std::floor(beat);
+
+        if (whole_beat != last_metro_beat_ && frac < 0.15) {
+            last_metro_beat_ = whole_beat;
+            const bool is_downbeat = (whole_beat % beats_per_bar) == 0;
+            metro_freq_ = is_downbeat ? 1320.0F : 880.0F;
+            metro_env_ = is_downbeat ? 1.0F : 0.70F;
+            metro_phase_ = 0.0F;
+        }
+
+        if (metro_env_ > 1e-4F) {
+            const float click =
+                std::sin(metro_phase_ * 2.0F * std::numbers::pi_v<float>) * metro_env_ * 0.24F;
+            out_l[i] += click;
+            out_r[i] += click;
+            metro_phase_ += metro_freq_ / sr_f;
+            if (metro_phase_ >= 1.0F) {
+                metro_phase_ -= 1.0F;
+            }
+            metro_env_ *= decay;
         }
     }
 }
@@ -343,8 +404,9 @@ bool AudioEngine::render_offline_to_wav(const core::ProjectModel& project,
     offline.transport().set_sample_rate(static_cast<double>(sample_rate));
     offline.graph().prepare(static_cast<double>(sample_rate), kBlockFrames);
     offline.sync_from_project(project);
-    // Disable looping during bounce so we render linearly from beat 0 to render_beats.
+    // Disable looping and metronome during bounce so we render only musical content.
     offline.transport().set_loop(false, 0.0, render_beats);
+    offline.transport().set_metronome_enabled(false);
     offline.transport().set_sample_position(0);
     offline.transport().set_playing(true);
 
@@ -378,6 +440,7 @@ void AudioEngine::process_block(float* out_l, float* out_r, std::uint32_t nframe
 
     graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(), transport_.bpm(),
                       graveyard_);
+    mix_metronome_rt(out_l, out_r, nframes);
     transport_.advance(nframes);
 
     if (out_l != nullptr && out_r != nullptr && nframes > 0) {

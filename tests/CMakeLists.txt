@@ -10,6 +10,43 @@ if(DEFINED catch2_SOURCE_DIR)
 endif()
 include(Catch)
 
+set(BACCAN_TEST_PLUGINS_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_plugins")
+
+add_library(baccan_test_clap MODULE plugins/dummy_clap_plugin.cpp)
+target_link_libraries(baccan_test_clap PRIVATE baccan::clap_headers baccan::warnings)
+set_target_properties(baccan_test_clap PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "test_synth"
+    SUFFIX ".clap"
+    LIBRARY_OUTPUT_DIRECTORY "${BACCAN_TEST_PLUGINS_OUTPUT_DIR}")
+
+add_library(baccan_test_vst3 MODULE plugins/dummy_vst3_plugin.cpp)
+target_include_directories(baccan_test_vst3 PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(baccan_test_vst3 PRIVATE baccan::warnings)
+set_target_properties(baccan_test_vst3 PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "test_vst3"
+    SUFFIX ".vst3"
+    LIBRARY_OUTPUT_DIRECTORY "${BACCAN_TEST_PLUGINS_OUTPUT_DIR}")
+
+add_library(baccan_test_yabridge MODULE plugins/dummy_vst3_plugin.cpp)
+target_include_directories(baccan_test_yabridge PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_compile_definitions(baccan_test_yabridge PRIVATE BACCAN_TEST_YABRIDGE_MARKER=1)
+target_link_libraries(baccan_test_yabridge PRIVATE baccan::warnings)
+set_target_properties(baccan_test_yabridge PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "test_yabridge"
+    SUFFIX ".vst3"
+    LIBRARY_OUTPUT_DIRECTORY "${BACCAN_TEST_PLUGINS_OUTPUT_DIR}")
+
+add_library(baccan_test_crash MODULE plugins/dummy_crash_plugin.cpp)
+target_link_libraries(baccan_test_crash PRIVATE baccan::clap_headers baccan::warnings)
+set_target_properties(baccan_test_crash PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "crash_on_scan"
+    SUFFIX ".clap"
+    LIBRARY_OUTPUT_DIRECTORY "${BACCAN_TEST_PLUGINS_OUTPUT_DIR}")
+
 add_executable(baccan_tests
     core/test_app_settings.cpp
     core/test_video_driver.cpp
@@ -20,7 +57,21 @@ add_executable(baccan_tests
     audio/test_audio_graph.cpp
     audio/test_audio_engine_rt.cpp
     audio/test_first_playable.cpp
+    plugins/test_plugins_m4.cpp
+    ai/test_mcp_and_extensions_m5.cpp
 )
+target_compile_definitions(baccan_tests PRIVATE
+    BACCAN_TEST_PLUGINS_DIR="${BACCAN_TEST_PLUGINS_OUTPUT_DIR}"
+    BACCAN_TEST_WORKER_EXE="$<TARGET_FILE:baccan-plugin-worker>"
+    BACCAN_HELLO_EXT_SO="$<TARGET_FILE:hello_baccan_ext>"
+    BACCAN_MCP_CLIENT_SCRIPT="${CMAKE_SOURCE_DIR}/tools/test_mcp_client.py")
 target_link_libraries(baccan_tests PRIVATE baccan_core baccan_audio Catch2::Catch2WithMain baccan::warnings)
+add_dependencies(baccan_tests
+    baccan-plugin-worker
+    baccan_test_clap
+    baccan_test_vst3
+    baccan_test_yabridge
+    baccan_test_crash
+    hello_baccan_ext)
 
 catch_discover_tests(baccan_tests)

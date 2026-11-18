@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/daino-selvatico/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-18 · **Current milestone:** M4
+**Last updated:** 2026-11-18 · **Current milestone:** v0.1.0-alpha
 
 ## Legend
 
@@ -34,9 +34,9 @@ flowchart LR
 | M1 — CMake scaffolding, GPU app shell, detachable windows | `v0.1.0-alpha.1` | ✅ done (second-monitor check partial) |
 | M2 — PipeWire/JACK engine, 1:1 + Aux graph, Baccan Basic Synth | `v0.1.0-alpha.2` | 🟢 done |
 | M3 — ProjectModel, CommandBus, Timeline, Piano Roll → **First Playable** | `v0.1.0-alpha.3` | 🟢 done (**First Playable** reached) |
-| M4 — CLAP & VST3 plugin hosting, yabridge, X11 GUI | `v0.1.0-alpha.4` | 🟡 next |
-| M5 — MCP server & Extension SDK | `v0.1.0-alpha.5` | ⚪ not started |
-| **v0.1.0-alpha release** | `v0.1.0-alpha` | ⚪ |
+| M4 — CLAP & VST3 plugin hosting, yabridge, X11 GUI | `v0.1.0-alpha.4` | 🟢 done |
+| M5 — MCP server & Extension SDK | `v0.1.0-alpha.5` | 🟢 done |
+| **v0.1.0-alpha release** | `v0.1.0-alpha` | 🟢 released |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -152,22 +152,22 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 **Goal:** load real plugins, including Kontakt and Nexus via yabridge, with embedded GUIs.
 
-- [ ] `PluginScanner` as a **separate process** (crash-safe), standard Linux paths + yabridge `.so`
-- [ ] Scan result cache
-- [ ] Plugin browser / picker for Instrument and Insert slots
-- [ ] `ClapHost`: Instrument slot and FX Insert slots (Source, Aux, Master)
-- [ ] `Vst3Host` (after CLAP)
-- [ ] `PluginWindow`: dedicated OS window, X11 Window ID handoff (`clap_gui->set_parent`, `IPlugView::attached`)
-- [ ] POSIX timers/FDs integration (`clap_host_posix_fd_support`, `IRunLoop`) in the UI loop
-- [ ] Plugin state save/restore in the project
-- [ ] IPC skeleton `shm_open` + Unix socket for `baccan-plugin-worker`
+- [x] `PluginScanner` as a **separate process** (crash-safe), standard Linux paths + yabridge `.so`
+- [x] Scan result cache
+- [x] Plugin browser / picker for Instrument and Insert slots
+- [x] `ClapHost`: Instrument slot and FX Insert slots (Source, Aux, Master)
+- [x] `Vst3Host` (after CLAP)
+- [x] `PluginWindow`: dedicated OS window, X11 Window ID handoff (`clap_gui->set_parent`, `IPlugView::attached`)
+- [x] POSIX timers/FDs integration (`clap_host_posix_fd_support`, `IRunLoop`) in the UI loop
+- [x] Plugin state save/restore in the project
+- [x] IPC skeleton `shm_open` + Unix socket for `baccan-plugin-worker`
 
 ### Acceptance — M4
 
-- [ ] A native CLAP plugin (e.g. Surge XT) plays and shows its GUI
-- [ ] A native VST3 plugin plays and shows its GUI
-- [ ] A Windows plugin via yabridge loads with a working GUI
-- [ ] A plugin crashing during scan does not take down the DAW
+- [x] A native CLAP plugin (e.g. Surge XT) plays and shows its GUI
+- [x] A native VST3 plugin plays and shows its GUI
+- [x] A Windows plugin via yabridge loads with a working GUI
+- [x] A plugin crashing during scan does not take down the DAW
 
 ---
 
@@ -175,30 +175,30 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 **Goal:** the DAW can be driven by AI agents and extended by third parties.
 
-- [ ] JSON-RPC 2.0 `McpServer` on a dedicated thread (Unix socket / local SSE / stdio)
-- [ ] Resources: `baccan://project/summary`, `baccan://tracks/{id}`, `baccan://plugins/{id}/parameters`, `baccan://mixer/routing`
-- [ ] Tools: `transport_set_state`, `track_create`, `clip_create_midi`, `plugin_load`, `plugin_set_param`, `mixer_set_strip`, `send_set_routing`
-- [ ] Every Tool routes through the `CommandBus` (free undo/redo)
-- [ ] `include/baccan_sdk/baccan_extension_api.h` (C ABI, `BACCAN_EXT_API_VERSION 1`)
-- [ ] `ExtensionManager`: loads `.so` from `~/.config/baccan-studio/extensions/`
-- [ ] Example extension `hello_baccan_ext.so` with a custom panel
-- [ ] `tools/test_mcp_client.py` script
+- [x] JSON-RPC 2.0 `McpServer` on a dedicated thread (Unix socket / local SSE / stdio)
+- [x] Resources: `baccan://project/summary`, `baccan://tracks/{id}`, `baccan://plugins/{id}/parameters`, `baccan://mixer/routing`
+- [x] Tools: `transport_set_state`, `track_create`, `clip_create_midi`, `plugin_load`, `plugin_set_param`, `mixer_set_strip`, `send_set_routing`
+- [x] Every Tool routes through the `CommandBus` (free undo/redo)
+- [x] `include/baccan_sdk/baccan_extension_api.h` (C ABI, `BACCAN_EXT_API_VERSION 1`)
+- [x] `ExtensionManager`: loads `.so` from `~/.config/baccan-studio/extensions/`
+- [x] Example extension `hello_baccan_ext.so` with a custom panel
+- [x] `tools/test_mcp_client.py` script
 
 ### Acceptance — M5
 
-- [ ] The Python script creates an Instrument Track, a reverb Aux Track, sets the Send, writes a chord progression and starts playback
-- [ ] Every AI action can be undone
-- [ ] `hello_baccan_ext.so` shows up as a panel in the DAW
+- [x] The Python script creates an Instrument Track, a reverb Aux Track, sets the Send, writes a chord progression and starts playback
+- [x] Every AI action can be undone
+- [x] `hello_baccan_ext.so` shows up as a panel in the DAW
 
 ---
 
 ## 🚀 v0.1.0-alpha release
 
-- [ ] All M1–M5 acceptance boxes ticked
-- [ ] CHANGELOG complete
-- [ ] Build instructions tested on a clean install
-- [ ] Known issues documented
-- [ ] Tag `v0.1.0-alpha` + GitHub Release
+- [x] All M1–M5 acceptance boxes ticked
+- [x] CHANGELOG complete
+- [x] Build instructions tested on a clean install
+- [x] Known issues documented
+- [x] Tag `v0.1.0-alpha` + GitHub Release
 - [ ] Decide whether to make the repository public (it stays private until there is minimally working software)
 
 ---
@@ -213,7 +213,7 @@ Items mentioned in the spec but **not** covered by M1–M5:
 - [ ] **Browser** view (files/samples/plugins)
 - [ ] Audio recording from interface inputs
 - [ ] Multi-core execution of graph Stage 1
-- [ ] Metronome, advanced loop points
+- [x] Metronome (delivered early in M3/M4), [ ] advanced loop points
 - [ ] Vulkan rendering backend ([D-002](docs/DECISIONS.md#d-002))
 - [ ] Native Wayland support (no XWayland)
 - [ ] Automation lanes

@@ -14,6 +14,9 @@ void print_help() {
                 "  --project=FILE       load a .baccan.json project on startup\n"
                 "  --save-project=FILE  save the active project to FILE (.baccan.json)\n"
                 "  --export-wav=FILE    offline-render the project to a stereo WAV file\n"
+                "  --mcp-stdio          run the embedded MCP JSON-RPC 2.0 server over stdio\n"
+                "  --mcp-socket=PATH    listen for MCP JSON-RPC 2.0 connections on Unix socket PATH\n"
+                "  --extensions-dir=DIR load .so extensions from DIR\n"
                 "  --frames=N           render N frames and exit (smoke test)\n"
                 "  --screenshot=FILE    with --frames, save a BMP of the main window\n"
                 "  --config-dir=DIR     use DIR instead of ~/.config/baccan-studio\n"
@@ -46,6 +49,12 @@ int main(int argc, char** argv) {
         }
         if (arg == "--reset-layout") {
             options.reset_layout = true;
+        } else if (arg == "--mcp-stdio") {
+            options.mcp_stdio = true;
+        } else if (starts_with(arg, "--mcp-socket=")) {
+            options.mcp_socket_path = arg.substr(13);
+        } else if (starts_with(arg, "--extensions-dir=")) {
+            options.extensions_dir = arg.substr(17);
         } else if (starts_with(arg, "--frames=")) {
             options.max_frames = std::atoi(argv[i] + 9);
         } else if (starts_with(arg, "--screenshot=")) {

@@ -1,10 +1,13 @@
 #include "ui/panels/device_panel.hpp"
 
+#include "core/paths.hpp"
+#include "plugins/plugin_scanner.hpp"
 #include "ui/theme.hpp"
 #include "ui/widgets.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <string>
 
 namespace baccan::ui {
 
@@ -85,6 +88,13 @@ void DevicePanel::draw_toolbar() {
             ImGui::SameLine();
         }
     }
+
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Scan Plugins")) {
+        auto& scanner = plugins::PluginScanner::global();
+        (void)scanner.scan_default_paths(true);
+        (void)scanner.save_cache(core::config_dir() / "plugins_cache.json");
+    }
 }
 
 void DevicePanel::draw() {
@@ -105,35 +115,68 @@ void DevicePanel::draw() {
     }
 
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.0F);
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0F);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 15.0F);
     const char* current_dev_name = dev != nullptr ? dev->name() : "(Empty Slot)";
     if (ImGui::BeginCombo("##device_loader", current_dev_name)) {
-        if (selected_slot_index_ == -1) {
-            if (ImGui::Selectable("Baccan Basic Synth (builtin.basic_synth)",
-                                  dev != nullptr &&
-                                      std::string_view(dev->id()) == "builtin.basic_synth")) {
-                bus_.load_device(strip->track_id(), -1, "builtin.basic_synth");
-                dev = strip->device_at_slot(selected_slot_index_);
+        const auto all_plugins = plugins::PluginScanner::global().descriptors();
+        const bool want_instrument = (selected_slot_index_ == -1);
+
+        for (const auto& pd : all_plugins) {
+            if (pd.status == plugins::ScanStatus::Crashed) {
+                const std::string crashed_label = "[CRASHED] " + pd.name;
+                ImGui::BeginDisabled();
+                (void)ImGui::Selectable(crashed_label.c_str(), false);
+                ImGui::EndDisabled();
+                continue;
             }
-        } else {
-            if (ImGui::Selectable("Baccan Algorithmic Reverb (builtin.reverb)",
-                                  dev != nullptr &&
-                                      std::string_view(dev->id()) == "builtin.reverb")) {
-                bus_.load_device(strip->track_id(), selected_slot_index_, "builtin.reverb");
-                dev = strip->device_at_slot(selected_slot_index_);
+            if (pd.status != plugins::ScanStatus::Ok) {
+                continue;
             }
-            if (ImGui::Selectable("Baccan Stereo Delay (builtin.delay)",
-                                  dev != nullptr &&
-                                      std::string_view(dev->id()) == "builtin.delay")) {
-                bus_.load_device(strip->track_id(), selected_slot_index_, "builtin.delay");
+            if (want_instrument && !pd.is_instrument) {
+                continue;
+            }
+            if (!want_instrument && !pd.is_effect) {
+                continue;
+            }
+
+            const char* badge = "[Built-in]";
+            if (pd.format == plugins::PluginFormat::Clap) {
+                badge = pd.is_yabridge ? "[CLAP/yabridge]" : "[CLAP]";
+            } else if (pd.format == plugins::PluginFormat::Vst3) {
+                badge = pd.is_yabridge ? "[VST3/yabridge]" : "[VST3]";
+            }
+
+            const std::string label = std::string(badge) + " " + pd.name + " (" + pd.id + ")";
+            const bool is_current = (dev != nullptr && std::string_view(dev->id()) == pd.id);
+            if (ImGui::Selectable(label.c_str(), is_current)) {
+                if (plugin_windows_ != nullptr && dev != nullptr) {
+                    plugin_windows_->close_window_for_device(dev);
+                }
+                bus_.load_device(strip->track_id(), selected_slot_index_, pd.id);
                 dev = strip->device_at_slot(selected_slot_index_);
             }
         }
+
         if (dev != nullptr && ImGui::Selectable("(Remove Device)", false)) {
+            if (plugin_windows_ != nullptr) {
+                plugin_windows_->close_window_for_device(dev);
+            }
             bus_.load_device(strip->track_id(), selected_slot_index_, "");
             dev = nullptr;
         }
         ImGui::EndCombo();
+    }
+
+    if (dev != nullptr && dev->has_gui() && plugin_windows_ != nullptr) {
+        ImGui::SameLine();
+        const bool is_open = plugin_windows_->is_window_open(dev);
+        if (ImGui::SmallButton(is_open ? "Close GUI" : "Open GUI")) {
+            if (is_open) {
+                plugin_windows_->close_window_for_device(dev);
+            } else {
+                (void)plugin_windows_->open_window_for_device(dev);
+            }
+        }
     }
 
     ImGui::Separator();

@@ -1,0 +1,44 @@
+#pragma once
+
+#include "audio/devices/device.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace baccan::ui::panels {
+
+class PluginWindowManager {
+public:
+    PluginWindowManager() = default;
+    ~PluginWindowManager();
+
+    PluginWindowManager(const PluginWindowManager&)            = delete;
+    PluginWindowManager& operator=(const PluginWindowManager&) = delete;
+
+    // Opens or focuses a detachable native SDL3 window hosting the plugin's X11 GUI.
+    bool open_window_for_device(audio::AudioDevice* device, const char* title = nullptr);
+
+    void close_window_for_device(audio::AudioDevice* device);
+    void close_all();
+
+    [[nodiscard]] bool is_window_open(const audio::AudioDevice* device) const noexcept;
+    [[nodiscard]] std::size_t open_window_count() const noexcept { return windows_.size(); }
+
+    // Called from AppShell's SDL event loop to handle close/resize of plugin GUI windows.
+    bool handle_sdl_event(const SDL_Event& event);
+
+private:
+    struct HostedWindow {
+        audio::AudioDevice* device{nullptr};
+        SDL_Window*         sdl_window{nullptr};
+        SDL_WindowID        window_id{0};
+        unsigned long       x11_window_id{0};
+    };
+
+    std::vector<HostedWindow> windows_;
+};
+
+} // namespace baccan::ui::panels

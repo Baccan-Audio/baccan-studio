@@ -45,16 +45,19 @@ add_library(baccan_core STATIC
     src/core/command_bus.cpp
     src/core/wav_io.cpp
     src/core/project_io.cpp
+    src/core/base64.cpp
 )
 target_include_directories(baccan_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json PRIVATE baccan::warnings)
 
 # --------------------------------------------------------------------------------------------
-# baccan_audio — real-time DSP engine, graph and built-in devices (-fno-exceptions -fno-rtti, SPEC ST-3)
+# baccan_audio — real-time DSP engine, graph, built-in devices, CLAP/VST3 host, MCP & Extensions
+# (-fno-exceptions -fno-rtti on all RT DSP units, SPEC ST-3)
 # --------------------------------------------------------------------------------------------
-add_library(baccan_audio STATIC
+set(BACCAN_AUDIO_RT_SOURCES
     src/audio/rt_alloc_guard.cpp
     src/audio/transport.cpp
     src/audio/graveyard.cpp
@@ -64,11 +67,22 @@ add_library(baccan_audio STATIC
     src/audio/devices/basic_synth.cpp
     src/audio/devices/builtin_delay.cpp
     src/audio/devices/builtin_reverb.cpp
+    src/plugins/plugin_event_loop.cpp
+    src/plugins/clap_host.cpp
+    src/plugins/sandbox_ipc.cpp
 )
-target_compile_options(baccan_audio PRIVATE -fno-exceptions -fno-rtti)
+add_library(baccan_audio STATIC
+    ${BACCAN_AUDIO_RT_SOURCES}
+    src/plugins/vst3_host.cpp
+    src/plugins/plugin_scanner.cpp
+    src/ai/mcp_server.cpp
+    src/extensions/extension_manager.cpp
+)
+target_compile_options(baccan_audio PRIVATE -fno-rtti)
+set_source_files_properties(${BACCAN_AUDIO_RT_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-exceptions")
 target_link_libraries(baccan_audio
-    PUBLIC  baccan_core
-    PRIVATE PkgConfig::JACK baccan::warnings)
+    PUBLIC  baccan_core baccan::clap_headers
+    PRIVATE PkgConfig::JACK ${CMAKE_DL_LIBS} baccan::warnings)
 
 # --------------------------------------------------------------------------------------------
 # baccan_ui — SDL3 + OpenGL + Dear ImGui shell and panels
@@ -83,18 +97,33 @@ add_library(baccan_ui STATIC
     src/ui/panels/mixer_view.cpp
     src/ui/panels/device_panel.cpp
     src/ui/panels/piano_roll_view.cpp
+    src/ui/panels/plugin_window.cpp
 )
 target_link_libraries(baccan_ui
     PUBLIC  baccan_core baccan_audio
     PRIVATE baccan::imgui SDL3::SDL3 OpenGL::GL baccan::warnings)
 
 # --------------------------------------------------------------------------------------------
-# baccan-studio executable
+# Executables & example extension: baccan-studio, baccan-plugin-worker, hello_baccan_ext.so
 # --------------------------------------------------------------------------------------------
 add_executable(baccan-studio src/main.cpp)
 target_link_libraries(baccan-studio PRIVATE baccan_ui baccan::warnings)
 
-install(TARGETS baccan-studio RUNTIME DESTINATION bin)
+add_executable(baccan-plugin-worker worker/plugin_worker_main.cpp)
+target_link_libraries(baccan-plugin-worker PRIVATE baccan_audio baccan::warnings)
+
+add_library(hello_baccan_ext MODULE
+    extensions/examples/hello_baccan_ext/hello_baccan_ext.cpp)
+target_include_directories(hello_baccan_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(hello_baccan_ext PRIVATE baccan::warnings)
+set_target_properties(hello_baccan_ext PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "hello_baccan_ext"
+    SUFFIX ".so"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/extensions")
+
+install(TARGETS baccan-studio baccan-plugin-worker RUNTIME DESTINATION bin)
+install(FILES include/baccan_sdk/baccan_extension_api.h DESTINATION include/baccan_sdk)
 
 # --------------------------------------------------------------------------------------------
 # Tests

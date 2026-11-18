@@ -19,6 +19,12 @@ struct AppOptions {
     std::filesystem::path save_project_path;
     /// Optional `.wav` path for offline song bounce/export (SPEC PS-6, D-008).
     std::filesystem::path export_wav_path;
+    /// Optional Unix socket path for the embedded MCP JSON-RPC 2.0 server.
+    std::filesystem::path mcp_socket_path;
+    /// Optional additional directory from which to load `.so` extensions.
+    std::filesystem::path extensions_dir;
+    /// Run the embedded MCP server over stdin/stdout (headless AI agent mode).
+    bool mcp_stdio = false;
     /// Discard the saved layout and rebuild the default one.
     bool reset_layout = false;
 };

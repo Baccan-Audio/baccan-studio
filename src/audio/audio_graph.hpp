@@ -88,6 +88,10 @@ public:
     /// while preserving live `ChannelStrip` and `AudioDevice` instances when IDs match.
     void sync_from_project(const core::ProjectModel& project);
 
+    /// Non-RT: captures live plugin state streams (CLAP/VST3) into `project` as Base64 blobs
+    /// before saving a `.baccan.json` file (SPEC §12 PS-4, Issue #48).
+    void capture_plugin_states(core::ProjectModel& project) const;
+
     /// Non-RT: creates a new Source (`Instrument` or `Audio`) or `Aux` track and publishes a new
     /// immutable execution plan. Returns the new strip's `track_id` (or 0 on invalid kind).
     std::uint32_t add_track(TrackKind kind, std::string_view name,

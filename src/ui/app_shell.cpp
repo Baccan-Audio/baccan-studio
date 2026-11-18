@@ -1,5 +1,6 @@
 #include "ui/app_shell.hpp"
 
+#include "ai/mcp_server.hpp"
 #include "audio/audio_engine.hpp"
 #include "baccan/version.hpp"
 #include "core/app_settings.hpp"
@@ -8,10 +9,14 @@
 #include "core/project_io.hpp"
 #include "core/project_model.hpp"
 #include "core/video_driver.hpp"
+#include "extensions/extension_manager.hpp"
+#include "plugins/plugin_event_loop.hpp"
+#include "plugins/plugin_scanner.hpp"
 #include "ui/panel_host.hpp"
 #include "ui/panels/device_panel.hpp"
 #include "ui/panels/mixer_view.hpp"
 #include "ui/panels/piano_roll_view.hpp"
+#include "ui/panels/plugin_window.hpp"
 #include "ui/panels/timeline_view.hpp"
 #include "ui/panels/transport_bar.hpp"
 #include "ui/theme.hpp"
@@ -27,6 +32,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -149,6 +155,39 @@ void sanitize_monitors(SDL_Window* window) {
     }
 }
 
+class HostedExtensionPanel final : public Panel {
+public:
+    HostedExtensionPanel(
+        extensions::ExtensionManager& mgr,
+        std::string                   panel_id,
+        std::string                   panel_title)
+        : mgr_(mgr)
+        , id_(std::move(panel_id))
+        , title_(std::move(panel_title)) {
+    }
+
+    [[nodiscard]] const char* id() const override { return id_.c_str(); }
+    [[nodiscard]] const char* title() const override { return title_.c_str(); }
+
+    void draw() override {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", title_.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", id_.c_str());
+        ImGui::Separator();
+        mgr_.render_custom_panel(id_, ImGui::GetCurrentContext());
+        for (const auto& act : mgr_.actions()) {
+            if (ImGui::Button(act.label.c_str())) {
+                (void)mgr_.trigger_action(act.id);
+            }
+        }
+    }
+
+private:
+    extensions::ExtensionManager& mgr_;
+    std::string                   id_;
+    std::string                   title_;
+};
+
 } // namespace
 
 struct AppShell::Impl {
@@ -161,7 +200,10 @@ struct AppShell::Impl {
     core::AppSettings settings;
     audio::AudioEngine audio_engine;
     core::CommandBus command_bus{core::make_first_playable_demo_project()};
+    ai::McpServer mcp_server{command_bus, audio_engine};
+    extensions::ExtensionManager extension_manager{mcp_server};
     PanelHost panels{settings};
+    panels::PluginWindowManager plugin_windows;
     DevicePanel* device_panel = nullptr;
     PianoRollView* piano_roll = nullptr;
 
@@ -308,6 +350,9 @@ void AppShell::Impl::init_imgui() {
 }
 
 void AppShell::Impl::shutdown() {
+    mcp_server.stop();
+    extension_manager.unload_all();
+    plugin_windows.close_all();
     audio_engine.stop();
     maybe_save_settings(true);
     if (imgui_ready) {
@@ -328,8 +373,10 @@ void AppShell::Impl::shutdown() {
 }
 
 void AppShell::Impl::save_project_to_disk(const std::filesystem::path& path) {
+    core::ProjectModel snapshot = command_bus.model();
+    audio_engine.graph().capture_plugin_states(snapshot);
     std::string err;
-    if (core::save_project_file(command_bus.model(), path, &err)) {
+    if (core::save_project_file(snapshot, path, &err)) {
         status_banner = "Saved: " + path.filename().string();
     } else {
         status_banner = "Save error: " + err;
@@ -517,6 +564,14 @@ void AppShell::Impl::draw_main_menu() {
         ImGui::MenuItem("Dear ImGui demo", nullptr, &show_imgui_demo);
         ImGui::EndMenu();
     }
+    if (!extension_manager.actions().empty() && ImGui::BeginMenu("Extensions")) {
+        for (const auto& act : extension_manager.actions()) {
+            if (ImGui::MenuItem(act.label.c_str())) {
+                (void)extension_manager.trigger_action(act.id);
+            }
+        }
+        ImGui::EndMenu();
+    }
     if (ImGui::BeginMenu("Help")) {
         if (ImGui::MenuItem("About Baccan Studio")) {
             show_about = true;
@@ -566,6 +621,7 @@ void AppShell::Impl::draw_about_popup() {
 
 void AppShell::Impl::draw_frame() {
     command_bus.drain_async_queue();
+    (void)plugins::PluginEventLoop::instance().poll_once();
 
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Q, ImGuiInputFlags_RouteGlobal)) {
         quit_requested = true;
@@ -685,6 +741,7 @@ int AppShell::run() {
                                                           : s.options.export_wav_path;
     s.ini_path = (s.config_dir / "imgui.ini").string();
     s.settings = core::load_settings(s.settings_path);
+    (void)plugins::PluginScanner::global().load_cache(s.config_dir / "plugins_cache.json");
 
     s.command_bus.set_change_listener(
         [&s](const core::ProjectModel& proj) { s.audio_engine.sync_from_project(proj); });
@@ -703,9 +760,19 @@ int AppShell::run() {
         s.audio_engine.sync_from_project(s.command_bus.model());
     }
 
+    if (s.options.mcp_stdio) {
+        s.audio_engine.start(false);
+        s.audio_engine.sync_from_project(s.command_bus.model());
+        s.mcp_server.run_stdio_loop(std::cin, std::cout);
+        s.audio_engine.stop();
+        return 0;
+    }
+
     if (!s.options.save_project_path.empty()) {
+        core::ProjectModel snapshot = s.command_bus.model();
+        s.audio_engine.graph().capture_plugin_states(snapshot);
         std::string err;
-        if (!core::save_project_file(s.command_bus.model(), s.options.save_project_path, &err)) {
+        if (!core::save_project_file(snapshot, s.options.save_project_path, &err)) {
             std::fprintf(stderr, "baccan: failed to save project '%s': %s\n",
                          s.options.save_project_path.string().c_str(), err.c_str());
             return 1;
@@ -728,9 +795,19 @@ int AppShell::run() {
     s.audio_engine.start(true);
     s.audio_engine.sync_from_project(s.command_bus.model());
 
+    const std::filesystem::path mcp_sock =
+        s.options.mcp_socket_path.empty() ? (s.config_dir / "mcp.sock") : s.options.mcp_socket_path;
+    (void)s.mcp_server.start_unix_socket_server(mcp_sock);
+
+    (void)s.extension_manager.load_extensions_from_directory(s.config_dir / "extensions");
+    if (!s.options.extensions_dir.empty()) {
+        (void)s.extension_manager.load_extensions_from_directory(s.options.extensions_dir);
+    }
+
     auto pr_panel = std::make_unique<PianoRollView>(s.audio_engine, s.command_bus);
     s.piano_roll = pr_panel.get();
     auto dev_panel = std::make_unique<DevicePanel>(s.audio_engine, s.command_bus);
+    dev_panel->set_plugin_window_manager(&s.plugin_windows);
     s.device_panel = dev_panel.get();
 
     s.panels.add(std::make_unique<TransportBar>(s.audio_engine, s.command_bus));
@@ -738,6 +815,11 @@ int AppShell::run() {
     s.panels.add(std::move(pr_panel));
     s.panels.add(std::make_unique<MixerView>(s.audio_engine, s.command_bus, *s.device_panel));
     s.panels.add(std::move(dev_panel));
+
+    for (const auto& ext_panel : s.extension_manager.custom_panels()) {
+        s.panels.add(std::make_unique<HostedExtensionPanel>(
+            s.extension_manager, ext_panel.id, ext_panel.title));
+    }
 
     if (!s.init_sdl() || !s.init_window()) {
         s.shutdown();
@@ -760,6 +842,9 @@ int AppShell::run() {
     while (!s.quit_requested) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if (s.plugin_windows.handle_sdl_event(event)) {
+                continue;
+            }
             ImGui_ImplSDL3_ProcessEvent(&event);
             if (event.type == SDL_EVENT_QUIT) {
                 s.quit_requested = true;

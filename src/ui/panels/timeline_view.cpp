@@ -285,6 +285,8 @@ void TimelineView::draw() {
     std::uint32_t hovered_clip_id = 0;
     bool hovered_clip_resize = false;
     std::uint32_t hovered_lane_track = 0;
+    std::uint32_t toggle_mute_track = 0;
+    std::uint32_t toggle_solo_track = 0;
 
     float y_cursor = origin.y + ruler_h;
     for (const core::TrackModel& trk : proj.tracks) {
@@ -295,11 +297,33 @@ void TimelineView::draw() {
         const bool is_aux = (trk.kind == core::TrackCategory::Aux);
         const bool is_sel = (trk.track_id == selected_track_id_);
 
+        // Mute (M) and Solo (S) button rectangles inside the right side of the track header box
+        const float btn_sz = 22.0F * scale;
+        const float btn_y = y_cursor + (lane_h - btn_sz) * 0.5F;
+        const float s_x0 = lane_x0 - 8.0F * scale - btn_sz;
+        const float m_x0 = is_aux ? s_x0 : (s_x0 - 4.0F * scale - btn_sz);
+        const ImVec2 m_min(m_x0, btn_y);
+        const ImVec2 m_max(m_x0 + btn_sz, btn_y + btn_sz);
+        const ImVec2 s_min(s_x0, btn_y);
+        const ImVec2 s_max(s_x0 + btn_sz, btn_y + btn_sz);
+
+        const bool m_hov = hovered && io.MousePos.x >= m_min.x && io.MousePos.x <= m_max.x &&
+                           io.MousePos.y >= m_min.y && io.MousePos.y <= m_max.y;
+        const bool s_hov = !is_aux && hovered && io.MousePos.x >= s_min.x &&
+                           io.MousePos.x <= s_max.x && io.MousePos.y >= s_min.y &&
+                           io.MousePos.y <= s_max.y;
+
         if (hovered && io.MousePos.y >= y_cursor && io.MousePos.y < y1) {
             if (io.MousePos.x < lane_x0 && left_clicked) {
-                selected_track_id_ = trk.track_id;
-                if (trk.kind == core::TrackCategory::Instrument) {
-                    engine_.set_active_midi_track_id(trk.track_id);
+                if (m_hov) {
+                    toggle_mute_track = trk.track_id;
+                } else if (s_hov) {
+                    toggle_solo_track = trk.track_id;
+                } else {
+                    selected_track_id_ = trk.track_id;
+                    if (trk.kind == core::TrackCategory::Instrument) {
+                        engine_.set_active_midi_track_id(trk.track_id);
+                    }
                 }
             } else if (io.MousePos.x >= lane_x0) {
                 hovered_lane_track = trk.track_id;
@@ -313,7 +337,7 @@ void TimelineView::draw() {
 
         const ImU32 trk_col = is_aux ? palette::kAuxTrack : rgba_to_imu32(trk.color_rgba);
         dl->AddRectFilled(ImVec2(origin.x, y_cursor), ImVec2(origin.x + 5.0F * scale, y1), trk_col);
-        dl->AddText(ImVec2(origin.x + 12.0F * scale, y_cursor + 8.0F * scale),
+        dl->AddText(ImVec2(origin.x + 12.0F * scale, y_cursor + 10.0F * scale),
                     ImGui::GetColorU32(ImGuiCol_Text), trk.name.c_str());
 
         const char* sub = "Instrument Track";
@@ -322,8 +346,39 @@ void TimelineView::draw() {
         } else if (is_aux) {
             sub = "Aux Return";
         }
-        dl->AddText(ImVec2(origin.x + 12.0F * scale, y_cursor + 28.0F * scale),
+        dl->AddText(ImVec2(origin.x + 12.0F * scale, y_cursor + 30.0F * scale),
                     ImGui::GetColorU32(ImGuiCol_TextDisabled), sub);
+
+        // Render Mute (M) button
+        const ImU32 m_bg = trk.strip.mute
+                               ? IM_COL32(185, 55, 45, 255)
+                               : (m_hov ? IM_COL32(62, 65, 76, 255) : IM_COL32(42, 44, 52, 255));
+        dl->AddRectFilled(m_min, m_max, m_bg, 3.0F);
+        dl->AddRect(m_min, m_max, IM_COL32(15, 16, 20, 180), 3.0F);
+        const ImVec2 m_ts = ImGui::CalcTextSize("M");
+        dl->AddText(ImVec2(m_min.x + (btn_sz - m_ts.x) * 0.5F, m_min.y + (btn_sz - m_ts.y) * 0.5F),
+                    IM_COL32(240, 240, 245, 255), "M");
+        if (m_hov) {
+            ImGui::SetTooltip("Mute %s (%s)", trk.name.c_str(),
+                              trk.strip.mute ? "Muted" : "Active");
+        }
+
+        // Render Solo (S) button on Source tracks
+        if (!is_aux) {
+            const ImU32 s_bg =
+                trk.strip.solo ? palette::kAccent
+                               : (s_hov ? IM_COL32(62, 65, 76, 255) : IM_COL32(42, 44, 52, 255));
+            dl->AddRectFilled(s_min, s_max, s_bg, 3.0F);
+            dl->AddRect(s_min, s_max, IM_COL32(15, 16, 20, 180), 3.0F);
+            const ImVec2 s_ts = ImGui::CalcTextSize("S");
+            dl->AddText(
+                ImVec2(s_min.x + (btn_sz - s_ts.x) * 0.5F, s_min.y + (btn_sz - s_ts.y) * 0.5F),
+                trk.strip.solo ? IM_COL32(18, 19, 22, 255) : IM_COL32(240, 240, 245, 255), "S");
+            if (s_hov) {
+                ImGui::SetTooltip("Solo %s (%s)", trk.name.c_str(),
+                                  trk.strip.solo ? "Soloed" : "Normal");
+            }
+        }
 
         // Draw clips on this lane
         for (const core::ClipModel& clip : trk.clips) {
@@ -399,6 +454,23 @@ void TimelineView::draw() {
 
         dl->AddLine(ImVec2(origin.x, y1), ImVec2(end.x, y1), IM_COL32(14, 15, 18, 255));
         y_cursor = y1;
+    }
+
+    if (toggle_mute_track != 0) {
+        if (const core::TrackModel* trk = proj.find_track(toggle_mute_track); trk != nullptr) {
+            const bool next_mute = !trk->strip.mute;
+            bus_.set_strip_mute(toggle_mute_track, next_mute);
+            engine_.submit_command(
+                audio::EngineCommand::make_strip_mute(toggle_mute_track, next_mute));
+        }
+    }
+    if (toggle_solo_track != 0) {
+        if (const core::TrackModel* trk = proj.find_track(toggle_solo_track); trk != nullptr) {
+            const bool next_solo = !trk->strip.solo;
+            bus_.set_strip_solo(toggle_solo_track, next_solo);
+            engine_.submit_command(
+                audio::EngineCommand::make_strip_solo(toggle_solo_track, next_solo));
+        }
     }
 
     // Clip interaction: select, double-click to Piano Roll, drag move/resize, right-click delete

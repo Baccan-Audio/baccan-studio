@@ -43,7 +43,17 @@ FetchContent_Declare(imgui
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b-docking.tar.gz
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
-FetchContent_MakeAvailable(SDL3 nlohmann_json imgui)
+# ---- CLAP (official C ABI headers, SPEC ST-9) ---------------------------------------------
+FetchContent_Declare(clap
+    URL https://github.com/free-audio/clap/archive/refs/tags/1.2.2.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SYSTEM)
+
+FetchContent_MakeAvailable(SDL3 nlohmann_json imgui clap)
+
+add_library(baccan_clap_headers INTERFACE)
+add_library(baccan::clap_headers ALIAS baccan_clap_headers)
+target_include_directories(baccan_clap_headers SYSTEM INTERFACE ${clap_SOURCE_DIR}/include)
 
 find_package(OpenGL REQUIRED)
 find_package(PkgConfig REQUIRED)

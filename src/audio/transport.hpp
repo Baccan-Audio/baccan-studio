@@ -68,6 +68,13 @@ public:
         return loop_end_beats_.load(std::memory_order_acquire);
     }
 
+    void set_metronome_enabled(bool enabled) noexcept {
+        metronome_enabled_.store(enabled, std::memory_order_release);
+    }
+    [[nodiscard]] bool metronome_enabled() const noexcept {
+        return metronome_enabled_.load(std::memory_order_acquire);
+    }
+
     /// Stops playback/recording and rewinds to sample 0.
     void stop_and_rewind() noexcept;
 
@@ -90,6 +97,7 @@ public:
 private:
     std::atomic<bool> playing_{false};
     std::atomic<bool> recording_{false};
+    std::atomic<bool> metronome_enabled_{false};
     std::atomic<double> bpm_{kDefaultBpm};
     std::atomic<double> sample_rate_{kDefaultSampleRate};
     std::atomic<std::uint64_t> sample_pos_{0};

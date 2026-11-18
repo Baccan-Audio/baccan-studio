@@ -64,6 +64,15 @@ void TransportBar::draw_toolbar() {
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.5F);
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", bbt);
 
+    ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.5F);
+    const bool metro = tp.metronome_enabled();
+    if (toggle_button("Click", metro, palette::kAccentDim)) {
+        engine_.submit_command(audio::EngineCommand::make_metronome(!metro));
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Metronome Click (accented on bar downbeats)");
+    }
+
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 3.0F);
     ImGui::BeginDisabled(!bus_.can_undo());
     if (ImGui::Button("Undo")) {

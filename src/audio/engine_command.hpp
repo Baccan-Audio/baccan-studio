@@ -13,6 +13,7 @@ enum class EngineCommandType : std::uint8_t {
     SetBpm,
     SeekSamples,
     SetLoop,
+    SetMetronome,
     NoteOn,
     NoteOff,
     AllNotesOff,
@@ -79,6 +80,13 @@ struct EngineCommand {
         cmd.u8_a = enabled ? 1U : 0U;
         cmd.float_a = start_beats;
         cmd.float_b = end_beats;
+        return cmd;
+    }
+
+    static constexpr EngineCommand make_metronome(bool enabled) noexcept {
+        EngineCommand cmd;
+        cmd.type = EngineCommandType::SetMetronome;
+        cmd.u8_a = enabled ? 1U : 0U;
         return cmd;
     }
 

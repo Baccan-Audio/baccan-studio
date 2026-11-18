@@ -3,18 +3,23 @@
 #include "audio/audio_engine.hpp"
 #include "core/command_bus.hpp"
 #include "ui/panel.hpp"
+#include "ui/panels/plugin_window.hpp"
 
 #include <array>
 #include <cstdint>
 
 namespace baccan::ui {
 
-/// Generic parameter editor and live keyboard strip for built-in devices
-/// (SPEC §7 DV-2..DV-3, CB-1, Issues #25, #28).
+/// Generic parameter editor, unified plugin browser (Built-in + CLAP + VST3 + yabridge)
+/// and live keyboard strip (SPEC §7 DV-2..DV-3, §9 PL-1..PL-5, Issues #25, #28, #43, #46).
 class DevicePanel final : public Panel {
 public:
     DevicePanel(audio::AudioEngine& engine, core::CommandBus& command_bus) noexcept;
     ~DevicePanel() override = default;
+
+    void set_plugin_window_manager(panels::PluginWindowManager* mgr) noexcept {
+        plugin_windows_ = mgr;
+    }
 
     [[nodiscard]] const char* id() const override { return "device"; }
     [[nodiscard]] const char* title() const override { return "Device Rack"; }
@@ -42,6 +47,7 @@ private:
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
+    panels::PluginWindowManager* plugin_windows_ = nullptr;
     std::uint32_t selected_track_id_ = 1;
     int selected_slot_index_ = -1; // -1 = Instrument, 0..3 = FX Insert
     int base_octave_ = 4;

@@ -1,0 +1,656 @@
+#include "plugins/clap_host.hpp"
+
+#include "baccan/version.hpp"
+#include "plugins/plugin_event_loop.hpp"
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace baccan::plugins {
+
+namespace {
+
+void copy_str(char* dst, std::size_t cap, std::string_view src) noexcept {
+    if (dst == nullptr || cap == 0) {
+        return;
+    }
+    const std::size_t len = std::min(src.size(), cap - 1);
+    std::memcpy(dst, src.data(), len);
+    dst[len] = '\0';
+}
+
+struct BufferWriteStream {
+    std::uint8_t* dst = nullptr;
+    std::size_t capacity = 0;
+    std::size_t written = 0;
+
+    static std::int64_t write_cb(const clap_ostream_t* stream, const void* buffer,
+                                 std::uint64_t size) noexcept {
+        auto* self = static_cast<BufferWriteStream*>(stream->ctx);
+        if (self == nullptr || buffer == nullptr) {
+            return -1;
+        }
+        const auto avail = self->capacity > self->written ? (self->capacity - self->written) : 0;
+        const auto to_copy = std::min<std::size_t>(avail, static_cast<std::size_t>(size));
+        if (to_copy > 0 && self->dst != nullptr) {
+            std::memcpy(self->dst + self->written, buffer, to_copy);
+        }
+        self->written += static_cast<std::size_t>(size);
+        return static_cast<std::int64_t>(size);
+    }
+};
+
+struct BufferReadStream {
+    const std::uint8_t* src = nullptr;
+    std::size_t size = 0;
+    std::size_t offset = 0;
+
+    static std::int64_t read_cb(const clap_istream_t* stream, void* buffer,
+                                std::uint64_t req_size) noexcept {
+        auto* self = static_cast<BufferReadStream*>(stream->ctx);
+        if (self == nullptr || buffer == nullptr) {
+            return -1;
+        }
+        const std::size_t avail = self->size > self->offset ? (self->size - self->offset) : 0;
+        const auto to_copy = std::min<std::size_t>(avail, static_cast<std::size_t>(req_size));
+        if (to_copy > 0 && self->src != nullptr) {
+            std::memcpy(buffer, self->src + self->offset, to_copy);
+            self->offset += to_copy;
+        }
+        return static_cast<std::int64_t>(to_copy);
+    }
+};
+
+} // namespace
+
+ClapHost::ClapHost() noexcept {
+    host_.clap_version = CLAP_VERSION;
+    host_.host_data = this;
+    host_.name = kAppName;
+    host_.vendor = "Baccan Studio";
+    host_.url = "https://github.com/daino-selvatico/baccan-studio";
+    host_.version = kVersionString;
+    host_.get_extension = &ClapHost::host_get_extension;
+    host_.request_restart = &ClapHost::host_request_restart;
+    host_.request_process = &ClapHost::host_request_process;
+    host_.request_callback = &ClapHost::host_request_callback;
+
+    host_timer_ext_.register_timer = &ClapHost::host_register_timer;
+    host_timer_ext_.unregister_timer = &ClapHost::host_unregister_timer;
+
+    host_fd_ext_.register_fd = &ClapHost::host_register_fd;
+    host_fd_ext_.modify_fd = &ClapHost::host_modify_fd;
+    host_fd_ext_.unregister_fd = &ClapHost::host_unregister_fd;
+}
+
+ClapHost::~ClapHost() {
+    detach_gui();
+    deactivate();
+
+    for (std::size_t i = 0; i < registered_timer_count_; ++i) {
+        PluginEventLoop::instance().unregister_timer(registered_timers_[i]);
+    }
+    for (std::size_t i = 0; i < registered_fd_count_; ++i) {
+        PluginEventLoop::instance().unregister_fd(registered_fds_[i]);
+    }
+
+    if (plugin_ != nullptr) {
+        plugin_->destroy(plugin_);
+        plugin_ = nullptr;
+    }
+    if (entry_ != nullptr) {
+        entry_->deinit();
+        entry_ = nullptr;
+    }
+    if (dl_handle_ != nullptr) {
+        ::dlclose(dl_handle_);
+        dl_handle_ = nullptr;
+    }
+}
+
+std::unique_ptr<ClapHost> ClapHost::create(std::string_view binary_path,
+                                           std::string_view plugin_id) {
+    std::unique_ptr<ClapHost> instance(new ClapHost());
+    if (!instance->init_plugin(binary_path, plugin_id)) {
+        return nullptr;
+    }
+    return instance;
+}
+
+bool ClapHost::init_plugin(std::string_view binary_path, std::string_view plugin_id) {
+    copy_str(binary_path_.data(), binary_path_.size(), binary_path);
+    copy_str(plugin_id_.data(), plugin_id_.size(), plugin_id);
+
+    dl_handle_ = ::dlopen(binary_path_.data(), RTLD_LOCAL | RTLD_NOW);
+    if (dl_handle_ == nullptr) {
+        return false;
+    }
+
+    const auto* entry =
+        static_cast<const clap_plugin_entry_t*>(::dlsym(dl_handle_, "clap_entry"));
+    if (entry == nullptr || !clap_version_is_compatible(entry->clap_version)) {
+        return false;
+    }
+    if (!entry->init(binary_path_.data())) {
+        return false;
+    }
+    entry_ = entry;
+
+    const auto* factory = static_cast<const clap_plugin_factory_t*>(
+        entry_->get_factory(CLAP_PLUGIN_FACTORY_ID));
+    if (factory == nullptr) {
+        return false;
+    }
+
+    const std::uint32_t count = factory->get_plugin_count(factory);
+    const clap_plugin_descriptor_t* target_desc = nullptr;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const clap_plugin_descriptor_t* desc = factory->get_plugin_descriptor(factory, i);
+        if (desc != nullptr && desc->id != nullptr) {
+            if (plugin_id.empty() || plugin_id == desc->id) {
+                target_desc = desc;
+                break;
+            }
+        }
+    }
+    if (target_desc == nullptr) {
+        return false;
+    }
+
+    copy_str(plugin_id_.data(), plugin_id_.size(), target_desc->id);
+    copy_str(plugin_name_.data(), plugin_name_.size(),
+             target_desc->name != nullptr ? target_desc->name : target_desc->id);
+
+    kind_ = audio::DeviceKind::AudioEffect;
+    if (target_desc->features != nullptr) {
+        for (std::size_t i = 0; target_desc->features[i] != nullptr; ++i) {
+            if (std::string_view(target_desc->features[i]) == CLAP_PLUGIN_FEATURE_INSTRUMENT ||
+                std::string_view(target_desc->features[i]) == CLAP_PLUGIN_FEATURE_SYNTHESIZER) {
+                kind_ = audio::DeviceKind::Instrument;
+                break;
+            }
+        }
+    }
+
+    plugin_ = factory->create_plugin(factory, &host_, target_desc->id);
+    if (plugin_ == nullptr) {
+        return false;
+    }
+    if (!plugin_->init(plugin_)) {
+        plugin_->destroy(plugin_);
+        plugin_ = nullptr;
+        return false;
+    }
+
+    if (plugin_->get_extension != nullptr) {
+        ext_params_ = static_cast<const clap_plugin_params_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_PARAMS));
+        ext_state_ = static_cast<const clap_plugin_state_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_STATE));
+        ext_gui_ = static_cast<const clap_plugin_gui_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_GUI));
+        ext_timer_ = static_cast<const clap_plugin_timer_support_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_TIMER_SUPPORT));
+        ext_fd_ = static_cast<const clap_plugin_posix_fd_support_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_POSIX_FD_SUPPORT));
+    }
+
+    cache_parameters();
+    activate(48000.0, 1024);
+    return true;
+}
+
+void ClapHost::cache_parameters() noexcept {
+    param_count_ = 0;
+    if (ext_params_ == nullptr || plugin_ == nullptr) {
+        return;
+    }
+    const std::uint32_t total =
+        std::min<std::uint32_t>(ext_params_->count(plugin_), static_cast<std::uint32_t>(kMaxParams));
+    for (std::uint32_t i = 0; i < total; ++i) {
+        clap_param_info_t info{};
+        if (!ext_params_->get_info(plugin_, i, &info)) {
+            continue;
+        }
+        CachedParam& cp = params_[param_count_];
+        cp.clap_param_id = info.id;
+        copy_str(cp.name.data(), cp.name.size(), info.name);
+        cp.min_plain = static_cast<float>(info.min_value);
+        cp.max_plain = static_cast<float>(info.max_value);
+        const float span = cp.max_plain - cp.min_plain;
+        const auto def_plain = static_cast<float>(info.default_value);
+        cp.default_norm =
+            span > 1e-7F ? std::clamp((def_plain - cp.min_plain) / span, 0.0F, 1.0F) : 0.0F;
+
+        double cur_val = info.default_value;
+        if (ext_params_->get_value(plugin_, info.id, &cur_val)) {
+            const auto cur_plain = static_cast<float>(cur_val);
+            cp.current_norm.store(
+                span > 1e-7F ? std::clamp((cur_plain - cp.min_plain) / span, 0.0F, 1.0F) : 0.0F,
+                std::memory_order_relaxed);
+        } else {
+            cp.current_norm.store(cp.default_norm, std::memory_order_relaxed);
+        }
+        ++param_count_;
+    }
+}
+
+void ClapHost::activate(double sample_rate, std::uint32_t max_frames) noexcept {
+    if (plugin_ == nullptr) {
+        return;
+    }
+    deactivate();
+    sample_rate_ = sample_rate > 1000.0 ? sample_rate : 48000.0;
+    max_frames_ = std::clamp(max_frames, 1U, 4096U);
+    if (plugin_->activate(plugin_, sample_rate_, 1, max_frames_)) {
+        activated_ = true;
+        if (plugin_->start_processing != nullptr) {
+            processing_ = plugin_->start_processing(plugin_);
+        } else {
+            processing_ = true;
+        }
+    }
+}
+
+void ClapHost::deactivate() noexcept {
+    if (plugin_ == nullptr) {
+        return;
+    }
+    if (processing_) {
+        if (plugin_->stop_processing != nullptr) {
+            plugin_->stop_processing(plugin_);
+        }
+        processing_ = false;
+    }
+    if (activated_) {
+        plugin_->deactivate(plugin_);
+        activated_ = false;
+    }
+}
+
+void ClapHost::reset() noexcept {
+    if (plugin_ != nullptr && activated_ && plugin_->reset != nullptr) {
+        plugin_->reset(plugin_);
+    }
+}
+
+audio::ParamInfo ClapHost::param_info(std::uint32_t index) const noexcept {
+    if (index < param_count_) {
+        audio::ParamInfo info;
+        info.id = index;
+        info.name = params_[index].name.data();
+        info.unit = "";
+        info.default_normalized = params_[index].default_norm;
+        return info;
+    }
+    return {};
+}
+
+float ClapHost::get_param_normalized(std::uint32_t param_id) const noexcept {
+    if (param_id < param_count_) {
+        return params_[param_id].current_norm.load(std::memory_order_acquire);
+    }
+    return 0.0F;
+}
+
+void ClapHost::set_param_normalized(std::uint32_t param_id, float value) noexcept {
+    if (param_id >= param_count_) {
+        return;
+    }
+    const float norm = std::clamp(value, 0.0F, 1.0F);
+    CachedParam& cp = params_[param_id];
+    cp.current_norm.store(norm, std::memory_order_release);
+    const auto plain =
+        static_cast<double>(cp.min_plain + norm * (cp.max_plain - cp.min_plain));
+    param_queue_.try_push(QueuedParamChange{cp.clap_param_id, plain});
+}
+
+void ClapHost::format_param(std::uint32_t param_id, float normalized, char* buf,
+                            std::size_t buf_size) const noexcept {
+    if (buf == nullptr || buf_size == 0) {
+        return;
+    }
+    if (param_id >= param_count_) {
+        std::snprintf(buf, buf_size, "%.2f", static_cast<double>(normalized));
+        return;
+    }
+    const CachedParam& cp = params_[param_id];
+    const float norm = std::clamp(normalized, 0.0F, 1.0F);
+    const auto plain =
+        static_cast<double>(cp.min_plain + norm * (cp.max_plain - cp.min_plain));
+    if (ext_params_ != nullptr && ext_params_->value_to_text != nullptr &&
+        ext_params_->value_to_text(plugin_, cp.clap_param_id, plain, buf,
+                                   static_cast<std::uint32_t>(buf_size))) {
+        return;
+    }
+    std::snprintf(buf, buf_size, "%.2f", plain);
+}
+
+void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
+    if (plugin_ == nullptr || !activated_ || ctx.out_l == nullptr || ctx.out_r == nullptr ||
+        ctx.nframes == 0) {
+        return;
+    }
+
+    const std::uint32_t nframes = std::min<std::uint32_t>(ctx.nframes, 4096U);
+
+    // Build pre-allocated input event list (queued parameter changes + block note events).
+    rt_event_count_ = 0;
+    QueuedParamChange pq{};
+    while (param_queue_.try_pop(pq) && rt_event_count_ < kMaxBlockEvents) {
+        clap_event_param_value_t& pev = rt_events_[rt_event_count_++].param;
+        pev = {};
+        pev.header.size = sizeof(clap_event_param_value_t);
+        pev.header.time = 0;
+        pev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+        pev.header.type = CLAP_EVENT_PARAM_VALUE;
+        pev.header.flags = 0;
+        pev.param_id = pq.clap_param_id;
+        pev.note_id = -1;
+        pev.port_index = -1;
+        pev.channel = -1;
+        pev.key = -1;
+        pev.value = pq.plain_value;
+    }
+
+    for (std::uint32_t i = 0; i < ctx.note_event_count && rt_event_count_ < kMaxBlockEvents; ++i) {
+        const audio::NoteEvent& nev = ctx.note_events[i];
+        clap_event_note_t& cev = rt_events_[rt_event_count_++].note;
+        cev = {};
+        cev.header.size = sizeof(clap_event_note_t);
+        cev.header.time = std::min(nev.sample_offset, nframes - 1);
+        cev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+        if (nev.type == audio::NoteEventType::NoteOn && nev.velocity > 0.0F) {
+            cev.header.type = CLAP_EVENT_NOTE_ON;
+            cev.velocity = static_cast<double>(nev.velocity);
+        } else {
+            cev.header.type = CLAP_EVENT_NOTE_OFF;
+            cev.velocity = 0.0;
+        }
+        cev.note_id = -1;
+        cev.port_index = 0;
+        cev.channel = static_cast<std::int16_t>(nev.channel);
+        cev.key = static_cast<std::int16_t>(nev.key);
+    }
+
+    clap_input_events_t in_events{};
+    in_events.ctx = this;
+    in_events.size = [](const clap_input_events_t* list) noexcept -> std::uint32_t {
+        return static_cast<const ClapHost*>(list->ctx)->rt_event_count_;
+    };
+    in_events.get = [](const clap_input_events_t* list,
+                       std::uint32_t index) noexcept -> const clap_event_header_t* {
+        const auto* self = static_cast<const ClapHost*>(list->ctx);
+        if (index < self->rt_event_count_) {
+            return &self->rt_events_[index].header;
+        }
+        return nullptr;
+    };
+
+    clap_output_events_t out_events{};
+    out_events.ctx = this;
+    out_events.try_push = [](const clap_output_events_t* /*list*/,
+                             const clap_event_header_t* /*event*/) noexcept -> bool {
+        return true;
+    };
+
+    const float* src_l = ctx.in_l != nullptr ? ctx.in_l : ctx.out_l;
+    const float* src_r = ctx.in_r != nullptr ? ctx.in_r : ctx.out_r;
+    std::copy_n(src_l, nframes, scratch_in_l_.data());
+    std::copy_n(src_r, nframes, scratch_in_r_.data());
+
+    std::array<float*, 2> in_ch{{scratch_in_l_.data(), scratch_in_r_.data()}};
+    std::array<float*, 2> out_ch{{ctx.out_l, ctx.out_r}};
+
+    clap_audio_buffer_t in_buf{};
+    in_buf.data32 = in_ch.data();
+    in_buf.channel_count = 2;
+
+    clap_audio_buffer_t out_buf{};
+    out_buf.data32 = out_ch.data();
+    out_buf.channel_count = 2;
+
+    clap_event_transport_t tp{};
+    tp.header.size = sizeof(clap_event_transport_t);
+    tp.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    tp.header.type = CLAP_EVENT_TRANSPORT;
+    tp.flags = CLAP_TRANSPORT_HAS_TEMPO;
+    tp.tempo = ctx.bpm;
+
+    clap_process_t proc{};
+    proc.steady_time = steady_time_;
+    proc.frames_count = nframes;
+    proc.transport = &tp;
+    proc.audio_inputs = &in_buf;
+    proc.audio_inputs_count = 1;
+    proc.audio_outputs = &out_buf;
+    proc.audio_outputs_count = 1;
+    proc.in_events = &in_events;
+    proc.out_events = &out_events;
+
+    plugin_->process(plugin_, &proc);
+    steady_time_ += nframes;
+}
+
+std::size_t ClapHost::save_state_to_buffer(std::uint8_t* dst,
+                                           std::size_t capacity) const noexcept {
+    if (plugin_ == nullptr || ext_state_ == nullptr || ext_state_->save == nullptr) {
+        return 0;
+    }
+    BufferWriteStream writer{dst, capacity, 0};
+    clap_ostream_t stream{};
+    stream.ctx = &writer;
+    stream.write = &BufferWriteStream::write_cb;
+    if (!ext_state_->save(plugin_, &stream)) {
+        return 0;
+    }
+    return writer.written;
+}
+
+bool ClapHost::load_state_from_buffer(const std::uint8_t* src, std::size_t size) noexcept {
+    if (plugin_ == nullptr || ext_state_ == nullptr || ext_state_->load == nullptr ||
+        src == nullptr || size == 0) {
+        return false;
+    }
+    BufferReadStream reader{src, size, 0};
+    clap_istream_t stream{};
+    stream.ctx = &reader;
+    stream.read = &BufferReadStream::read_cb;
+    const bool ok = ext_state_->load(plugin_, &stream);
+    if (ok) {
+        cache_parameters();
+    }
+    return ok;
+}
+
+bool ClapHost::has_gui() const noexcept {
+    if (plugin_ == nullptr || ext_gui_ == nullptr || ext_gui_->is_api_supported == nullptr) {
+        return false;
+    }
+    return ext_gui_->is_api_supported(plugin_, CLAP_WINDOW_API_X11, false);
+}
+
+bool ClapHost::attach_gui_x11(unsigned long parent_x11_window_id, std::uint32_t& width_out,
+                              std::uint32_t& height_out) noexcept {
+    if (!has_gui()) {
+        return false;
+    }
+    detach_gui();
+    if (!ext_gui_->create(plugin_, CLAP_WINDOW_API_X11, false)) {
+        return false;
+    }
+    gui_created_ = true;
+
+    if (ext_gui_->set_scale != nullptr) {
+        ext_gui_->set_scale(plugin_, 1.0);
+    }
+
+    std::uint32_t w = 640;
+    std::uint32_t h = 400;
+    if (ext_gui_->get_size != nullptr) {
+        ext_gui_->get_size(plugin_, &w, &h);
+    }
+    width_out = std::max(160U, w);
+    height_out = std::max(120U, h);
+
+    clap_window_t win{};
+    win.api = CLAP_WINDOW_API_X11;
+    win.x11 = parent_x11_window_id;
+    if (!ext_gui_->set_parent(plugin_, &win)) {
+        detach_gui();
+        return false;
+    }
+    if (ext_gui_->show != nullptr) {
+        ext_gui_->show(plugin_);
+    }
+    return true;
+}
+
+void ClapHost::detach_gui() noexcept {
+    if (plugin_ != nullptr && ext_gui_ != nullptr && gui_created_) {
+        if (ext_gui_->hide != nullptr) {
+            ext_gui_->hide(plugin_);
+        }
+        if (ext_gui_->destroy != nullptr) {
+            ext_gui_->destroy(plugin_);
+        }
+        gui_created_ = false;
+    }
+}
+
+void ClapHost::resize_gui(std::uint32_t width, std::uint32_t height) noexcept {
+    if (plugin_ != nullptr && ext_gui_ != nullptr && gui_created_ && ext_gui_->set_size != nullptr) {
+        std::uint32_t w = width;
+        std::uint32_t h = height;
+        if (ext_gui_->adjust_size != nullptr) {
+            ext_gui_->adjust_size(plugin_, &w, &h);
+        }
+        ext_gui_->set_size(plugin_, w, h);
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// CLAP Host Extension Callbacks (SPEC PL-5)
+// -------------------------------------------------------------------------------------------------
+
+const void* ClapHost::host_get_extension(const clap_host_t* host, const char* ext_id) noexcept {
+    if (host == nullptr || ext_id == nullptr) {
+        return nullptr;
+    }
+    const auto* self = static_cast<const ClapHost*>(host->host_data);
+    if (self == nullptr) {
+        return nullptr;
+    }
+    const std::string_view id(ext_id);
+    if (id == CLAP_EXT_TIMER_SUPPORT) {
+        return &self->host_timer_ext_;
+    }
+    if (id == CLAP_EXT_POSIX_FD_SUPPORT) {
+        return &self->host_fd_ext_;
+    }
+    return nullptr;
+}
+
+void ClapHost::host_request_restart(const clap_host_t* /*host*/) noexcept {}
+void ClapHost::host_request_process(const clap_host_t* /*host*/) noexcept {}
+void ClapHost::host_request_callback(const clap_host_t* host) noexcept {
+    if (host == nullptr) {
+        return;
+    }
+    auto* self = static_cast<ClapHost*>(host->host_data);
+    if (self != nullptr && self->plugin_ != nullptr && self->plugin_->on_main_thread != nullptr) {
+        self->plugin_->on_main_thread(self->plugin_);
+    }
+}
+
+bool ClapHost::host_register_timer(const clap_host_t* host, std::uint32_t period_ms,
+                                   clap_id* timer_id) noexcept {
+    if (host == nullptr || timer_id == nullptr) {
+        return false;
+    }
+    auto* self = static_cast<ClapHost*>(host->host_data);
+    if (self == nullptr || self->registered_timer_count_ >= self->registered_timers_.size()) {
+        return false;
+    }
+    std::uint32_t id = 0;
+    const bool ok = PluginEventLoop::instance().register_timer(
+        period_ms,
+        [self](std::uint32_t tid) {
+            if (self->plugin_ != nullptr && self->ext_timer_ != nullptr &&
+                self->ext_timer_->on_timer != nullptr) {
+                self->ext_timer_->on_timer(self->plugin_, tid);
+            }
+        },
+        id);
+    if (ok) {
+        *timer_id = id;
+        self->registered_timers_[self->registered_timer_count_++] = id;
+    }
+    return ok;
+}
+
+bool ClapHost::host_unregister_timer(const clap_host_t* host, clap_id timer_id) noexcept {
+    if (host == nullptr) {
+        return false;
+    }
+    auto* self = static_cast<ClapHost*>(host->host_data);
+    if (self != nullptr) {
+        for (std::size_t i = 0; i < self->registered_timer_count_; ++i) {
+            if (self->registered_timers_[i] == timer_id) {
+                self->registered_timers_[i] =
+                    self->registered_timers_[--self->registered_timer_count_];
+                break;
+            }
+        }
+    }
+    return PluginEventLoop::instance().unregister_timer(timer_id);
+}
+
+bool ClapHost::host_register_fd(const clap_host_t* host, int fd,
+                                clap_posix_fd_flags_t flags) noexcept {
+    if (host == nullptr || fd < 0) {
+        return false;
+    }
+    auto* self = static_cast<ClapHost*>(host->host_data);
+    if (self == nullptr || self->registered_fd_count_ >= self->registered_fds_.size()) {
+        return false;
+    }
+    const bool ok = PluginEventLoop::instance().register_fd(
+        fd, flags, [self](int ready_fd, std::uint32_t revents) {
+            if (self->plugin_ != nullptr && self->ext_fd_ != nullptr &&
+                self->ext_fd_->on_fd != nullptr) {
+                self->ext_fd_->on_fd(self->plugin_, ready_fd, revents);
+            }
+        });
+    if (ok) {
+        self->registered_fds_[self->registered_fd_count_++] = fd;
+    }
+    return ok;
+}
+
+bool ClapHost::host_modify_fd(const clap_host_t* /*host*/, int fd,
+                              clap_posix_fd_flags_t flags) noexcept {
+    return PluginEventLoop::instance().modify_fd(fd, flags);
+}
+
+bool ClapHost::host_unregister_fd(const clap_host_t* host, int fd) noexcept {
+    if (host != nullptr) {
+        auto* self = static_cast<ClapHost*>(host->host_data);
+        if (self != nullptr) {
+            for (std::size_t i = 0; i < self->registered_fd_count_; ++i) {
+                if (self->registered_fds_[i] == fd) {
+                    self->registered_fds_[i] =
+                        self->registered_fds_[--self->registered_fd_count_];
+                    break;
+                }
+            }
+        }
+    }
+    return PluginEventLoop::instance().unregister_fd(fd);
+}
+
+} // namespace baccan::plugins

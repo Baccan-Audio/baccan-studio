@@ -84,6 +84,7 @@ private:
 
     void drain_commands_rt() noexcept;
     void process_jack_midi_rt(std::uint32_t nframes) noexcept;
+    void mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept;
 
     Transport transport_;
     AudioGraph graph_;
@@ -91,6 +92,11 @@ private:
     EngineTelemetry telemetry_;
     core::SpscQueue<EngineCommand, kCommandQueueCapacity> command_queue_;
     std::atomic<std::uint32_t> active_midi_track_id_{1};
+
+    float metro_phase_ = 0.0F;
+    float metro_env_ = 0.0F;
+    float metro_freq_ = 880.0F;
+    std::int64_t last_metro_beat_ = -1;
 
     void* jack_client_ = nullptr;
     void* out_port_l_ = nullptr;

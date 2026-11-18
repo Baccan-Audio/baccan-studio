@@ -120,3 +120,25 @@ TEST_CASE("First Playable end-to-end: compose, Aux reverb send, save/load and ex
 
     std::filesystem::remove_all(tmp_dir);
 }
+
+TEST_CASE("AudioEngine Metronome synthesizes beat clicks with 0 RT allocations",
+          "[audio][metronome]") {
+    constexpr std::uint32_t kFrames = 256;
+    audio::AudioEngine engine;
+    engine.graph().prepare(48000.0, kFrames);
+
+    std::array<float, kFrames> out_l{};
+    std::array<float, kFrames> out_r{};
+
+    // Initial block to settle plan
+    engine.process_block(out_l.data(), out_r.data(), kFrames);
+
+    audio::reset_rt_alloc_violations();
+    engine.submit_command(audio::EngineCommand::make_metronome(true));
+    engine.submit_command(audio::EngineCommand::make_play(true));
+    engine.process_block(out_l.data(), out_r.data(), kFrames);
+
+    REQUIRE(audio::rt_alloc_violations() == 0);
+    REQUIRE(engine.transport().metronome_enabled());
+    REQUIRE(max_abs(out_l.data(), out_l.size()) > 0.05F);
+}

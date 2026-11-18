@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 namespace baccan::audio {
 
@@ -87,10 +88,8 @@ private:
     float coeff_ = 0.05F;
 };
 
-/// Common interface for built-in instruments and effects (SPEC §7, DV-1..DV-3).
-///
-/// Mirrors CLAP lifecycle (`activate` / `process` / `deactivate`) and normalized parameter
-/// conventions so `ChannelStrip` treats built-in and external plugins uniformly.
+/// Common interface for built-in instruments/effects and hosted CLAP/VST3 plugins
+/// (SPEC §7 DV-1..DV-3, §9 PL-3..PL-4, §12 PS-4).
 class AudioDevice {
 public:
     AudioDevice() noexcept = default;
@@ -103,6 +102,8 @@ public:
     [[nodiscard]] virtual const char* id() const noexcept = 0;
     [[nodiscard]] virtual const char* name() const noexcept = 0;
     [[nodiscard]] virtual DeviceKind kind() const noexcept = 0;
+    [[nodiscard]] virtual const char* format_name() const noexcept { return "builtin"; }
+    [[nodiscard]] virtual const char* binary_path() const noexcept { return ""; }
 
     /// Called before entering real-time processing when sample rate or max block size changes.
     virtual void activate(double sample_rate, std::uint32_t max_frames) noexcept = 0;
@@ -122,6 +123,26 @@ public:
     /// Formats a parameter's value at `normalized` into `buf` without heap allocation (SPEC DV-2).
     virtual void format_param(std::uint32_t param_id, float normalized, char* buf,
                               std::size_t buf_size) const noexcept = 0;
+
+    // ---- Optional External Plugin State & X11 GUI Hooks (M4, SPEC §9, §12 PS-4) ---------------
+    [[nodiscard]] virtual bool has_state_stream() const noexcept { return false; }
+    [[nodiscard]] virtual std::size_t save_state_to_buffer(std::uint8_t* /*dst*/,
+                                                           std::size_t /*capacity*/) const noexcept {
+        return 0;
+    }
+    virtual bool load_state_from_buffer(const std::uint8_t* /*src*/,
+                                        std::size_t /*size*/) noexcept {
+        return false;
+    }
+
+    [[nodiscard]] virtual bool has_gui() const noexcept { return false; }
+    virtual bool attach_gui_x11(unsigned long /*parent_x11_window_id*/,
+                                std::uint32_t& /*width_out*/,
+                                std::uint32_t& /*height_out*/) noexcept {
+        return false;
+    }
+    virtual void detach_gui() noexcept {}
+    virtual void resize_gui(std::uint32_t /*width*/, std::uint32_t /*height*/) noexcept {}
 };
 
 /// Non-RT factory for built-in devices (`"builtin.basic_synth"`, `"builtin.delay"`,

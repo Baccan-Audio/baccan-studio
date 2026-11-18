@@ -1,0 +1,412 @@
+#include "audio/audio_graph.hpp"
+#include "audio/rt_alloc_guard.hpp"
+#include "core/base64.hpp"
+#include "core/project_io.hpp"
+#include "plugins/clap_host.hpp"
+#include "plugins/plugin_event_loop.hpp"
+#include "plugins/plugin_scanner.hpp"
+#include "plugins/sandbox_ipc.hpp"
+#include "plugins/vst3_host.hpp"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <unistd.h>
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <thread>
+#include <vector>
+
+namespace {
+
+std::filesystem::path test_plugins_dir() {
+#if defined(BACCAN_TEST_PLUGINS_DIR)
+    return {BACCAN_TEST_PLUGINS_DIR};
+#else
+    return std::filesystem::current_path();
+#endif
+}
+
+std::filesystem::path test_worker_exe() {
+#if defined(BACCAN_TEST_WORKER_EXE)
+    return {BACCAN_TEST_WORKER_EXE};
+#else
+    return std::filesystem::current_path() / "baccan-plugin-worker";
+#endif
+}
+
+float rms_energy(const float* buf, std::size_t n) noexcept {
+    if (n == 0) {
+        return 0.0F;
+    }
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        sum += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
+    }
+    return static_cast<float>(std::sqrt(sum / static_cast<double>(n)));
+}
+
+} // namespace
+
+TEST_CASE("Base64 encode and decode round-trip for plugin state blobs", "[plugins][m4]") {
+    const std::vector<std::uint8_t> payload = {0x00, 0x01, 0x42, 0xFF, 0x7F, 0x80, 0x55, 0xAA, 0x13};
+    const std::string encoded = baccan::core::base64_encode(payload.data(), payload.size());
+    REQUIRE(!encoded.empty());
+    const std::vector<std::uint8_t> decoded = baccan::core::base64_decode(encoded);
+    REQUIRE(decoded == payload);
+}
+
+TEST_CASE("PluginEventLoop dispatches POSIX FDs and repeating timers", "[plugins][m4]") {
+    auto& loop = baccan::plugins::PluginEventLoop::instance();
+
+    std::array<int, 2> pipe_fds{-1, -1};
+    REQUIRE(::pipe(pipe_fds.data()) == 0);
+
+    int fd_callbacks = 0;
+    const auto fd_cb = [&fd_callbacks](int /*fd*/, std::uint32_t /*flags*/) {
+        ++fd_callbacks;
+    };
+    const bool fd_ok = loop.register_fd(pipe_fds[0], baccan::plugins::kPosixFdRead, fd_cb);
+    REQUIRE(fd_ok);
+
+    const char byte = 'x';
+    REQUIRE(::write(pipe_fds[1], &byte, 1) == 1);
+    (void)loop.poll_once();
+    CHECK(fd_callbacks >= 1);
+
+    char drain = '\0';
+    CHECK(::read(pipe_fds[0], &drain, 1) == 1);
+    (void)loop.unregister_fd(pipe_fds[0]);
+    ::close(pipe_fds[0]);
+    ::close(pipe_fds[1]);
+
+    int timer_callbacks = 0;
+    std::uint32_t timer_id = 0;
+    const auto timer_cb = [&timer_callbacks](std::uint32_t /*id*/) {
+        ++timer_callbacks;
+    };
+    const bool timer_ok = loop.register_timer(5U, timer_cb, timer_id);
+    REQUIRE(timer_ok);
+    REQUIRE(timer_id != 0U);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    (void)loop.poll_once();
+    CHECK(timer_callbacks >= 1);
+    CHECK(loop.unregister_timer(timer_id));
+}
+
+TEST_CASE("Out-of-process PluginScanner isolates crashing plugin and caches CLAP/VST3/yabridge",
+          "[plugins][m4]") {
+    auto& scanner = baccan::plugins::PluginScanner::global();
+    scanner.clear_external_descriptors();
+    scanner.set_worker_executable(test_worker_exe());
+
+    const auto plugin_dir = test_plugins_dir();
+    REQUIRE(std::filesystem::exists(plugin_dir / "test_synth.clap"));
+    REQUIRE(std::filesystem::exists(plugin_dir / "test_vst3.vst3"));
+    REQUIRE(std::filesystem::exists(plugin_dir / "test_yabridge.vst3"));
+    REQUIRE(std::filesystem::exists(plugin_dir / "crash_on_scan.clap"));
+
+    const std::size_t found = scanner.scan_directories({plugin_dir}, /*out_of_process=*/true);
+    REQUIRE(found >= 4U);
+
+    const auto all = scanner.descriptors();
+    bool saw_clap     = false;
+    bool saw_vst3     = false;
+    bool saw_yabridge = false;
+    bool saw_crashed  = false;
+
+    for (const auto& d : all) {
+        if (d.id == "org.baccan.test.clap_synth") {
+            saw_clap = true;
+            CHECK(d.status == baccan::plugins::ScanStatus::Ok);
+            CHECK(d.format == baccan::plugins::PluginFormat::Clap);
+            CHECK(d.is_instrument);
+            CHECK(d.has_gui);
+        } else if (d.name == "Baccan Native VST3 Synth") {
+            saw_vst3 = true;
+            CHECK(d.status == baccan::plugins::ScanStatus::Ok);
+            CHECK(d.format == baccan::plugins::PluginFormat::Vst3);
+            CHECK(d.is_instrument);
+            CHECK(!d.is_yabridge);
+            CHECK(d.has_gui);
+        } else if (d.name == "Baccan Yabridge Test Synth") {
+            saw_yabridge = true;
+            CHECK(d.status == baccan::plugins::ScanStatus::Ok);
+            CHECK(d.format == baccan::plugins::PluginFormat::Vst3);
+            CHECK(d.is_yabridge);
+            CHECK(d.has_gui);
+        } else if (d.status == baccan::plugins::ScanStatus::Crashed) {
+            saw_crashed = true;
+        }
+    }
+
+    CHECK(saw_clap);
+    CHECK(saw_vst3);
+    CHECK(saw_yabridge);
+    CHECK(saw_crashed);
+
+    const auto cache_path = std::filesystem::temp_directory_path() / "baccan_m4_cache_test.json";
+    REQUIRE(scanner.save_cache(cache_path));
+    scanner.clear_external_descriptors();
+    REQUIRE(scanner.load_cache(cache_path));
+    CHECK(scanner.find_descriptor("org.baccan.test.clap_synth").has_value());
+    std::error_code ec;
+    std::filesystem::remove(cache_path, ec);
+}
+
+TEST_CASE("ClapHost processes RT audio/MIDI with zero allocations, saves state, and attaches X11 GUI",
+          "[plugins][m4]") {
+    const auto clap_path = test_plugins_dir() / "test_synth.clap";
+    auto host = baccan::plugins::ClapHost::create(clap_path.string(), "org.baccan.test.clap_synth");
+    REQUIRE(host != nullptr);
+    CHECK(host->kind() == baccan::audio::DeviceKind::Instrument);
+    REQUIRE(host->param_count() == 2U);
+    CHECK(host->has_state_stream());
+    CHECK(host->has_gui());
+
+    host->activate(48000.0, 256U);
+
+    // Parameter read/write/format
+    host->set_param_normalized(0U, 0.5F);
+    CHECK(host->get_param_normalized(0U) == Catch::Approx(0.5F));
+    std::array<char, 32> fmt_buf{};
+    host->format_param(1U, 0.5F, fmt_buf.data(), fmt_buf.size());
+    CHECK(std::string_view(fmt_buf.data()).find("Hz") != std::string_view::npos);
+
+    // RT audio + MIDI processing with 0 heap allocations
+    std::array<float, 256> out_l{};
+    std::array<float, 256> out_r{};
+    baccan::audio::NoteEvent note_on{};
+    note_on.type          = baccan::audio::NoteEventType::NoteOn;
+    note_on.key           = 60;
+    note_on.velocity      = 0.9F;
+    note_on.sample_offset = 0;
+
+    baccan::audio::ProcessContext ctx{};
+    ctx.out_l            = out_l.data();
+    ctx.out_r            = out_r.data();
+    ctx.nframes          = 256U;
+    ctx.sample_rate      = 48000.0;
+    ctx.note_events      = &note_on;
+    ctx.note_event_count = 1U;
+
+    baccan::audio::reset_rt_alloc_violations();
+    {
+        const baccan::audio::ScopedRtAudioGuard rt_guard;
+        host->process(ctx);
+    }
+    CHECK(baccan::audio::rt_alloc_violations() == 0U);
+    CHECK(rms_energy(out_l.data(), out_l.size()) > 0.05F);
+
+    // State save & restore
+    std::array<std::uint8_t, 512> state_buf{};
+    const std::size_t state_len = host->save_state_to_buffer(state_buf.data(), state_buf.size());
+    REQUIRE(state_len > 0U);
+
+    host->set_param_normalized(0U, 0.1F);
+    ctx.note_events      = nullptr;
+    ctx.note_event_count = 0U;
+    host->process(ctx);
+
+    REQUIRE(host->load_state_from_buffer(state_buf.data(), state_len));
+    CHECK(host->get_param_normalized(0U) == Catch::Approx(0.5F).margin(0.01F));
+
+    // X11 GUI attach, timer tick, resize, detach
+    std::uint32_t gui_w = 0;
+    std::uint32_t gui_h = 0;
+    REQUIRE(host->attach_gui_x11(0x123456UL, gui_w, gui_h));
+    CHECK(gui_w == 520U);
+    CHECK(gui_h == 340U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    (void)baccan::plugins::PluginEventLoop::instance().poll_once();
+    host->resize_gui(800U, 600U);
+    host->detach_gui();
+}
+
+TEST_CASE("Vst3Host and yabridge wrapper process RT audio/MIDI, save state, and attach X11 GUI",
+          "[plugins][m4]") {
+    for (const char* filename : {"test_vst3.vst3", "test_yabridge.vst3"}) {
+        const auto vst_path = test_plugins_dir() / filename;
+        auto host = baccan::plugins::Vst3Host::create(vst_path.string());
+        REQUIRE(host != nullptr);
+        CHECK(host->kind() == baccan::audio::DeviceKind::Instrument);
+        REQUIRE(host->param_count() == 2U);
+        CHECK(host->has_state_stream());
+        CHECK(host->has_gui());
+
+        host->activate(48000.0, 256U);
+        host->set_param_normalized(0U, 0.6F);
+
+        std::array<float, 256> out_l{};
+        std::array<float, 256> out_r{};
+        baccan::audio::NoteEvent note_on{};
+        note_on.type          = baccan::audio::NoteEventType::NoteOn;
+        note_on.key           = 64;
+        note_on.velocity      = 0.85F;
+        note_on.sample_offset = 0;
+
+        baccan::audio::ProcessContext ctx{};
+        ctx.out_l            = out_l.data();
+        ctx.out_r            = out_r.data();
+        ctx.nframes          = 256U;
+        ctx.sample_rate      = 48000.0;
+        ctx.note_events      = &note_on;
+        ctx.note_event_count = 1U;
+
+        baccan::audio::reset_rt_alloc_violations();
+        {
+            const baccan::audio::ScopedRtAudioGuard rt_guard;
+            host->process(ctx);
+        }
+        CHECK(baccan::audio::rt_alloc_violations() == 0U);
+        CHECK(rms_energy(out_l.data(), out_l.size()) > 0.05F);
+
+        std::array<std::uint8_t, 512> state_buf{};
+        const std::size_t state_len =
+            host->save_state_to_buffer(state_buf.data(), state_buf.size());
+        REQUIRE(state_len > 0U);
+        host->set_param_normalized(0U, 0.2F);
+        ctx.note_events      = nullptr;
+        ctx.note_event_count = 0U;
+        host->process(ctx);
+
+        REQUIRE(host->load_state_from_buffer(state_buf.data(), state_len));
+        CHECK(host->get_param_normalized(0U) == Catch::Approx(0.6F).margin(0.01F));
+
+        std::uint32_t gui_w = 0;
+        std::uint32_t gui_h = 0;
+        REQUIRE(host->attach_gui_x11(0x654321UL, gui_w, gui_h));
+        CHECK(gui_w == 560U);
+        CHECK(gui_h == 360U);
+        host->resize_gui(720U, 480U);
+        host->detach_gui();
+    }
+}
+
+TEST_CASE("Project .baccan.json persists and restores CLAP plugin state_b64 via AudioGraph",
+          "[plugins][m4]") {
+    auto& scanner = baccan::plugins::PluginScanner::global();
+    scanner.set_worker_executable(test_worker_exe());
+    (void)scanner.scan_directories({test_plugins_dir()}, /*out_of_process=*/true);
+
+    baccan::core::ProjectModel proj = baccan::core::make_first_playable_demo_project();
+    REQUIRE(!proj.tracks.empty());
+    baccan::core::DeviceInstanceModel inst_model{};
+    inst_model.plugin_id = "org.baccan.test.clap_synth";
+    proj.tracks[0].instrument = inst_model;
+
+    baccan::audio::AudioGraph graph;
+    graph.prepare(48000.0, 256U);
+    graph.sync_from_project(proj);
+
+    const baccan::audio::ChannelStrip* strip = graph.find_strip(proj.tracks[0].track_id);
+    REQUIRE(strip != nullptr);
+    REQUIRE(strip->instrument() != nullptr);
+    strip->instrument()->set_param_normalized(0U, 0.33F);
+
+    // Flush parameter queue via one dummy block
+    std::array<float, 64> l{};
+    std::array<float, 64> r{};
+    baccan::audio::ProcessContext ctx{};
+    ctx.out_l       = l.data();
+    ctx.out_r       = r.data();
+    ctx.nframes     = 64U;
+    ctx.sample_rate = 48000.0;
+    strip->instrument()->process(ctx);
+
+    graph.capture_plugin_states(proj);
+    REQUIRE(proj.tracks[0].instrument.has_value());
+    const std::string saved_b64 = proj.tracks[0].instrument.value_or(inst_model).state_b64;
+    REQUIRE(!saved_b64.empty());
+
+    const auto tmp_proj =
+        std::filesystem::temp_directory_path() / "baccan_m4_plugin_state_roundtrip.baccan.json";
+    std::string err;
+    REQUIRE(baccan::core::save_project_file(proj, tmp_proj, &err));
+
+    const auto loaded_opt = baccan::core::load_project_file(tmp_proj, &err);
+    REQUIRE(loaded_opt.has_value());
+    const baccan::core::ProjectModel loaded_proj = loaded_opt.value_or(proj);
+    REQUIRE(!loaded_proj.tracks.empty());
+    CHECK(loaded_proj.tracks[0].instrument.value_or(inst_model).state_b64 == saved_b64);
+
+    baccan::audio::AudioGraph graph2;
+    graph2.prepare(48000.0, 256U);
+    graph2.sync_from_project(loaded_proj);
+    const baccan::audio::ChannelStrip* strip2 = graph2.find_strip(loaded_proj.tracks[0].track_id);
+    REQUIRE(strip2 != nullptr);
+    REQUIRE(strip2->instrument() != nullptr);
+    CHECK(strip2->instrument()->get_param_normalized(0U) == Catch::Approx(0.33F).margin(0.01F));
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_proj, ec);
+}
+
+TEST_CASE("SandboxShmChannel and SandboxControlSocket process audio and auto-bypass on timeout",
+          "[plugins][m4]") {
+    const std::string shm_name  = "/baccan_test_shm_m4";
+    const std::string sock_path = (std::filesystem::temp_directory_path() / "baccan_m4.sock").string();
+
+    baccan::plugins::SandboxShmChannel    host_shm;
+    baccan::plugins::SandboxControlSocket host_sock;
+    REQUIRE(host_shm.create_host(shm_name));
+    REQUIRE(host_sock.bind_and_listen(sock_path));
+
+    const auto clap_path = test_plugins_dir() / "test_synth.clap";
+    auto worker_dev =
+        baccan::plugins::ClapHost::create(clap_path.string(), "org.baccan.test.clap_synth");
+    REQUIRE(worker_dev != nullptr);
+    worker_dev->activate(48000.0, 128U);
+
+    std::atomic<bool> worker_active{true};
+    std::thread worker_thread([&]() {
+        baccan::plugins::SandboxShmChannel    w_shm;
+        baccan::plugins::SandboxControlSocket w_sock;
+        if (!w_shm.open_worker(shm_name) || !w_sock.connect_to_host(sock_path)) {
+            return;
+        }
+        std::array<char, 64> line{};
+        if (w_sock.recv_line(line.data(), line.size(), 1000U)) {
+            if (std::string_view(line.data()) == "PING") {
+                (void)w_sock.send_line("PONG");
+            }
+        }
+        while (worker_active.load(std::memory_order_acquire)) {
+            if (!w_shm.worker_process_once(worker_dev.get())) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    });
+
+    REQUIRE(host_sock.accept_client(2000U));
+    REQUIRE(host_sock.send_line("PING"));
+    std::array<char, 64> reply{};
+    REQUIRE(host_sock.recv_line(reply.data(), reply.size(), 2000U));
+    CHECK(std::string_view(reply.data()) == "PONG");
+
+    std::array<float, 128> left{};
+    std::array<float, 128> right{};
+    baccan::audio::NoteEvent ev{};
+    ev.type     = baccan::audio::NoteEventType::NoteOn;
+    ev.key      = 60;
+    ev.velocity = 0.9F;
+
+    REQUIRE(host_shm.host_process_block(left.data(), right.data(), 128U, 48000.0, &ev, 1U, 50000U));
+    CHECK(!host_shm.bypassed_on_timeout());
+    CHECK(rms_energy(left.data(), left.size()) > 0.05F);
+
+    // Stop worker and verify automatic dry bypass on timeout
+    worker_active.store(false, std::memory_order_release);
+    worker_thread.join();
+
+    left.fill(0.25F);
+    right.fill(-0.25F);
+    CHECK(!host_shm.host_process_block(left.data(), right.data(), 128U, 48000.0, nullptr, 0U, 500U));
+    CHECK(host_shm.bypassed_on_timeout());
+    CHECK(left[0] == Catch::Approx(0.25F));
+    CHECK(right[0] == Catch::Approx(-0.25F));
+}

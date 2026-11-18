@@ -7,6 +7,42 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.1.0-alpha] - 2026-11-18
+
+### Added
+
+- **Baccan Studio v0.1.0-alpha complete milestone rollup (M0–M5):**
+  - All M1–M5 acceptance gates satisfied across GCC 15 (`Debug` & `Release`) and Clang 21 (`-Wall -Wextra -Werror`, `clang-tidy-21` clean, `markdownlint-cli2` clean, 36/36 Catch2 unit & integration tests passing).
+  - Known issues tracked in GitHub: `#12` (GitHub Actions workflow ready; hosted runner minutes exhausted on account) and `#59` (multi-monitor physical drag re-check when a second display is connected).
+
+## [0.1.0-alpha.5] - 2026-11-18
+
+### Added
+
+- **M5 — MCP server (AI Layer 1) & Extension SDK:**
+  - Embedded JSON-RPC 2.0 **Model Context Protocol (MCP) server** (`src/ai/mcp_server.*`) running on a dedicated background Unix domain socket thread (`~/.config/baccan-studio/mcp.sock` or `--mcp-socket=PATH`) as well as headless stdio mode (`--mcp-stdio`).
+  - Read-only MCP **Resources**: `baccan://project/summary`, `baccan://tracks/{track_id}`, `baccan://plugins/{instance_id}/parameters`, and `baccan://mixer/routing` (including real-time Peak/RMS meter snapshots in dBFS).
+  - Mutating MCP **Tools** routing 100 % through `CommandBus` with automatic Undo/Redo: `transport_set_state`, `track_create`, `clip_create_midi`, `plugin_load`, `plugin_set_param`, `mixer_set_strip`, `send_set_routing`, `command_undo`, and `command_redo`.
+  - Stable C ABI **Extension SDK** header (`include/baccan_sdk/baccan_extension_api.h`, `BACCAN_EXT_API_VERSION 1`) exposing `register_action`, `register_custom_panel`, and `dispatch_json_command`.
+  - `ExtensionManager` (`src/extensions/extension_manager.*`) loading `.so` extensions from `~/.config/baccan-studio/extensions/` and `--extensions-dir=DIR`, hosting their custom panels inside `PanelHost` and exposing their actions in the *Extensions* menu.
+  - Example extension `hello_baccan_ext.so` (`extensions/examples/hello_baccan_ext/hello_baccan_ext.cpp`) registering the *Hello Baccan Extension* dockable/detachable panel and an undoable track-creation action.
+  - End-to-end Python MCP test client `tools/test_mcp_client.py` validating AI composition (Instrument Track + Aux Reverb + Send + 2-bar chord progression + playback + 9-step Undo/Redo).
+
+## [0.1.0-alpha.4] - 2026-11-18
+
+### Added
+
+- **M4 — CLAP & VST3 plugin hosting, yabridge & X11 GUI:**
+  - `baccan-plugin-worker` executable (`worker/plugin_worker_main.cpp`) supporting out-of-process crash-safe plugin probing (`--scan <binary_or_bundle>`) and shared-memory + Unix domain socket worker sessions (`--shm <name> --socket <path>`).
+  - `PluginScanner` (`src/plugins/plugin_scanner.*`): out-of-process discovery across standard Linux CLAP/VST3 directories (`~/.clap`, `/usr/lib/clap`, `/usr/local/lib/clap`, `$CLAP_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`, `$VST3_PATH`), automatic `yabridge` wrapper detection, crash quarantine (`ScanStatus::Crashed`), JSON scan cache (`plugins_cache.json`), and unified device factory.
+  - `ClapHost` (`src/plugins/clap_host.*`): CLAP 1.2.2 instrument and audio-effect host implementing `AudioDevice` with zero-allocation real-time audio/MIDI/parameter processing, `CLAP_EXT_PARAMS`, `CLAP_EXT_STATE` binary stream save/load, `CLAP_EXT_GUI` (`CLAP_WINDOW_API_X11`), `CLAP_EXT_TIMER_SUPPORT`, and `CLAP_EXT_POSIX_FD_SUPPORT`.
+  - `Vst3Host` (`src/plugins/vst3_host.*`, `src/plugins/vst3_abi.hpp`): Linux x86_64 VST3 COM ABI host for native `.vst3` bundles and `yabridge` wrappers (`IComponent`, `IAudioProcessor`, `IEditController`, `IBStream` state persistence, `IPlugView` with `X11EmbedWindowID`, `IPlugFrame`, and `Steinberg::Linux::IRunLoop`).
+  - `PluginEventLoop` (`src/plugins/plugin_event_loop.*`): main-thread non-blocking POSIX file-descriptor `poll()` and repeating timer dispatcher integrated into `AppShell::draw_frame()`.
+  - `PluginWindowManager` (`src/ui/panels/plugin_window.*`): detachable resizable SDL3 OS windows handing off native X11 Window IDs to hosted CLAP and VST3 plugin editors.
+  - Base64 plugin state persistence (`src/core/base64.*`, `AudioGraph::capture_plugin_states`) storing and restoring opaque CLAP/VST3 state streams (`state_b64`) inside `.baccan.json` project files (SPEC `PS-4`).
+  - `SandboxShmChannel` & `SandboxControlSocket` (`src/plugins/sandbox_ipc.*`): POSIX shared-memory (`shm_open` + `mmap`) audio/MIDI block transport with automatic dry bypass on worker timeout and Unix domain socket control protocol.
+  - Unified plugin browser, *Scan Plugins* button, and *Open GUI / Close GUI* button in `DevicePanel`, plus root `run.sh` launcher, real-time **Metronome** (`Click` toggle in Transport Bar), and **Mute (`M`) / Solo (`S`)** buttons directly on Timeline track headers.
+
 ## [0.1.0-alpha.3] - 2026-11-18
 
 ### Added
@@ -75,7 +111,10 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 - A panel persisted as detached was re-docked on the first run because building the default layout reset panel states.
 - Third-party dependencies are now `SYSTEM` includes and excluded from clang-tidy; project sources are clang-tidy clean.
 
-[Unreleased]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha.3...HEAD
+[Unreleased]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha...HEAD
+[0.1.0-alpha]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha.5...v0.1.0-alpha
+[0.1.0-alpha.5]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
+[0.1.0-alpha.4]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/daino-selvatico/baccan-studio/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/daino-selvatico/baccan-studio/releases/tag/v0.1.0-alpha.1

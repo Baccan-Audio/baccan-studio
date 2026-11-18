@@ -1,6 +1,12 @@
 #include "audio/audio_graph.hpp"
 
+#include "core/base64.hpp"
+#include "plugins/clap_host.hpp"
+#include "plugins/plugin_scanner.hpp"
+#include "plugins/vst3_host.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string_view>
 
@@ -18,6 +24,51 @@ TrackKind to_audio_kind(core::TrackCategory cat) noexcept {
         return TrackKind::Aux;
     }
     return TrackKind::Instrument;
+}
+
+std::unique_ptr<AudioDevice> create_device_from_model(
+    const core::DeviceInstanceModel& model,
+    bool                             is_on_aux) {
+    if (model.plugin_id.empty()) {
+        return nullptr;
+    }
+    if (auto dev = plugins::PluginScanner::global().create_device(model.plugin_id, is_on_aux)) {
+        return dev;
+    }
+    return create_builtin_device(model.plugin_id, is_on_aux);
+}
+
+void restore_device_state_and_params(
+    AudioDevice*                     dev,
+    const core::DeviceInstanceModel& model,
+    bool                             newly_created) {
+    if (dev == nullptr) {
+        return;
+    }
+    if (newly_created && !model.state_b64.empty() && dev->has_state_stream()) {
+        const auto decoded = core::base64_decode(model.state_b64);
+        if (!decoded.empty()) {
+            (void)dev->load_state_from_buffer(decoded.data(), decoded.size());
+        }
+    }
+    for (const auto& [pid, val] : model.params) {
+        dev->set_param_normalized(pid, val);
+    }
+}
+
+void capture_single_device_state(
+    const AudioDevice*         dev,
+    core::DeviceInstanceModel& model) {
+    if (dev == nullptr) {
+        return;
+    }
+    if (dev->has_state_stream()) {
+        std::array<std::uint8_t, 65536> buf{};
+        const std::size_t n = dev->save_state_to_buffer(buf.data(), buf.size());
+        if (n > 0) {
+            model.state_b64 = core::base64_encode(buf.data(), n);
+        }
+    }
 }
 
 } // namespace
@@ -107,17 +158,17 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
 
         // Sync Instrument slot
         if (s.kind() == TrackKind::Instrument) {
-            if (tm.instrument.has_value() && !tm.instrument->plugin_id.empty()) {
+            if (const auto& inst_opt = tm.instrument;
+                inst_opt.has_value() && !inst_opt->plugin_id.empty()) {
+                const auto& inst_model = *inst_opt;
+                bool created = false;
                 if (s.instrument() == nullptr ||
-                    std::string_view(s.instrument()->id()) != tm.instrument->plugin_id) {
+                    std::string_view(s.instrument()->id()) != inst_model.plugin_id) {
                     retire_device(
-                        s.set_instrument(create_builtin_device(tm.instrument->plugin_id, false)));
+                        s.set_instrument(create_device_from_model(inst_model, false)));
+                    created = true;
                 }
-                if (AudioDevice* inst = s.instrument(); inst != nullptr) {
-                    for (const auto& [pid, val] : tm.instrument->params) {
-                        inst->set_param_normalized(pid, val);
-                    }
-                }
+                restore_device_state_and_params(s.instrument(), inst_model, created);
             } else if (s.instrument() != nullptr) {
                 retire_device(s.set_instrument(nullptr));
             }
@@ -126,19 +177,17 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         // Sync FX Insert slots
         const bool is_aux = (s.kind() == TrackKind::Aux);
         for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
-            if (idx < tm.inserts.size() && tm.inserts[idx].has_value() &&
-                !tm.inserts[idx]->plugin_id.empty()) {
-                const auto& ins_model = *tm.inserts[idx];
+            const auto& ins_opt = tm.inserts[idx];
+            if (ins_opt.has_value() && !ins_opt->plugin_id.empty()) {
+                const auto& ins_model = *ins_opt;
+                bool created = false;
                 if (s.insert(idx) == nullptr ||
                     std::string_view(s.insert(idx)->id()) != ins_model.plugin_id) {
                     retire_device(
-                        s.set_insert(idx, create_builtin_device(ins_model.plugin_id, is_aux)));
+                        s.set_insert(idx, create_device_from_model(ins_model, is_aux)));
+                    created = true;
                 }
-                if (AudioDevice* fx = s.insert(idx); fx != nullptr) {
-                    for (const auto& [pid, val] : ins_model.params) {
-                        fx->set_param_normalized(pid, val);
-                    }
-                }
+                restore_device_state_and_params(s.insert(idx), ins_model, created);
             } else if (s.insert(idx) != nullptr) {
                 retire_device(s.set_insert(idx, nullptr));
             }
@@ -171,19 +220,17 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
     master_->set_pan(project.master.strip.pan);
     master_->set_mute(project.master.strip.mute);
     for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
-        if (idx < project.master.inserts.size() && project.master.inserts[idx].has_value() &&
-            !project.master.inserts[idx]->plugin_id.empty()) {
-            const auto& ins_model = *project.master.inserts[idx];
+        const auto& ins_opt = project.master.inserts[idx];
+        if (ins_opt.has_value() && !ins_opt->plugin_id.empty()) {
+            const auto& ins_model = *ins_opt;
+            bool created = false;
             if (master_->insert(idx) == nullptr ||
                 std::string_view(master_->insert(idx)->id()) != ins_model.plugin_id) {
                 retire_device(
-                    master_->set_insert(idx, create_builtin_device(ins_model.plugin_id, false)));
+                    master_->set_insert(idx, create_device_from_model(ins_model, false)));
+                created = true;
             }
-            if (AudioDevice* fx = master_->insert(idx); fx != nullptr) {
-                for (const auto& [pid, val] : ins_model.params) {
-                    fx->set_param_normalized(pid, val);
-                }
-            }
+            restore_device_state_and_params(master_->insert(idx), ins_model, created);
         } else if (master_->insert(idx) != nullptr) {
             retire_device(master_->set_insert(idx, nullptr));
         }
@@ -250,6 +297,33 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
     }
 
     publish_plan();
+}
+
+void AudioGraph::capture_plugin_states(core::ProjectModel& project) const {
+    for (core::TrackModel& tm : project.tracks) {
+        const ChannelStrip* s = find_strip(tm.track_id);
+        if (s == nullptr) {
+            continue;
+        }
+        if (auto& inst_opt = tm.instrument; inst_opt.has_value() && s->instrument() != nullptr) {
+            capture_single_device_state(s->instrument(), *inst_opt);
+        }
+        for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts && idx < tm.inserts.size(); ++idx) {
+            if (auto& ins_opt = tm.inserts[idx]; ins_opt.has_value() && s->insert(idx) != nullptr) {
+                capture_single_device_state(s->insert(idx), *ins_opt);
+            }
+        }
+    }
+    if (master_ != nullptr) {
+        for (std::size_t idx = 0;
+             idx < ChannelStrip::kMaxInserts && idx < project.master.inserts.size();
+             ++idx) {
+            if (auto& ins_opt = project.master.inserts[idx];
+                ins_opt.has_value() && master_->insert(idx) != nullptr) {
+                capture_single_device_state(master_->insert(idx), *ins_opt);
+            }
+        }
+    }
 }
 
 std::uint32_t AudioGraph::add_track(TrackKind kind, std::string_view name,
