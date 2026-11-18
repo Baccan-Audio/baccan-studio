@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""
+baccan_ctl.py — Command-Line Interface for Baccan Studio & First-Party Plugins.
+
+Communicates with a running Baccan Studio instance over its MCP Unix domain socket
+($XDG_RUNTIME_DIR/baccan-studio/mcp.sock) or spawns a headless `--mcp-stdio` binary.
+
+Examples:
+  # List all first-party Baccan plugins, parameter schemas, and factory presets:
+  python3 tools/baccan_ctl.py catalog
+  python3 tools/baccan_ctl.py catalog --plugin baccan.synth
+
+  # Inspect project summary and loaded plugin instances:
+  python3 tools/baccan_ctl.py status
+
+  # Inspect live parameters of plugin instance 1:
+  python3 tools/baccan_ctl.py params 1
+
+  # Set a parameter by name/slug or numeric ID:
+  python3 tools/baccan_ctl.py set-param --track 1 unison_voices 1.0
+  python3 tools/baccan_ctl.py set-param --track 1 "Cutoff" 0.78
+
+  # Batch-update multiple synth or effect parameters in one atomic Undo step:
+  python3 tools/baccan_ctl.py set-batch --track 1 unison_voices=1.0 unison_detune=0.65 cutoff=0.82
+
+  # Load a factory preset by name or index on a plugin slot:
+  python3 tools/baccan_ctl.py load-preset --track 1 "Wide SuperSaw Lead"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def default_socket_path() -> str:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return str(Path(xdg) / "baccan-studio" / "mcp.sock")
+    return "/tmp/baccan-studio-mcp.sock"
+
+
+class McpClient:
+    def __init__(self, socket_path: str | None, binary_path: str | None) -> None:
+        self._sock: socket.socket | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._req_id = 0
+
+        if socket_path and Path(socket_path).exists() and not binary_path:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(socket_path)
+            self._sock = s
+            self._sock_file = s.makefile("r", encoding="utf-8")
+        else:
+            exe = binary_path or "./build/release/baccan-studio"
+            if not Path(exe).exists() and Path("./build/debug/baccan-studio").exists():
+                exe = "./build/debug/baccan-studio"
+            self._proc = subprocess.Popen(
+                [exe, "--mcp-stdio"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+        self.request("initialize", {"protocolVersion": "2024-11-05"})
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._req_id += 1
+        payload: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": self._req_id,
+            "method": method,
+        }
+        if params is not None:
+            payload["params"] = params
+        line = json.dumps(payload) + "\n"
+
+        if self._sock is not None:
+            self._sock.sendall(line.encode("utf-8"))
+            resp_line = self._sock_file.readline()
+        elif self._proc is not None and self._proc.stdin and self._proc.stdout:
+            self._proc.stdin.write(line)
+            self._proc.stdin.flush()
+            resp_line = self._proc.stdout.readline()
+        else:
+            raise RuntimeError("No active MCP transport")
+
+        if not resp_line:
+            raise RuntimeError("Empty response from Baccan Studio MCP server")
+        return json.loads(resp_line)
+
+    def read_resource(self, uri: str) -> dict[str, Any]:
+        resp = self.request("resources/read", {"uri": uri})
+        if "error" in resp:
+            raise RuntimeError(resp["error"].get("message", "MCP error"))
+        text = resp["result"]["contents"][0]["text"]
+        return json.loads(text)
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        resp = self.request("tools/call", {"name": name, "arguments": arguments})
+        if "error" in resp:
+            raise RuntimeError(resp["error"].get("message", "MCP error"))
+        return resp["result"]["structuredContent"]
+
+    def close(self) -> None:
+        if self._sock is not None:
+            self._sock.close()
+        if self._proc is not None:
+            if self._proc.stdin:
+                self._proc.stdin.close()
+            self._proc.wait(timeout=3)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Baccan Studio & First-Party Plugin CLI Controller")
+    parser.add_argument("--socket", default=default_socket_path(), help="Path to MCP Unix socket")
+    parser.add_argument("--binary", default=None, help="Run against a headless baccan-studio binary")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_cat = sub.add_parser("catalog", help="List first-party and scanned plugins with parameters and presets")
+    p_cat.add_argument("--plugin", default=None, help="Filter by plugin_id (e.g. baccan.synth)")
+
+    sub.add_parser("status", help="Show project summary, tracks, and loaded plugin instances")
+
+    p_params = sub.add_parser("params", help="Inspect live parameters and presets of a plugin instance")
+    p_params.add_argument("instance_id", type=int, help="Plugin instance_id")
+
+    p_load = sub.add_parser("load-plugin", help="Load a plugin into a track instrument (-1) or FX slot (0..3)")
+    p_load.add_argument("--track", type=int, required=True, help="Track ID")
+    p_load.add_argument("--slot", type=int, default=-1, help="-1 for Instrument, 0..3 for FX insert")
+    p_load.add_argument("plugin_id", help="Plugin ID (e.g. baccan.synth, baccan.reverb, baccan.chorus)")
+
+    p_set = sub.add_parser("set-param", help="Set a plugin parameter by name/slug or numeric ID")
+    p_set.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")
+    p_set.add_argument("--track", type=int, default=1, help="Target track_id (if --instance not set)")
+    p_set.add_argument("--slot", type=int, default=-1, help="-1 for Instrument, 0..3 for FX insert")
+    p_set.add_argument("param", help="Parameter ID, human name, or snake_case slug (e.g. unison_voices)")
+    p_set.add_argument("value", type=float, help="Normalized parameter value in [0.0, 1.0]")
+
+    p_batch = sub.add_parser("set-batch", help="Set multiple plugin parameters in a single atomic undo step")
+    p_batch.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")
+    p_batch.add_argument("--track", type=int, default=1, help="Target track_id (if --instance not set)")
+    p_batch.add_argument("--slot", type=int, default=-1, help="-1 for Instrument, 0..3 for FX insert")
+    p_batch.add_argument("assignments", nargs="+", help="key=value pairs (e.g. unison_voices=1.0 cutoff=0.8)")
+
+    p_preset = sub.add_parser("load-preset", help="Load a factory preset by name or index")
+    p_preset.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")
+    p_preset.add_argument("--track", type=int, default=1, help="Target track_id (if --instance not set)")
+    p_preset.add_argument("--slot", type=int, default=-1, help="-1 for Instrument, 0..3 for FX insert")
+    p_preset.add_argument("preset", help="Preset name or 0-based index")
+
+    p_set_auto = sub.add_parser(
+        "set-automation",
+        help="Create or replace a piecewise-linear automation lane on a track",
+    )
+    p_set_auto.add_argument("--track", type=int, required=True, help="Target track_id")
+    p_set_auto.add_argument(
+        "--target",
+        required=True,
+        choices=["gain_db", "pan", "device_param"],
+        help="Automation target parameter kind",
+    )
+    p_set_auto.add_argument(
+        "--slot",
+        type=int,
+        default=-1,
+        help="-1 for Instrument, 0..3 for FX insert (used with device_param)",
+    )
+    p_set_auto.add_argument(
+        "--param",
+        default=None,
+        help="Parameter ID, human name, or snake_case slug (used with device_param)",
+    )
+    p_set_auto.add_argument(
+        "points",
+        nargs="+",
+        help="beat=value pairs in normalized [0.0, 1.0] (e.g. 0=0.2 4=0.9)",
+    )
+
+    p_clear_auto = sub.add_parser(
+        "clear-automation", help="Remove an automation lane from a track"
+    )
+    p_clear_auto.add_argument("--track", type=int, required=True, help="Target track_id")
+    p_clear_auto.add_argument("lane_id", type=int, help="Automation lane_id to remove")
+
+    sub.add_parser("undo", help="Undo the last CommandBus action")
+    sub.add_parser("redo", help="Redo the last undone CommandBus action")
+
+    args = parser.parse_args()
+    client = McpClient(args.socket, args.binary)
+    try:
+        if args.cmd == "catalog":
+            cat = client.read_resource("baccan://plugins/catalog")
+            plugins = cat.get("plugins", [])
+            if args.plugin:
+                plugins = [p for p in plugins if p["plugin_id"] == args.plugin]
+            if args.json:
+                print(json.dumps(plugins, indent=2))
+                return 0
+            for p in plugins:
+                kind = "Instrument" if p["is_instrument"] else "Audio Effect"
+                print(f"=== {p['name']} ({p['plugin_id']}) [{kind}] ===")
+                presets = [pr["name"] for pr in p.get("presets", [])]
+                if presets:
+                    print(f"  Presets ({len(presets)}): {', '.join(presets)}")
+                print(f"  Parameters ({p['parameter_count']}):")
+                for prm in p.get("parameters", []):
+                    print(
+                        f"    [{prm['id']:2d}] {prm['slug']:<16} ({prm['group']}) "
+                        f"default={prm['default_normalized']:.2f} ({prm['default_display']})"
+                    )
+                print()
+            return 0
+
+        if args.cmd == "status":
+            summary = client.read_resource("baccan://project/summary")
+            if args.json:
+                print(json.dumps(summary, indent=2))
+                return 0
+            print(f"Project: {summary['title']} | {summary['bpm']} BPM | Playing: {summary['playing']}")
+            for t in summary.get("tracks", []):
+                print(
+                    f"  Track {t['track_id']}: {t['name']} [{t['kind']}] "
+                    f"inst={t['instrument_id']} (instance_id={t['instrument_instance_id']})"
+                )
+            return 0
+
+        if args.cmd == "params":
+            data = client.read_resource(f"baccan://plugins/{args.instance_id}/parameters")
+            if args.json:
+                print(json.dumps(data, indent=2))
+                return 0
+            print(f"=== {data['name']} ({data['plugin_id']}) [instance_id={data['instance_id']}] ===")
+            for prm in data.get("parameters", []):
+                print(
+                    f"  [{prm['id']:2d}] {prm['slug']:<16} ({prm['group']}) = "
+                    f"{prm['normalized_value']:.3f}  ->  {prm['display']}"
+                )
+            return 0
+
+        if args.cmd == "load-plugin":
+            role = "instrument" if args.slot == -1 else "insert_fx"
+            res = client.call_tool(
+                "plugin_load",
+                {
+                    "track_id": args.track,
+                    "slot_role": role,
+                    "slot_index": max(0, args.slot),
+                    "plugin_id": args.plugin_id,
+                },
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "set-param":
+            call_args: dict[str, Any] = {"normalized_value": args.value}
+            if args.instance > 0:
+                call_args["instance_id"] = args.instance
+            else:
+                call_args["track_id"] = args.track
+                call_args["slot_index"] = args.slot
+            if args.param.isdigit():
+                call_args["param_id"] = int(args.param)
+            else:
+                call_args["param_name"] = args.param
+            res = client.call_tool("plugin_set_param", call_args)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "set-batch":
+            params_map: dict[str, float] = {}
+            for item in args.assignments:
+                if "=" not in item:
+                    raise ValueError(f"Expected key=value assignment, got: {item}")
+                k, v = item.split("=", 1)
+                params_map[k] = float(v)
+            call_args = {"params": params_map}
+            if args.instance > 0:
+                call_args["instance_id"] = args.instance
+            else:
+                call_args["track_id"] = args.track
+                call_args["slot_index"] = args.slot
+            res = client.call_tool("plugin_set_params_batch", call_args)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "load-preset":
+            call_args = {}
+            if args.instance > 0:
+                call_args["instance_id"] = args.instance
+            else:
+                call_args["track_id"] = args.track
+                call_args["slot_index"] = args.slot
+            if args.preset.isdigit():
+                call_args["preset_index"] = int(args.preset)
+            else:
+                call_args["preset_name"] = args.preset
+            res = client.call_tool("plugin_load_preset", call_args)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "set-automation":
+            points: list[dict[str, float]] = []
+            for item in args.points:
+                if "=" not in item:
+                    raise ValueError(f"Expected beat=value pair, got: {item}")
+                beat_str, val_str = item.split("=", 1)
+                points.append({"beat": float(beat_str), "value": float(val_str)})
+            call_args = {
+                "track_id": args.track,
+                "target": args.target,
+                "points": points,
+            }
+            if args.target == "device_param":
+                call_args["slot_role"] = "instrument" if args.slot < 0 else "insert_fx"
+                call_args["slot_index"] = args.slot
+                if args.param is not None:
+                    if args.param.isdigit():
+                        call_args["param_id"] = int(args.param)
+                    else:
+                        call_args["param_name"] = args.param
+            res = client.call_tool("automation_set_lane", call_args)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "clear-automation":
+            res = client.call_tool(
+                "automation_clear_lane",
+                {"track_id": args.track, "lane_id": args.lane_id},
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "undo":
+            res = client.call_tool("command_undo", {})
+            print(json.dumps(res, indent=2))
+            return 0
+
+        if args.cmd == "redo":
+            res = client.call_tool("command_redo", {})
+            print(json.dumps(res, indent=2))
+            return 0
+
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

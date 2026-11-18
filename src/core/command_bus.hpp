@@ -76,6 +76,7 @@ public:
     bool set_strip_pan(std::uint32_t track_id, float pan, bool coalesce = false);
     bool set_strip_mute(std::uint32_t track_id, bool mute);
     bool set_strip_solo(std::uint32_t track_id, bool solo);
+    bool set_track_armed(std::uint32_t track_id, bool armed);
 
     bool configure_send(std::uint32_t source_track_id, std::size_t send_index,
                         std::uint32_t aux_track_id, float gain_db, bool pre_fader, bool enabled,
@@ -86,6 +87,10 @@ public:
     bool load_device(std::uint32_t track_id, int slot_index, std::string_view plugin_id);
     bool set_device_param(std::uint32_t track_id, int slot_index, std::uint32_t param_id,
                           float normalized_value, bool coalesce = false);
+    bool set_device_params_batch(
+        std::uint32_t track_id, int slot_index,
+        const std::vector<std::pair<std::uint32_t, float>>& params_batch,
+        std::string description = "Batch Change Device Parameters");
 
     bool set_transport_bpm(double bpm, bool coalesce = false);
     bool set_transport_loop(bool enabled, double start_beats, double end_beats,
@@ -106,6 +111,24 @@ public:
                           std::uint8_t pitch, std::uint8_t velocity, double start_beat,
                           double length_beats, bool coalesce = false);
     bool delete_midi_note(std::uint32_t track_id, std::uint32_t clip_id, std::uint32_t note_id);
+
+    // ---- Automation Lanes (M6) ----------------------------------------------------------------
+    std::uint32_t create_automation_lane(std::uint32_t track_id, AutomationTargetKind target_kind,
+                                         int slot_index = -1, std::uint32_t param_id = 0);
+    bool remove_automation_lane(std::uint32_t track_id, std::uint32_t lane_id);
+    bool set_automation_lane_enabled(std::uint32_t track_id, std::uint32_t lane_id, bool enabled);
+    std::uint32_t add_automation_point(std::uint32_t track_id, std::uint32_t lane_id, double beat,
+                                       float normalized_value);
+    bool move_automation_point(std::uint32_t track_id, std::uint32_t lane_id,
+                               std::uint32_t point_id, double new_beat, float new_value,
+                               bool coalesce = false);
+    bool delete_automation_point(std::uint32_t track_id, std::uint32_t lane_id,
+                                 std::uint32_t point_id);
+    std::uint32_t set_automation_lane_points(std::uint32_t track_id,
+                                             AutomationTargetKind target_kind, int slot_index,
+                                             std::uint32_t param_id,
+                                             const std::vector<std::pair<double, float>>& points,
+                                             bool enabled = true);
 
 private:
     struct UndoEntry {

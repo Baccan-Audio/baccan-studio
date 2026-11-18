@@ -6,12 +6,13 @@
 #include "ui/panels/piano_roll_view.hpp"
 
 #include <cstdint>
+#include <unordered_map>
 
 namespace baccan::ui {
 
 /// Timeline View synced 1:1 with `ProjectModel` via `CommandBus`: track creation, time grid with
-/// GPU zoom & snap, loop region, MIDI & RAM Audio clip editing, and double-click to Piano Roll
-/// (SPEC UI-4, Issues #33..#37, #39).
+/// GPU zoom & snap, loop region, MIDI & RAM Audio clip editing, Automation Lanes (M6), and
+/// double-click to Piano Roll (SPEC UI-4, Issues #33..#37, #39).
 class TimelineView final : public Panel {
 public:
     TimelineView(audio::AudioEngine& engine, core::CommandBus& command_bus,
@@ -57,6 +58,16 @@ private:
     double drag_anchor_beat_ = 0.0;
     double drag_orig_start_ = 0.0;
     double drag_orig_len_ = 4.0;
+
+    // Automation Lane UI & drag state (M6)
+    std::unordered_map<std::uint32_t, bool> auto_expanded_;
+    std::unordered_map<std::uint32_t, std::size_t> auto_lane_choice_;
+    bool dragging_auto_point_ = false;
+    std::uint32_t drag_auto_track_ = 0;
+    std::uint32_t drag_auto_lane_ = 0;
+    std::uint32_t drag_auto_point_ = 0;
+    float drag_auto_y0_ = 0.0F;
+    float drag_auto_y1_ = 0.0F;
 };
 
 } // namespace baccan::ui

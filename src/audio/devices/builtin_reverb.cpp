@@ -2,10 +2,12 @@
 
 #include "audio/devices/basic_synth.hpp"
 #include "audio/devices/builtin_delay.hpp"
+#include "baccan_fx/fx_suite_dsp.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <numbers>
 
 namespace baccan::audio {
 
@@ -17,15 +19,49 @@ constexpr std::array<std::size_t, 4> kBaseAllpassTunings{{556, 441, 341, 225}};
 constexpr std::size_t kStereoSpread = 23;
 
 constexpr std::array<ParamInfo, BuiltinReverb::ParamCount> kReverbParams{{
-    {BuiltinReverb::Size, "Room Size", "%", 0.75F},
-    {BuiltinReverb::Damping, "Damping", "%", 0.40F},
-    {BuiltinReverb::Width, "Stereo Width", "%", 1.00F},
-    {BuiltinReverb::Mix, "Mix", "%", 0.30F}, // 100 % when inserted on Aux
+    {BuiltinReverb::Size,     "Room Size",    "%",  0.75F, "TANK"},
+    {BuiltinReverb::Damping,  "Damping",      "%",  0.40F, "TANK"},
+    {BuiltinReverb::Width,    "Stereo Width", "%",  1.00F, "OUTPUT"},
+    {BuiltinReverb::Mix,      "Mix",          "%",  0.30F, "OUTPUT"},
+    {BuiltinReverb::PreDelay, "Pre-Delay",    "ms", 0.12F, "INPUT"},
+    {BuiltinReverb::LowCut,   "Low-Cut",      "Hz", 0.15F, "INPUT"},
+    {BuiltinReverb::HighCut,  "High-Cut",     "Hz", 0.75F, "INPUT"},
 }};
+
+struct ReverbPreset {
+    const char*                                 name;
+    std::array<float, BuiltinReverb::ParamCount> values;
+};
+
+constexpr std::array<ReverbPreset, 5> kReverbPresets{{
+    {"Concert Hall",         {0.82F, 0.38F, 1.0F,  0.35F, 0.18F, 0.20F, 0.72F}},
+    {"Tight Studio Room",    {0.42F, 0.55F, 0.85F, 0.25F, 0.05F, 0.25F, 0.65F}},
+    {"Lush Vocal Plate",     {0.76F, 0.25F, 1.0F,  0.32F, 0.24F, 0.30F, 0.85F}},
+    {"Ambient Cathedral",    {0.95F, 0.20F, 1.0F,  0.48F, 0.35F, 0.18F, 0.80F}},
+    {"Dark Vintage Chamber", {0.68F, 0.72F, 0.75F, 0.30F, 0.12F, 0.35F, 0.40F}},
+}};
+
+float map_predelay_ms(float norm) noexcept {
+    return 150.0F * std::clamp(norm, 0.0F, 1.0F);
+}
+
+float map_lowcut_hz(float norm) noexcept {
+    const float n = std::clamp(norm, 0.0F, 1.0F);
+    return 20.0F + 580.0F * (n * n);
+}
+
+float map_highcut_hz(float norm) noexcept {
+    const float n = std::clamp(norm, 0.0F, 1.0F);
+    return 1000.0F * std::pow(18.0F, n);
+}
 
 } // namespace
 
-BuiltinReverb::BuiltinReverb(bool default_full_wet) noexcept {
+BuiltinReverb::BuiltinReverb(bool default_full_wet,
+                             const char* device_id,
+                             const char* device_name) noexcept
+    : device_id_(device_id)
+    , device_name_(device_name) {
     for (std::uint32_t i = 0; i < ParamCount; ++i) {
         params_[i].store(kReverbParams[i].default_normalized, std::memory_order_relaxed);
     }
@@ -70,6 +106,10 @@ void BuiltinReverb::activate(double sample_rate, std::uint32_t /*max_frames*/) n
 }
 
 void BuiltinReverb::reset() noexcept {
+    predelay_buf_.fill(0.0F);
+    predelay_write_ = 0;
+    hp_state_       = 0.0F;
+    lp_state_       = 0.0F;
     for (std::size_t i = 0; i < kNumCombs; ++i) {
         combs_l_[i].buffer.fill(0.0F);
         combs_l_[i].pos = 0;
@@ -106,19 +146,60 @@ void BuiltinReverb::set_param_normalized(std::uint32_t param_id, float value) no
     }
 }
 
-void BuiltinReverb::format_param(std::uint32_t /*param_id*/, float normalized, char* buf,
+void BuiltinReverb::format_param(std::uint32_t param_id, float normalized, char* buf,
                                  std::size_t buf_size) const noexcept {
     if (buf == nullptr || buf_size == 0) {
         return;
     }
     const float n = std::clamp(normalized, 0.0F, 1.0F);
-    std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(n * 100.0F));
+    switch (param_id) {
+    case PreDelay:
+        std::snprintf(buf, buf_size, "%.0f ms", static_cast<double>(map_predelay_ms(n)));
+        break;
+    case LowCut:
+        std::snprintf(buf, buf_size, "%.0f Hz", static_cast<double>(map_lowcut_hz(n)));
+        break;
+    case HighCut:
+        std::snprintf(buf, buf_size, "%.0f Hz", static_cast<double>(map_highcut_hz(n)));
+        break;
+    default:
+        std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(n * 100.0F));
+        break;
+    }
+}
+
+std::uint32_t BuiltinReverb::preset_count() const noexcept {
+    return static_cast<std::uint32_t>(kReverbPresets.size());
+}
+
+const char* BuiltinReverb::preset_name(std::uint32_t index) const noexcept {
+    return index < kReverbPresets.size() ? kReverbPresets[index].name : "";
+}
+
+bool BuiltinReverb::load_preset(std::uint32_t index) noexcept {
+    if (index >= kReverbPresets.size()) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < ParamCount; ++i) {
+        set_param_normalized(i, kReverbPresets[index].values[i]);
+    }
+    return true;
 }
 
 void BuiltinReverb::process(const ProcessContext& ctx) noexcept {
     if (ctx.out_l == nullptr || ctx.out_r == nullptr || ctx.nframes == 0) {
         return;
     }
+
+    const auto sr = static_cast<float>(ctx.sample_rate > 1000.0 ? ctx.sample_rate : sample_rate_);
+    const float predelay_ms = map_predelay_ms(params_[PreDelay].load(std::memory_order_relaxed));
+    const auto predelay_samples = std::clamp<std::size_t>(
+        static_cast<std::size_t>(predelay_ms * 0.001F * sr), 0, kMaxPreDelayLen - 2);
+    const float lc_hz = map_lowcut_hz(params_[LowCut].load(std::memory_order_relaxed));
+    const float hc_hz = map_highcut_hz(params_[HighCut].load(std::memory_order_relaxed));
+    constexpr float kTwoPi = 2.0F * std::numbers::pi_v<float>;
+    const float hp_c = 1.0F - std::exp(-kTwoPi * lc_hz / sr);
+    const float lp_c = 1.0F - std::exp(-kTwoPi * std::min(hc_hz, sr * 0.45F) / sr);
 
     size_smoother_.set_target(params_[Size].load(std::memory_order_relaxed));
     damp_smoother_.set_target(params_[Damping].load(std::memory_order_relaxed));
@@ -128,13 +209,24 @@ void BuiltinReverb::process(const ProcessContext& ctx) noexcept {
     for (std::uint32_t i = 0; i < ctx.nframes; ++i) {
         const float in_l = ctx.in_l != nullptr ? ctx.in_l[i] : ctx.out_l[i];
         const float in_r = ctx.in_r != nullptr ? ctx.in_r[i] : ctx.out_r[i];
-        const float mono_in = (in_l + in_r) * 0.035F;
+        const float raw_mono = (in_l + in_r) * 0.035F;
 
-        const float room = 0.70F + 0.28F * size_smoother_.next();
+        predelay_buf_[predelay_write_] = raw_mono;
+        const std::size_t read_idx =
+            (predelay_write_ + kMaxPreDelayLen - predelay_samples) % kMaxPreDelayLen;
+        predelay_write_ = (predelay_write_ + 1) % kMaxPreDelayLen;
+        const float delayed_mono = predelay_buf_[read_idx];
+
+        hp_state_ += hp_c * (delayed_mono - hp_state_);
+        const float hp_out = delayed_mono - hp_state_;
+        lp_state_ += lp_c * (hp_out - lp_state_);
+        const float mono_in = lp_state_;
+
+        const float room  = 0.70F + 0.28F * size_smoother_.next();
         const float damp1 = 0.4F * damp_smoother_.next();
         const float damp2 = 1.0F - damp1;
         const float width = width_smoother_.next();
-        const float mix = mix_smoother_.next();
+        const float mix   = mix_smoother_.next();
 
         float wet_l = 0.0F;
         float wet_r = 0.0F;
@@ -147,8 +239,8 @@ void BuiltinReverb::process(const ProcessContext& ctx) noexcept {
             wet_r = allpass_r_[a].process(wet_r);
         }
 
-        const float wet1 = 0.5F * (1.0F + width);
-        const float wet2 = 0.5F * (1.0F - width);
+        const float wet1  = 0.5F * (1.0F + width);
+        const float wet2  = 0.5F * (1.0F - width);
         const float rev_l = wet_l * wet1 + wet_r * wet2;
         const float rev_r = wet_r * wet1 + wet_l * wet2;
 
@@ -159,13 +251,31 @@ void BuiltinReverb::process(const ProcessContext& ctx) noexcept {
 
 std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, bool is_on_aux) {
     if (device_id == "builtin.basic_synth") {
-        return std::make_unique<BasicSynth>();
+        return std::make_unique<BasicSynth>("builtin.basic_synth", "Baccan Multi-Wave Synth");
+    }
+    if (device_id == "baccan.synth") {
+        return std::make_unique<BasicSynth>("baccan.synth", "Baccan Multi-Wave Synth");
     }
     if (device_id == "builtin.delay") {
-        return std::make_unique<BuiltinDelay>(is_on_aux);
+        return std::make_unique<BuiltinDelay>(is_on_aux, "builtin.delay", "Baccan Delay Pro");
+    }
+    if (device_id == "baccan.delay") {
+        return std::make_unique<BuiltinDelay>(is_on_aux, "baccan.delay", "Baccan Delay Pro");
     }
     if (device_id == "builtin.reverb") {
-        return std::make_unique<BuiltinReverb>(is_on_aux);
+        return std::make_unique<BuiltinReverb>(is_on_aux, "builtin.reverb", "Baccan Reverb Pro");
+    }
+    if (device_id == "baccan.reverb") {
+        return std::make_unique<BuiltinReverb>(is_on_aux, "baccan.reverb", "Baccan Reverb Pro");
+    }
+    if (device_id == "baccan.chorus") {
+        return std::make_unique<fx::BaccanChorus>(is_on_aux);
+    }
+    if (device_id == "baccan.eq3") {
+        return std::make_unique<fx::BaccanEq3>();
+    }
+    if (device_id == "baccan.compressor") {
+        return std::make_unique<fx::BaccanCompressor>(is_on_aux);
     }
     return nullptr;
 }

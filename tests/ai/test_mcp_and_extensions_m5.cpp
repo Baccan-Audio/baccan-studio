@@ -140,3 +140,94 @@ TEST_CASE("ExtensionManager loads hello_baccan_ext.so, registers custom panel, a
     ext_mgr.unload_all();
     CHECK(ext_mgr.loaded_extension_count() == 0U);
 }
+
+TEST_CASE("McpServer exposes full First-Party Plugin Catalog and controls Baccan Synth & FX parameters by name, batch, and preset with Undo/Redo",
+          "[mcp][plugins][m5_5]") {
+    baccan::audio::AudioEngine engine;
+    baccan::core::CommandBus   bus(baccan::core::make_first_playable_demo_project());
+    bus.set_change_listener([&engine](const baccan::core::ProjectModel& p) {
+        engine.sync_from_project(p);
+    });
+    engine.sync_from_project(bus.model());
+
+    baccan::ai::McpServer mcp(bus, engine);
+
+    // 1. Query baccan://plugins/catalog and verify all first-party plugins expose parameters + presets
+    const auto cat_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"baccan://plugins/catalog"}})"));
+    const auto catalog =
+        nlohmann::json::parse(cat_resp["result"]["contents"][0]["text"].get<std::string>());
+    REQUIRE(catalog["plugin_count"].get<std::size_t>() >= 6U);
+
+    bool found_synth  = false;
+    bool found_chorus = false;
+    bool found_eq3    = false;
+    bool found_comp   = false;
+    for (const auto& plug : catalog["plugins"]) {
+        const std::string pid = plug["plugin_id"].get<std::string>();
+        if (pid == "baccan.synth") {
+            found_synth = true;
+            CHECK(plug["is_first_party"].get<bool>());
+            CHECK(plug["parameter_count"].get<std::size_t>() == 27U);
+            CHECK(plug["preset_count"].get<std::size_t>() == 8U);
+        } else if (pid == "baccan.chorus") {
+            found_chorus = true;
+            CHECK(plug["parameter_count"].get<std::size_t>() == 6U);
+            CHECK(plug["preset_count"].get<std::size_t>() == 4U);
+        } else if (pid == "baccan.eq3") {
+            found_eq3 = true;
+            CHECK(plug["parameter_count"].get<std::size_t>() == 7U);
+            CHECK(plug["preset_count"].get<std::size_t>() == 4U);
+        } else if (pid == "baccan.compressor") {
+            found_comp = true;
+            CHECK(plug["parameter_count"].get<std::size_t>() == 7U);
+            CHECK(plug["preset_count"].get<std::size_t>() == 4U);
+        }
+    }
+    CHECK(found_synth);
+    CHECK(found_chorus);
+    CHECK(found_eq3);
+    CHECK(found_comp);
+
+    // 2. Load preset "Wide SuperSaw Lead" onto Track 1's synth via MCP tool plugin_load_preset
+    const auto preset_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"plugin_load_preset","arguments":{"track_id":1,"slot_role":"instrument","preset_name":"Wide SuperSaw Lead"}}})"));
+    CHECK(preset_resp["result"]["structuredContent"]["ok"].get<bool>());
+    CHECK(preset_resp["result"]["structuredContent"]["preset_name"] == "Wide SuperSaw Lead");
+
+    auto* track1_strip = engine.graph().find_strip(1U);
+    REQUIRE(track1_strip != nullptr);
+    REQUIRE(track1_strip->instrument() != nullptr);
+    // In "Wide SuperSaw Lead", Unison Voices (id 17) is 0.67 (5 voices)
+    CHECK(track1_strip->instrument()->get_param_normalized(17U) == Catch::Approx(0.67F));
+
+    // 3. Adjust synth parameters by snake_case slug via plugin_set_params_batch
+    const auto batch_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"plugin_set_params_batch","arguments":{"track_id":1,"slot_role":"instrument","params":{"cutoff":0.77,"sub_osc":0.65,"lfo_rate":0.42}}}})"));
+    CHECK(batch_resp["result"]["structuredContent"]["ok"].get<bool>());
+    CHECK(batch_resp["result"]["structuredContent"]["updated_count"].get<std::size_t>() == 3U);
+    CHECK(track1_strip->instrument()->get_param_normalized(3U) == Catch::Approx(0.77F));
+    CHECK(track1_strip->instrument()->get_param_normalized(20U) == Catch::Approx(0.65F));
+    CHECK(track1_strip->instrument()->get_param_normalized(24U) == Catch::Approx(0.42F));
+
+    // 4. Load Baccan Stereo Chorus into Track 1 FX slot 0 and set parameter by human name
+    const auto load_fx_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"plugin_load","arguments":{"track_id":1,"slot_role":"insert_fx","slot_index":0,"plugin_id":"baccan.chorus"}}})"));
+    CHECK(load_fx_resp["result"]["structuredContent"]["ok"].get<bool>());
+    const std::uint32_t chorus_iid =
+        load_fx_resp["result"]["structuredContent"]["instance_id"].get<std::uint32_t>();
+    REQUIRE(chorus_iid > 0U);
+
+    const std::string set_chorus_req =
+        R"({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"plugin_set_param","arguments":{"instance_id":)" +
+        std::to_string(chorus_iid) + R"(,"param_name":"Stereo Width","normalized_value":0.95}}})";
+    const auto set_chorus_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(set_chorus_req));
+    CHECK(set_chorus_resp["result"]["structuredContent"]["ok"].get<bool>());
+    CHECK(set_chorus_resp["result"]["structuredContent"]["display"] == "95 %");
+
+    // 5. Undo the Chorus parameter edit, Chorus load, Synth batch edit, and Synth preset load
+    REQUIRE(bus.undo());
+    REQUIRE(bus.undo());
+    REQUIRE(bus.undo());
+    REQUIRE(bus.undo());
+}

@@ -189,6 +189,38 @@ json track_to_json(const TrackModel& trk) {
         out["sends"] = std::move(sends_arr);
         out["clips"] = std::move(clips_arr);
     }
+    if (!trk.automation_lanes.empty()) {
+        json lanes_arr = json::array();
+        for (const AutomationLane& lane : trk.automation_lanes) {
+            json pts_arr = json::array();
+            for (const AutomationPoint& pt : lane.points) {
+                pts_arr.push_back({
+                    {"id", pt.point_id},
+                    {"beat", pt.beat},
+                    {"value", pt.value},
+                });
+            }
+            const char* target_str = "gain_db";
+            if (lane.target_kind == AutomationTargetKind::StripPan) {
+                target_str = "pan";
+            } else if (lane.target_kind == AutomationTargetKind::DeviceParam) {
+                target_str = "device_param";
+            }
+            lanes_arr.push_back({
+                {"id", lane.lane_id},
+                {"target", target_str},
+                {"slot_index", lane.slot_index},
+                {"param_id", lane.param_id},
+                {"enabled", lane.enabled},
+                {"expanded", lane.expanded},
+                {"points", std::move(pts_arr)},
+            });
+        }
+        out["automation_lanes"] = std::move(lanes_arr);
+    }
+    if (trk.armed) {
+        out["armed"] = true;
+    }
     return out;
 }
 
@@ -198,6 +230,7 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
     trk.kind = str_to_category(j.value("kind", std::string{"instrument"}));
     trk.name = j.value("name", std::string{"Track"});
     trk.color_rgba = hex_to_color(j.value("color", std::string{"#E0A030"}));
+    trk.armed = j.value("armed", false);
     if (j.contains("strip")) {
         trk.strip = strip_from_json(j["strip"]);
     }
@@ -261,6 +294,42 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                 }
             }
             trk.clips.push_back(std::move(clp));
+        }
+    }
+    if (j.contains("automation_lanes") && j["automation_lanes"].is_array()) {
+        for (const auto& lj : j["automation_lanes"]) {
+            if (!lj.is_object()) {
+                continue;
+            }
+            AutomationLane lane;
+            lane.lane_id = lj.value("id", 1U);
+            const std::string tstr = lj.value("target", std::string{"gain_db"});
+            if (tstr == "pan") {
+                lane.target_kind = AutomationTargetKind::StripPan;
+            } else if (tstr == "device_param") {
+                lane.target_kind = AutomationTargetKind::DeviceParam;
+            } else {
+                lane.target_kind = AutomationTargetKind::StripGain;
+            }
+            lane.slot_index = lj.value("slot_index", -1);
+            lane.param_id = lj.value("param_id", 0U);
+            lane.enabled = lj.value("enabled", true);
+            lane.expanded = lj.value("expanded", false);
+            if (lj.contains("points") && lj["points"].is_array()) {
+                for (const auto& pj : lj["points"]) {
+                    if (pj.is_object()) {
+                        AutomationPoint pt;
+                        pt.point_id = pj.value("id", 1U);
+                        pt.beat = std::max(0.0, pj.value("beat", 0.0));
+                        pt.value = std::clamp(pj.value("value", 0.5F), 0.0F, 1.0F);
+                        lane.points.push_back(pt);
+                    }
+                }
+                std::ranges::sort(lane.points, [](const AutomationPoint& a, const AutomationPoint& b) {
+                    return a.beat < b.beat;
+                });
+            }
+            trk.automation_lanes.push_back(std::move(lane));
         }
     }
     return trk;
@@ -398,6 +467,8 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
     std::uint32_t max_clp = 0;
     std::uint32_t max_note = 0;
     std::uint32_t max_inst = 0;
+    std::uint32_t max_lane = 0;
+    std::uint32_t max_pt = 0;
     for (const TrackModel& trk : proj.tracks) {
         max_trk = std::max(max_trk, trk.track_id);
         if (trk.instrument.has_value()) {
@@ -414,6 +485,12 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
                 max_note = std::max(max_note, n.note_id);
             }
         }
+        for (const AutomationLane& lane : trk.automation_lanes) {
+            max_lane = std::max(max_lane, lane.lane_id);
+            for (const AutomationPoint& pt : lane.points) {
+                max_pt = std::max(max_pt, pt.point_id);
+            }
+        }
     }
     for (const auto& ins : proj.master.inserts) {
         if (ins.has_value()) {
@@ -424,6 +501,8 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
     proj.next_clip_id = max_clp + 1;
     proj.next_note_id = max_note + 1;
     proj.next_instance_id = max_inst + 1;
+    proj.next_lane_id = max_lane + 1;
+    proj.next_point_id = max_pt + 1;
 
     return proj;
 }

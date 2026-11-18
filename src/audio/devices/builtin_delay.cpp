@@ -10,10 +10,26 @@ namespace baccan::audio {
 namespace {
 
 constexpr std::array<ParamInfo, BuiltinDelay::ParamCount> kDelayParams{{
-    {BuiltinDelay::Time, "Time", "ms", 0.35F},        // ~250 ms
-    {BuiltinDelay::Feedback, "Feedback", "%", 0.42F}, // ~40 %
-    {BuiltinDelay::HighCut, "High-Cut", "Hz", 0.65F}, // ~4.8 kHz
-    {BuiltinDelay::Mix, "Mix", "%", 0.35F},           // 35 % (100 % on Aux)
+    {BuiltinDelay::Time,       "Time",       "ms", 0.35F, "DELAY"},
+    {BuiltinDelay::Feedback,   "Feedback",   "%",  0.42F, "DELAY"},
+    {BuiltinDelay::HighCut,    "High-Cut",   "Hz", 0.65F, "TONE"},
+    {BuiltinDelay::Mix,        "Mix",        "%",  0.35F, "OUTPUT"},
+    {BuiltinDelay::LowCut,     "Low-Cut",    "Hz", 0.10F, "TONE"},
+    {BuiltinDelay::PingPong,   "Ping-Pong",  "%",  0.0F,  "DELAY"},
+    {BuiltinDelay::Modulation, "Tape Mod",   "%",  0.10F, "TONE"},
+}};
+
+struct DelayPreset {
+    const char*                                name;
+    std::array<float, BuiltinDelay::ParamCount> values;
+};
+
+constexpr std::array<DelayPreset, 5> kDelayPresets{{
+    {"Classic Quarter Echo",   {0.48F, 0.40F, 0.72F, 0.32F, 0.15F, 0.0F,  0.08F}},
+    {"Wide Ping-Pong 1/8D",    {0.42F, 0.52F, 0.68F, 0.38F, 0.25F, 1.0F,  0.12F}},
+    {"Warm Analog Tape Delay", {0.38F, 0.58F, 0.38F, 0.35F, 0.32F, 0.25F, 0.45F}},
+    {"Filtered Dub Feedback",  {0.45F, 0.78F, 0.32F, 0.42F, 0.55F, 0.85F, 0.30F}},
+    {"Short Stereo Slapback",  {0.18F, 0.15F, 0.75F, 0.28F, 0.20F, 0.40F, 0.05F}},
 }};
 
 float map_delay_ms(float norm) noexcept {
@@ -29,10 +45,19 @@ float map_highcut_hz(float norm) noexcept {
     return 500.0F * std::pow(32.0F, std::clamp(norm, 0.0F, 1.0F));
 }
 
+float map_lowcut_hz(float norm) noexcept {
+    const float n = std::clamp(norm, 0.0F, 1.0F);
+    return 20.0F + 780.0F * (n * n);
+}
+
 } // namespace
 
-BuiltinDelay::BuiltinDelay(bool default_full_wet)
-    : buf_l_(kMaxDelaySamples, 0.0F)
+BuiltinDelay::BuiltinDelay(bool default_full_wet,
+                           const char* device_id,
+                           const char* device_name)
+    : device_id_(device_id)
+    , device_name_(device_name)
+    , buf_l_(kMaxDelaySamples, 0.0F)
     , buf_r_(kMaxDelaySamples, 0.0F) {
     for (std::uint32_t i = 0; i < ParamCount; ++i) {
         params_[i].store(kDelayParams[i].default_normalized, std::memory_order_relaxed);
@@ -58,9 +83,12 @@ void BuiltinDelay::activate(double sample_rate, std::uint32_t /*max_frames*/) no
 void BuiltinDelay::reset() noexcept {
     std::ranges::fill(buf_l_, 0.0F);
     std::ranges::fill(buf_r_, 0.0F);
-    write_pos_ = 0;
+    write_pos_  = 0;
     lp_state_l_ = 0.0F;
     lp_state_r_ = 0.0F;
+    hp_state_l_ = 0.0F;
+    hp_state_r_ = 0.0F;
+    mod_phase_  = 0.0F;
 }
 
 ParamInfo BuiltinDelay::param_info(std::uint32_t index) const noexcept {
@@ -99,13 +127,31 @@ void BuiltinDelay::format_param(std::uint32_t param_id, float normalized, char* 
     case HighCut:
         std::snprintf(buf, buf_size, "%.0f Hz", static_cast<double>(map_highcut_hz(n)));
         break;
-    case Mix:
-        std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(n * 100.0F));
+    case LowCut:
+        std::snprintf(buf, buf_size, "%.0f Hz", static_cast<double>(map_lowcut_hz(n)));
         break;
     default:
-        std::snprintf(buf, buf_size, "%.2f", static_cast<double>(n));
+        std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(n * 100.0F));
         break;
     }
+}
+
+std::uint32_t BuiltinDelay::preset_count() const noexcept {
+    return static_cast<std::uint32_t>(kDelayPresets.size());
+}
+
+const char* BuiltinDelay::preset_name(std::uint32_t index) const noexcept {
+    return index < kDelayPresets.size() ? kDelayPresets[index].name : "";
+}
+
+bool BuiltinDelay::load_preset(std::uint32_t index) noexcept {
+    if (index >= kDelayPresets.size()) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < ParamCount; ++i) {
+        set_param_normalized(i, kDelayPresets[index].values[i]);
+    }
+    return true;
 }
 
 void BuiltinDelay::process(const ProcessContext& ctx) noexcept {
@@ -114,9 +160,17 @@ void BuiltinDelay::process(const ProcessContext& ctx) noexcept {
     }
 
     const auto sr = static_cast<float>(ctx.sample_rate > 1000.0 ? ctx.sample_rate : sample_rate_);
-    const float hc_hz = map_highcut_hz(params_[HighCut].load(std::memory_order_relaxed));
+    const float hc_hz      = map_highcut_hz(params_[HighCut].load(std::memory_order_relaxed));
+    const float lc_hz      = map_lowcut_hz(params_[LowCut].load(std::memory_order_relaxed));
+    const float ping_pong  = std::clamp(params_[PingPong].load(std::memory_order_relaxed), 0.0F, 1.0F);
+    const float mod_depth  = std::clamp(params_[Modulation].load(std::memory_order_relaxed), 0.0F, 1.0F);
+
+    constexpr float kTwoPi = 2.0F * std::numbers::pi_v<float>;
     const float lp_coeff =
-        1.0F - std::exp(-2.0F * std::numbers::pi_v<float> * std::min(hc_hz, sr * 0.45F) / sr);
+        1.0F - std::exp(-kTwoPi * std::min(hc_hz, sr * 0.45F) / sr);
+    const float hp_coeff =
+        1.0F - std::exp(-kTwoPi * std::min(lc_hz, sr * 0.45F) / sr);
+    const float mod_inc = 0.85F / sr;
 
     time_smoother_.set_target(params_[Time].load(std::memory_order_relaxed));
     fb_smoother_.set_target(params_[Feedback].load(std::memory_order_relaxed));
@@ -129,29 +183,44 @@ void BuiltinDelay::process(const ProcessContext& ctx) noexcept {
         const float in_r = ctx.in_r != nullptr ? ctx.in_r[i] : ctx.out_r[i];
 
         const float delay_ms = map_delay_ms(time_smoother_.next());
-        const float fb = map_feedback(fb_smoother_.next());
-        const float mix = std::clamp(mix_smoother_.next(), 0.0F, 1.0F);
+        const float fb       = map_feedback(fb_smoother_.next());
+        const float mix      = std::clamp(mix_smoother_.next(), 0.0F, 1.0F);
 
-        const float delay_samples_l = std::clamp(delay_ms * 0.001F * sr, 1.0F, max_samples);
-        // Subtle 3% stereo spread on the right channel
-        const float delay_samples_r = std::clamp(delay_samples_l * 1.03F, 1.0F, max_samples);
+        const float mod_ms = std::sin(mod_phase_ * kTwoPi) * mod_depth * 2.2F;
+        mod_phase_ += mod_inc;
+        if (mod_phase_ >= 1.0F) {
+            mod_phase_ -= 1.0F;
+        }
+
+        const float delay_samples_l =
+            std::clamp((delay_ms + mod_ms) * 0.001F * sr, 1.0F, max_samples);
+        const float delay_samples_r =
+            std::clamp((delay_ms * 1.03F - mod_ms) * 0.001F * sr, 1.0F, max_samples);
 
         const auto read_interp = [&](const std::vector<float>& buf, float delay_s) noexcept {
-            const float read_f = static_cast<float>(write_pos_ + kMaxDelaySamples) - delay_s;
+            const float read_f     = static_cast<float>(write_pos_ + kMaxDelaySamples) - delay_s;
             const std::size_t idx0 = static_cast<std::size_t>(read_f) % kMaxDelaySamples;
             const std::size_t idx1 = (idx0 + 1) % kMaxDelaySamples;
-            const float frac = read_f - std::floor(read_f);
+            const float frac       = read_f - std::floor(read_f);
             return buf[idx0] + frac * (buf[idx1] - buf[idx0]);
         };
 
         const float delayed_l = read_interp(buf_l_, delay_samples_l);
         const float delayed_r = read_interp(buf_r_, delay_samples_r);
 
-        lp_state_l_ += lp_coeff * (delayed_l - lp_state_l_);
-        lp_state_r_ += lp_coeff * (delayed_r - lp_state_r_);
+        hp_state_l_ += hp_coeff * (delayed_l - hp_state_l_);
+        hp_state_r_ += hp_coeff * (delayed_r - hp_state_r_);
+        const float hp_l = delayed_l - hp_state_l_;
+        const float hp_r = delayed_r - hp_state_r_;
 
-        buf_l_[write_pos_] = in_l + lp_state_l_ * fb;
-        buf_r_[write_pos_] = in_r + lp_state_r_ * fb;
+        lp_state_l_ += lp_coeff * (hp_l - lp_state_l_);
+        lp_state_r_ += lp_coeff * (hp_r - lp_state_r_);
+
+        const float fb_l = lp_state_l_ * (1.0F - ping_pong) + lp_state_r_ * ping_pong;
+        const float fb_r = lp_state_r_ * (1.0F - ping_pong) + lp_state_l_ * ping_pong;
+
+        buf_l_[write_pos_] = in_l * (1.0F - 0.5F * ping_pong) + fb_l * fb;
+        buf_r_[write_pos_] = in_r * (1.0F - 0.5F * ping_pong) + fb_r * fb;
 
         write_pos_ = (write_pos_ + 1) % kMaxDelaySamples;
 

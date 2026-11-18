@@ -46,6 +46,21 @@ struct TrackSchedule {
     std::vector<ScheduledAudioClip> audio_clips;
 };
 
+/// Pre-sorted automation breakpoint inside an immutable `GraphPlan` (M6).
+struct ScheduledAutomationPoint {
+    double beat = 0.0;
+    float value = 0.5F;
+};
+
+/// Pre-compiled automation lane evaluated lock-free on the RT thread (M6).
+struct ScheduledAutomationLane {
+    ChannelStrip* strip = nullptr;
+    core::AutomationTargetKind target_kind = core::AutomationTargetKind::StripGain;
+    int slot_index = -1;
+    std::uint32_t param_id = 0;
+    std::vector<ScheduledAutomationPoint> points;
+};
+
 /// Immutable execution plan compiled on the main thread and swapped atomically into the RT thread
 /// (SPEC RT-5, RT-7, §6.3 GR-1..GR-3).
 struct GraphPlan {
@@ -55,6 +70,7 @@ struct GraphPlan {
     ChannelStrip* master = nullptr;
     std::vector<ResolvedSend> sends;
     std::vector<TrackSchedule> schedules;
+    std::vector<ScheduledAutomationLane> automation_lanes;
 
     /// Objects removed in this topology revision; pushed to the Graveyard by the RT thread as soon
     /// as this plan replaces the previous plan.
@@ -163,6 +179,7 @@ private:
     std::unique_ptr<ChannelStrip> master_;
     std::vector<std::unique_ptr<ChannelStrip>> strips_;
     std::vector<TrackSchedule> staged_schedules_;
+    std::vector<ScheduledAutomationLane> staged_automation_lanes_;
     std::vector<GarbageItem> pending_retire_;
 
     GraphPlan* active_plan_ = nullptr;

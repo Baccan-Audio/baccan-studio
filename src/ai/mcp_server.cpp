@@ -2,6 +2,7 @@
 
 #include "audio/channel_strip.hpp"
 #include "audio/engine_command.hpp"
+#include "plugins/plugin_scanner.hpp"
 
 #include <nlohmann/json.hpp>
 #include <poll.h>
@@ -14,6 +15,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,6 +26,72 @@ namespace baccan::ai {
 namespace {
 
 using json = nlohmann::json;
+
+std::string make_param_slug(std::string_view name) {
+    std::string slug;
+    slug.reserve(name.size());
+    bool prev_underscore = true;
+    for (const char c : name) {
+        const auto uc = static_cast<unsigned char>(c);
+        if ((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9')) {
+            slug.push_back(c);
+            prev_underscore = false;
+        } else if (uc >= 'A' && uc <= 'Z') {
+            slug.push_back(static_cast<char>(uc - 'A' + 'a'));
+            prev_underscore = false;
+        } else if (!prev_underscore) {
+            slug.push_back('_');
+            prev_underscore = true;
+        }
+    }
+    if (!slug.empty() && slug.back() == '_') {
+        slug.pop_back();
+    }
+    return slug;
+}
+
+bool equals_case_insensitive(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool contains_case_insensitive(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    const auto found = std::ranges::search(
+        haystack, needle,
+        [](char a, char b) {
+            const char ca = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
+            const char cb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : b;
+            return ca == cb;
+        });
+    return !found.empty();
+}
+
+std::optional<std::uint32_t> resolve_param_id_by_name(
+    const audio::AudioDevice& dev,
+    std::string_view          query) {
+    const std::string query_slug = make_param_slug(query);
+    const std::uint32_t count = dev.param_count();
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const audio::ParamInfo info = dev.param_info(i);
+        if (equals_case_insensitive(info.name, query) ||
+            make_param_slug(info.name) == query_slug) {
+            return info.id;
+        }
+    }
+    return std::nullopt;
+}
 
 const char* track_category_label(core::TrackCategory kind) noexcept {
     switch (kind) {
@@ -91,10 +159,29 @@ json make_tool_response(const json& payload, bool is_error = false) {
 }
 
 struct DeviceSlotRef {
-    std::uint32_t       track_id{0};
-    int                 slot_index{-1};
-    audio::AudioDevice* device{nullptr};
+    std::uint32_t                                 track_id{0};
+    int                                           slot_index{-1};
+    std::uint32_t                                 instance_id{0};
+    std::string                                   plugin_id;
+    audio::AudioDevice*                           device{nullptr};
+    std::unique_ptr<audio::AudioDevice>           temp_device;
+    std::vector<std::pair<std::uint32_t, float>>  model_params;
 };
+
+audio::AudioDevice* ensure_slot_device(DeviceSlotRef& slot) {
+    if (slot.device != nullptr) {
+        return slot.device;
+    }
+    if (!slot.temp_device && !slot.plugin_id.empty()) {
+        slot.temp_device = plugins::PluginScanner::global().create_device(slot.plugin_id, false);
+        if (slot.temp_device != nullptr) {
+            for (const auto& [pid, val] : slot.model_params) {
+                slot.temp_device->set_param_normalized(pid, val);
+            }
+        }
+    }
+    return slot.temp_device.get();
+}
 
 std::optional<DeviceSlotRef> find_device_by_instance_id(
     const core::ProjectModel& project,
@@ -102,25 +189,115 @@ std::optional<DeviceSlotRef> find_device_by_instance_id(
     std::uint32_t             instance_id) {
     for (const auto& tm : project.tracks) {
         const audio::ChannelStrip* strip = graph.find_strip(tm.track_id);
-        if (strip == nullptr) {
-            continue;
-        }
         if (const auto& inst_opt = tm.instrument;
             inst_opt.has_value() && inst_opt->instance_id == instance_id) {
-            return DeviceSlotRef{tm.track_id, -1, strip->instrument()};
+            return DeviceSlotRef{
+                tm.track_id,
+                -1,
+                inst_opt->instance_id,
+                inst_opt->plugin_id,
+                strip != nullptr ? strip->instrument() : nullptr,
+                nullptr,
+                inst_opt->params,
+            };
         }
         for (std::size_t idx = 0; idx < tm.inserts.size(); ++idx) {
             if (const auto& ins_opt = tm.inserts[idx];
                 ins_opt.has_value() && ins_opt->instance_id == instance_id) {
-                return DeviceSlotRef{tm.track_id, static_cast<int>(idx), strip->insert(idx)};
+                return DeviceSlotRef{
+                    tm.track_id,
+                    static_cast<int>(idx),
+                    ins_opt->instance_id,
+                    ins_opt->plugin_id,
+                    strip != nullptr ? strip->insert(idx) : nullptr,
+                    nullptr,
+                    ins_opt->params,
+                };
             }
         }
     }
-    if (const audio::ChannelStrip* master = graph.master_strip(); master != nullptr) {
-        for (std::size_t idx = 0; idx < project.master.inserts.size(); ++idx) {
-            if (const auto& ins_opt = project.master.inserts[idx];
-                ins_opt.has_value() && ins_opt->instance_id == instance_id) {
-                return DeviceSlotRef{0U, static_cast<int>(idx), master->insert(idx)};
+    const audio::ChannelStrip* master = graph.master_strip();
+    for (std::size_t idx = 0; idx < project.master.inserts.size(); ++idx) {
+        if (const auto& ins_opt = project.master.inserts[idx];
+            ins_opt.has_value() && ins_opt->instance_id == instance_id) {
+            return DeviceSlotRef{
+                0U,
+                static_cast<int>(idx),
+                ins_opt->instance_id,
+                ins_opt->plugin_id,
+                master != nullptr ? master->insert(idx) : nullptr,
+                nullptr,
+                ins_opt->params,
+            };
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<DeviceSlotRef> resolve_device_slot(
+    const core::ProjectModel& project,
+    const audio::AudioGraph&  graph,
+    const json&               args) {
+    if (args.contains("instance_id") && args["instance_id"].is_number_unsigned()) {
+        const std::uint32_t iid = args["instance_id"].get<std::uint32_t>();
+        if (iid != 0U) {
+            if (auto found = find_device_by_instance_id(project, graph, iid); found.has_value()) {
+                return found;
+            }
+        }
+    }
+    if (args.contains("track_id") && args["track_id"].is_number_unsigned()) {
+        const std::uint32_t tid = args["track_id"].get<std::uint32_t>();
+        int sidx = args.value("slot_index", -1);
+        if (args.contains("slot_role") && args["slot_role"].is_string()) {
+            const std::string role = args["slot_role"].get<std::string>();
+            if (role == "instrument") {
+                sidx = -1;
+            } else if (sidx < 0) {
+                sidx = 0;
+            }
+        }
+        if (tid == 0U) {
+            if (sidx >= 0 && static_cast<std::size_t>(sidx) < project.master.inserts.size()) {
+                const auto& ins_opt = project.master.inserts[static_cast<std::size_t>(sidx)];
+                const audio::ChannelStrip* master = graph.master_strip();
+                return DeviceSlotRef{
+                    0U,
+                    sidx,
+                    ins_opt.has_value() ? ins_opt->instance_id : 0U,
+                    ins_opt.has_value() ? ins_opt->plugin_id : std::string{},
+                    master != nullptr ? master->insert(static_cast<std::size_t>(sidx)) : nullptr,
+                    nullptr,
+                    ins_opt.has_value() ? ins_opt->params
+                                        : std::vector<std::pair<std::uint32_t, float>>{},
+                };
+            }
+        } else if (const core::TrackModel* tm = project.find_track(tid); tm != nullptr) {
+            const audio::ChannelStrip* strip = graph.find_strip(tid);
+            if (sidx == -1) {
+                return DeviceSlotRef{
+                    tid,
+                    -1,
+                    tm->instrument.has_value() ? tm->instrument->instance_id : 0U,
+                    tm->instrument.has_value() ? tm->instrument->plugin_id : std::string{},
+                    strip != nullptr ? strip->instrument() : nullptr,
+                    nullptr,
+                    tm->instrument.has_value() ? tm->instrument->params
+                                               : std::vector<std::pair<std::uint32_t, float>>{},
+                };
+            }
+            if (sidx >= 0 && static_cast<std::size_t>(sidx) < tm->inserts.size()) {
+                const auto& ins_opt = tm->inserts[static_cast<std::size_t>(sidx)];
+                return DeviceSlotRef{
+                    tid,
+                    sidx,
+                    ins_opt.has_value() ? ins_opt->instance_id : 0U,
+                    ins_opt.has_value() ? ins_opt->plugin_id : std::string{},
+                    strip != nullptr ? strip->insert(static_cast<std::size_t>(sidx)) : nullptr,
+                    nullptr,
+                    ins_opt.has_value() ? ins_opt->params
+                                        : std::vector<std::pair<std::uint32_t, float>>{},
+                };
             }
         }
     }
@@ -239,6 +416,32 @@ std::optional<json> build_resource_track_detail(
         }
     }
 
+    json auto_arr = json::array();
+    for (const auto& lane : tm->automation_lanes) {
+        json pts_arr = json::array();
+        for (const auto& pt : lane.points) {
+            pts_arr.push_back({
+                {"point_id", pt.point_id},
+                {"beat", pt.beat},
+                {"value", pt.value},
+            });
+        }
+        const char* target_str = "gain_db";
+        if (lane.target_kind == core::AutomationTargetKind::StripPan) {
+            target_str = "pan";
+        } else if (lane.target_kind == core::AutomationTargetKind::DeviceParam) {
+            target_str = "device_param";
+        }
+        auto_arr.push_back({
+            {"lane_id", lane.lane_id},
+            {"target", target_str},
+            {"slot_index", lane.slot_index},
+            {"param_id", lane.param_id},
+            {"enabled", lane.enabled},
+            {"points", std::move(pts_arr)},
+        });
+    }
+
     return json{
         {"track_id", tm->track_id},
         {"name", tm->name},
@@ -253,6 +456,68 @@ std::optional<json> build_resource_track_detail(
         {"sends", std::move(sends_arr)},
         {"plugins", std::move(plugins_arr)},
         {"clips", std::move(clips_arr)},
+        {"automation_lanes", std::move(auto_arr)},
+    };
+}
+
+json build_resource_plugins_catalog() {
+    const auto all_descs = plugins::PluginScanner::global().descriptors();
+    json plugins_arr = json::array();
+
+    for (const auto& d : all_descs) {
+        if (d.status != plugins::ScanStatus::Ok) {
+            continue;
+        }
+        auto proto = plugins::PluginScanner::global().create_device(d.id, false);
+        json params_arr  = json::array();
+        json presets_arr = json::array();
+
+        if (proto != nullptr) {
+            const std::uint32_t pcount = proto->param_count();
+            for (std::uint32_t i = 0; i < pcount; ++i) {
+                const audio::ParamInfo info = proto->param_info(i);
+                std::array<char, 64> formatted{};
+                proto->format_param(info.id, info.default_normalized,
+                                    formatted.data(), formatted.size());
+                params_arr.push_back({
+                    {"id", info.id},
+                    {"name", info.name},
+                    {"slug", make_param_slug(info.name)},
+                    {"group", info.group != nullptr ? info.group : "General"},
+                    {"unit", info.unit},
+                    {"default_normalized", info.default_normalized},
+                    {"default_display", formatted.data()},
+                });
+            }
+            const std::uint32_t prcount = proto->preset_count();
+            for (std::uint32_t i = 0; i < prcount; ++i) {
+                presets_arr.push_back({
+                    {"index", i},
+                    {"name", proto->preset_name(i)},
+                });
+            }
+        }
+
+        plugins_arr.push_back({
+            {"plugin_id", d.id},
+            {"name", d.name},
+            {"vendor", d.vendor},
+            {"version", d.version},
+            {"format", plugins::plugin_format_label(d.format)},
+            {"is_first_party", d.format == plugins::PluginFormat::Builtin ||
+                               d.id.starts_with("baccan.")},
+            {"is_instrument", d.is_instrument},
+            {"is_effect", d.is_effect},
+            {"parameter_count", params_arr.size()},
+            {"parameters", std::move(params_arr)},
+            {"preset_count", presets_arr.size()},
+            {"presets", std::move(presets_arr)},
+        });
+    }
+
+    return json{
+        {"plugin_count", plugins_arr.size()},
+        {"plugins", std::move(plugins_arr)},
     };
 }
 
@@ -265,14 +530,26 @@ std::optional<json> build_resource_plugin_parameters(
         // Fallback: if instance_id matches a track_id with an instrument, return its instrument
         if (const audio::ChannelStrip* s = graph.find_strip(instance_id);
             s != nullptr && s->instrument() != nullptr) {
-            slot_opt = DeviceSlotRef{instance_id, -1, s->instrument()};
+            slot_opt = DeviceSlotRef{
+                instance_id,
+                -1,
+                instance_id,
+                s->instrument()->id(),
+                s->instrument(),
+                nullptr,
+                {},
+            };
         }
     }
-    if (!slot_opt.has_value() || slot_opt->device == nullptr) {
+    if (!slot_opt.has_value()) {
+        return std::nullopt;
+    }
+    const audio::AudioDevice* dev_ptr = ensure_slot_device(*slot_opt);
+    if (dev_ptr == nullptr) {
         return std::nullopt;
     }
 
-    const audio::AudioDevice& dev = *slot_opt->device;
+    const audio::AudioDevice& dev = *dev_ptr;
     json params_arr = json::array();
     const std::uint32_t count = dev.param_count();
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -283,10 +560,21 @@ std::optional<json> build_resource_plugin_parameters(
         params_arr.push_back({
             {"id", info.id},
             {"name", info.name},
+            {"slug", make_param_slug(info.name)},
+            {"group", info.group != nullptr ? info.group : "General"},
             {"unit", info.unit},
             {"normalized_value", norm},
             {"default_normalized", info.default_normalized},
             {"display", std::string(info.name) + ": " + formatted.data()},
+        });
+    }
+
+    json presets_arr = json::array();
+    const std::uint32_t prcount = dev.preset_count();
+    for (std::uint32_t i = 0; i < prcount; ++i) {
+        presets_arr.push_back({
+            {"index", i},
+            {"name", dev.preset_name(i)},
         });
     }
 
@@ -297,6 +585,7 @@ std::optional<json> build_resource_plugin_parameters(
         {"plugin_id", dev.id()},
         {"name", dev.name()},
         {"parameters", std::move(params_arr)},
+        {"presets", std::move(presets_arr)},
     };
 }
 
@@ -434,14 +723,48 @@ json build_tools_list() {
             },
             {
                 {"name", "plugin_set_param"},
-                {"description", "Sets a normalized parameter [0.0, 1.0] on a plugin instance."},
+                {"description", "Sets a normalized parameter [0.0, 1.0] on a plugin instance by numeric param_id or human/slug param_name."},
                 {"inputSchema", {
                     {"type", "object"},
-                    {"required", json::array({"instance_id", "param_id", "normalized_value"})},
+                    {"required", json::array({"normalized_value"})},
                     {"properties", {
                         {"instance_id", {{"type", "integer"}}},
+                        {"track_id", {{"type", "integer"}}},
+                        {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
+                        {"slot_index", {{"type", "integer"}}},
                         {"param_id", {{"type", "integer"}}},
+                        {"param_name", {{"type", "string"}}},
                         {"normalized_value", {{"type", "number"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "plugin_set_params_batch"},
+                {"description", "Atomically sets multiple parameters (by param_id or param_name/slug) on a plugin instance in a single CommandBus undo step."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"params"})},
+                    {"properties", {
+                        {"instance_id", {{"type", "integer"}}},
+                        {"track_id", {{"type", "integer"}}},
+                        {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
+                        {"slot_index", {{"type", "integer"}}},
+                        {"params", {{"description", "Object mapping param_name/slug -> normalized_value, or array of {param_id|param_name, normalized_value}"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "plugin_load_preset"},
+                {"description", "Loads a factory preset (by preset_index or preset_name) on a first-party Baccan plugin instance in a single CommandBus undo step."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"instance_id", {{"type", "integer"}}},
+                        {"track_id", {{"type", "integer"}}},
+                        {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
+                        {"slot_index", {{"type", "integer"}}},
+                        {"preset_index", {{"type", "integer"}}},
+                        {"preset_name", {{"type", "string"}}},
                     }},
                 }},
             },
@@ -473,6 +796,36 @@ json build_tools_list() {
                         {"enabled", {{"type", "boolean"}}},
                         {"gain_db", {{"type", "number"}}},
                         {"pre_fader", {{"type", "boolean"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "automation_set_lane"},
+                {"description", "Creates or replaces a piecewise-linear automation curve for Track Volume (gain_db), Pan (pan), or any plugin parameter (by param_id or param_name/slug) in a single CommandBus undo step."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "target", "points"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"target", {{"type", "string"}, {"enum", json::array({"gain_db", "pan", "device_param"})}}},
+                        {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
+                        {"slot_index", {{"type", "integer"}}},
+                        {"param_id", {{"type", "integer"}}},
+                        {"param_name", {{"type", "string"}}},
+                        {"enabled", {{"type", "boolean"}}},
+                        {"points", {{"type", "array"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "automation_clear_lane"},
+                {"description", "Removes an automation lane from a track by lane_id."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "lane_id"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"lane_id", {{"type", "integer"}}},
                     }},
                 }},
             },
@@ -522,7 +875,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             }},
             {"serverInfo", {
                 {"name", "baccan-studio-mcp"},
-                {"version", "0.1.0-alpha"},
+                {"version", "0.1.5-alpha"},
             }},
         }).dump();
     }
@@ -545,8 +898,13 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     {"mimeType", "application/json"},
                 },
                 {
+                    {"uri", "baccan://plugins/catalog"},
+                    {"name", "First-Party & Scanned Plugins Catalog (Parameters & Presets)"},
+                    {"mimeType", "application/json"},
+                },
+                {
                     {"uri", "baccan://plugins/{instance_id}/parameters"},
-                    {"name", "Plugin Parameters"},
+                    {"name", "Plugin Parameters & Presets"},
                     {"mimeType", "application/json"},
                 },
                 {
@@ -566,6 +924,8 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             payload = build_resource_project_summary(bus_.model(), engine_);
         } else if (uri == "baccan://mixer/routing") {
             payload = build_resource_mixer_routing(bus_.model(), engine_.graph());
+        } else if (uri == "baccan://plugins/catalog") {
+            payload = build_resource_plugins_catalog();
         } else if (uri.starts_with("baccan://tracks/")) {
             const std::string_view id_part = std::string_view(uri).substr(16);
             if (const auto tid = parse_u32(id_part); tid.has_value()) {
@@ -712,25 +1072,50 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         }
 
         if (tool_name == "plugin_set_param") {
-            const std::uint32_t instance_id = args.value("instance_id", 0U);
-            const std::uint32_t param_id    = args.value("param_id", 0U);
-            const float norm_val            = std::clamp(
+            const float norm_val = std::clamp(
                 args.value("normalized_value", 0.0F), 0.0F, 1.0F);
 
-            auto slot_opt = find_device_by_instance_id(bus_.model(), engine_.graph(), instance_id);
-            if (!slot_opt.has_value() && args.contains("track_id")) {
-                const std::uint32_t tid = args.value("track_id", 1U);
-                const int sidx          = args.value("slot_index", -1);
-                slot_opt                = DeviceSlotRef{tid, sidx, nullptr};
-            }
+            auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
             if (!slot_opt.has_value()) {
                 return make_jsonrpc_result(
-                    id, make_tool_response({{"error", "Plugin instance_id not found"}}, true)).dump();
+                    id, make_tool_response({{"error", "Plugin instance or track slot not found"}}, true)).dump();
             }
+
+            const audio::AudioDevice* dev_ptr = ensure_slot_device(*slot_opt);
+            std::optional<std::uint32_t> resolved_param_id;
+            if (args.contains("param_id") && args["param_id"].is_number_unsigned()) {
+                resolved_param_id = args["param_id"].get<std::uint32_t>();
+            } else if (args.contains("param_name") && args["param_name"].is_string() &&
+                       dev_ptr != nullptr) {
+                resolved_param_id = resolve_param_id_by_name(
+                    *dev_ptr, args["param_name"].get<std::string>());
+            } else if (args.contains("param_id") && args["param_id"].is_string() &&
+                       dev_ptr != nullptr) {
+                resolved_param_id = resolve_param_id_by_name(
+                    *dev_ptr, args["param_id"].get<std::string>());
+            }
+
+            if (!resolved_param_id.has_value()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Unknown param_id or param_name"}}, true)).dump();
+            }
+            const std::uint32_t param_id = *resolved_param_id;
 
             const bool ok = bus_.set_device_param(
                 slot_opt->track_id, slot_opt->slot_index, param_id, norm_val, false);
+            std::string display_val;
+            std::string param_name_str;
             if (ok) {
+                if (slot_opt->device != nullptr) {
+                    slot_opt->device->set_param_normalized(param_id, norm_val);
+                }
+                if (dev_ptr != nullptr && param_id < dev_ptr->param_count()) {
+                    const auto pinfo = dev_ptr->param_info(param_id);
+                    param_name_str = pinfo.name;
+                    std::array<char, 64> fbuf{};
+                    dev_ptr->format_param(param_id, norm_val, fbuf.data(), fbuf.size());
+                    display_val = fbuf.data();
+                }
                 engine_.submit_command(audio::EngineCommand::make_device_param(
                     slot_opt->track_id,
                     static_cast<std::int8_t>(slot_opt->slot_index),
@@ -739,9 +1124,159 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             }
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", ok},
-                {"instance_id", instance_id},
+                {"instance_id", slot_opt->instance_id},
+                {"track_id", slot_opt->track_id},
+                {"slot_index", slot_opt->slot_index},
                 {"param_id", param_id},
+                {"param_name", param_name_str},
                 {"normalized_value", norm_val},
+                {"display", display_val},
+            }, !ok)).dump();
+        }
+
+        if (tool_name == "plugin_set_params_batch") {
+            auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+            if (!slot_opt.has_value()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Plugin instance or track slot not found"}}, true)).dump();
+            }
+            const audio::AudioDevice* dev_ptr = ensure_slot_device(*slot_opt);
+            if (dev_ptr == nullptr || !args.contains("params")) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Missing params or device"}}, true)).dump();
+            }
+
+            std::vector<std::pair<std::uint32_t, float>> batch;
+            const json& pjson = args["params"];
+            if (pjson.is_object()) {
+                for (auto it = pjson.begin(); it != pjson.end(); ++it) {
+                    if (!it.value().is_number()) {
+                        continue;
+                    }
+                    const float val = std::clamp(it.value().get<float>(), 0.0F, 1.0F);
+                    if (auto pid = parse_u32(it.key()); pid.has_value()) {
+                        batch.emplace_back(*pid, val);
+                    } else if (auto named_id = resolve_param_id_by_name(*dev_ptr, it.key());
+                               named_id.has_value()) {
+                        batch.emplace_back(*named_id, val);
+                    }
+                }
+            } else if (pjson.is_array()) {
+                for (const auto& item : pjson) {
+                    if (!item.is_object() || !item.contains("normalized_value")) {
+                        continue;
+                    }
+                    const float val = std::clamp(
+                        item.value("normalized_value", 0.0F), 0.0F, 1.0F);
+                    if (item.contains("param_id") && item["param_id"].is_number_unsigned()) {
+                        batch.emplace_back(item["param_id"].get<std::uint32_t>(), val);
+                    } else if (item.contains("param_name") && item["param_name"].is_string()) {
+                        if (auto named_id = resolve_param_id_by_name(
+                                *dev_ptr, item["param_name"].get<std::string>());
+                            named_id.has_value()) {
+                            batch.emplace_back(*named_id, val);
+                        }
+                    }
+                }
+            }
+
+            if (batch.empty()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "No valid parameters in batch"}}, true)).dump();
+            }
+
+            const bool ok = bus_.set_device_params_batch(
+                slot_opt->track_id, slot_opt->slot_index, batch, "MCP Batch Change Device Parameters");
+            if (ok) {
+                for (const auto& [pid, val] : batch) {
+                    if (slot_opt->device != nullptr) {
+                        slot_opt->device->set_param_normalized(pid, val);
+                    }
+                    engine_.submit_command(audio::EngineCommand::make_device_param(
+                        slot_opt->track_id,
+                        static_cast<std::int8_t>(slot_opt->slot_index),
+                        pid,
+                        val));
+                }
+            }
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", ok},
+                {"instance_id", slot_opt->instance_id},
+                {"track_id", slot_opt->track_id},
+                {"slot_index", slot_opt->slot_index},
+                {"updated_count", batch.size()},
+            }, !ok)).dump();
+        }
+
+        if (tool_name == "plugin_load_preset") {
+            auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+            if (!slot_opt.has_value()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Plugin instance or track slot not found"}}, true)).dump();
+            }
+            auto proto = plugins::PluginScanner::global().create_device(slot_opt->plugin_id, false);
+            if (proto == nullptr || proto->preset_count() == 0U) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Plugin does not expose factory presets"}}, true)).dump();
+            }
+
+            std::optional<std::uint32_t> resolved_preset;
+            if (args.contains("preset_index") && args["preset_index"].is_number_unsigned()) {
+                const auto idx = args["preset_index"].get<std::uint32_t>();
+                if (idx < proto->preset_count()) {
+                    resolved_preset = idx;
+                }
+            } else if (args.contains("preset_name") && args["preset_name"].is_string()) {
+                const std::string query = args["preset_name"].get<std::string>();
+                for (std::uint32_t i = 0; i < proto->preset_count(); ++i) {
+                    const char* pname = proto->preset_name(i);
+                    if (equals_case_insensitive(pname, query) ||
+                        make_param_slug(pname) == make_param_slug(query) ||
+                        contains_case_insensitive(pname, query)) {
+                        resolved_preset = i;
+                        break;
+                    }
+                }
+            }
+
+            if (!resolved_preset.has_value() || !proto->load_preset(*resolved_preset)) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Preset index or name not found"}}, true)).dump();
+            }
+
+            const std::uint32_t preset_idx = *resolved_preset;
+            const std::string preset_title = proto->preset_name(preset_idx);
+            std::vector<std::pair<std::uint32_t, float>> batch;
+            batch.reserve(proto->param_count());
+            for (std::uint32_t i = 0; i < proto->param_count(); ++i) {
+                const auto pinfo = proto->param_info(i);
+                batch.emplace_back(pinfo.id, proto->get_param_normalized(pinfo.id));
+            }
+
+            const bool ok = bus_.set_device_params_batch(
+                slot_opt->track_id, slot_opt->slot_index, batch,
+                "Load Preset: " + preset_title);
+            if (ok) {
+                if (slot_opt->device != nullptr) {
+                    (void)slot_opt->device->load_preset(preset_idx);
+                }
+                for (const auto& [pid, val] : batch) {
+                    engine_.submit_command(audio::EngineCommand::make_device_param(
+                        slot_opt->track_id,
+                        static_cast<std::int8_t>(slot_opt->slot_index),
+                        pid,
+                        val));
+                }
+            }
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", ok},
+                {"instance_id", slot_opt->instance_id},
+                {"track_id", slot_opt->track_id},
+                {"slot_index", slot_opt->slot_index},
+                {"plugin_id", slot_opt->plugin_id},
+                {"preset_index", preset_idx},
+                {"preset_name", preset_title},
+                {"parameter_count", batch.size()},
             }, !ok)).dump();
         }
 
@@ -813,6 +1348,87 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"enabled", enabled},
                 {"gain_db", gain_db},
                 {"pre_fader", pre_fader},
+            }, !ok)).dump();
+        }
+
+        if (tool_name == "automation_set_lane") {
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::string target_str = args.value("target", std::string{"gain_db"});
+            const bool enabled = args.value("enabled", true);
+
+            auto target_kind = core::AutomationTargetKind::StripGain;
+            int slot_index = -1;
+            std::uint32_t param_id = 0U;
+
+            if (target_str == "pan") {
+                target_kind = core::AutomationTargetKind::StripPan;
+            } else if (target_str == "device_param") {
+                target_kind = core::AutomationTargetKind::DeviceParam;
+                slot_index = args.value("slot_index", -1);
+                if (args.contains("slot_role") && args["slot_role"].is_string()) {
+                    const std::string role = args["slot_role"].get<std::string>();
+                    if (role == "instrument") {
+                        slot_index = -1;
+                    } else if (slot_index < 0) {
+                        slot_index = 0;
+                    }
+                }
+                if (args.contains("param_id") && args["param_id"].is_number_unsigned()) {
+                    param_id = args["param_id"].get<std::uint32_t>();
+                } else if (args.contains("param_name") && args["param_name"].is_string()) {
+                    auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+                    if (slot_opt.has_value()) {
+                        if (const audio::AudioDevice* dev_ptr = ensure_slot_device(*slot_opt);
+                            dev_ptr != nullptr) {
+                            if (const auto pid = resolve_param_id_by_name(
+                                    *dev_ptr, args["param_name"].get<std::string>());
+                                pid.has_value()) {
+                                param_id = *pid;
+                            } else {
+                                return make_jsonrpc_result(
+                                    id, make_tool_response(
+                                            {{"error", "Unknown device param_name for automation"}},
+                                            true))
+                                    .dump();
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::vector<std::pair<double, float>> pts;
+            if (args.contains("points") && args["points"].is_array()) {
+                for (const auto& item : args["points"]) {
+                    if (!item.is_object()) {
+                        continue;
+                    }
+                    const double beat = std::max(0.0, item.value("beat", 0.0));
+                    const float val = std::clamp(item.value("value", 0.5F), 0.0F, 1.0F);
+                    pts.emplace_back(beat, val);
+                }
+            }
+
+            const std::uint32_t lane_id = bus_.set_automation_lane_points(
+                track_id, target_kind, slot_index, param_id, pts, enabled);
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", lane_id != 0U},
+                {"track_id", track_id},
+                {"lane_id", lane_id},
+                {"target", target_str},
+                {"slot_index", slot_index},
+                {"param_id", param_id},
+                {"point_count", pts.size()},
+            }, lane_id == 0U)).dump();
+        }
+
+        if (tool_name == "automation_clear_lane") {
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::uint32_t lane_id  = args.value("lane_id", 0U);
+            const bool ok = bus_.remove_automation_lane(track_id, lane_id);
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", ok},
+                {"track_id", track_id},
+                {"lane_id", lane_id},
             }, !ok)).dump();
         }
 

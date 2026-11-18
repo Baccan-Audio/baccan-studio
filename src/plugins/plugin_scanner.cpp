@@ -511,6 +511,15 @@ std::vector<std::filesystem::path> PluginScanner::default_search_paths() {
 
     split_colon_paths(std::getenv("CLAP_PATH"), paths);
     split_colon_paths(std::getenv("VST3_PATH"), paths);
+
+    std::error_code ec;
+    const auto self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !self_exe.empty()) {
+        const auto local_plugins = self_exe.parent_path() / "plugins";
+        if (std::filesystem::exists(local_plugins, ec)) {
+            paths.push_back(local_plugins);
+        }
+    }
     return paths;
 }
 
@@ -524,8 +533,8 @@ void PluginScanner::populate_builtins_locked() {
         PluginDescriptor d{};
         d.id            = id;
         d.name          = name;
-        d.vendor        = "Baccan Studio";
-        d.version       = "0.1.0";
+        d.vendor        = "Baccan Audio";
+        d.version       = "0.1.5";
         d.format        = PluginFormat::Builtin;
         d.is_instrument = is_inst;
         d.is_effect     = is_fx;
@@ -534,9 +543,15 @@ void PluginScanner::populate_builtins_locked() {
         descriptors_.push_back(std::move(d));
     };
 
-    add_builtin("builtin.basic_synth", "BasicSynth", true, false);
-    add_builtin("builtin.delay", "Stereo Delay", false, true);
-    add_builtin("builtin.reverb", "Algorithmic Reverb", false, true);
+    add_builtin("builtin.basic_synth", "Baccan Multi-Wave Synth", true, false);
+    add_builtin("baccan.synth", "Baccan Multi-Wave Synth", true, false);
+    add_builtin("builtin.delay", "Baccan Delay Pro", false, true);
+    add_builtin("baccan.delay", "Baccan Delay Pro", false, true);
+    add_builtin("builtin.reverb", "Baccan Reverb Pro", false, true);
+    add_builtin("baccan.reverb", "Baccan Reverb Pro", false, true);
+    add_builtin("baccan.chorus", "Baccan Stereo Chorus", false, true);
+    add_builtin("baccan.eq3", "Baccan 3-Band EQ & Drive", false, true);
+    add_builtin("baccan.compressor", "Baccan Bus Compressor", false, true);
 }
 
 std::vector<PluginDescriptor> PluginScanner::scan_binary_out_of_process(

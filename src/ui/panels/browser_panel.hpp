@@ -1,0 +1,77 @@
+#pragma once
+
+#include "audio/audio_engine.hpp"
+#include "core/command_bus.hpp"
+#include "ui/panel.hpp"
+
+#include <imgui.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace baccan::ui {
+
+/// Integrated Browser Panel for Samples (WAV), Plugins (Built-in/CLAP/VST3), and
+/// First-Party Presets (M7).
+class BrowserPanel final : public Panel {
+public:
+    static constexpr std::size_t kMaxSamples = 256;
+
+    BrowserPanel(audio::AudioEngine& engine, core::CommandBus& command_bus);
+    ~BrowserPanel() override = default;
+
+    [[nodiscard]] const char* id() const override { return "browser"; }
+    [[nodiscard]] const char* title() const override { return "Browser"; }
+    [[nodiscard]] ImVec2 default_detached_size() const override { return {320.0F, 560.0F}; }
+
+    void draw_toolbar() override;
+    void draw() override;
+
+private:
+    struct SampleEntry {
+        std::filesystem::path path;
+        std::string filename;
+        std::string path_str;
+        std::string folder_hint;
+    };
+
+    struct PresetEntry {
+        std::string plugin_id;
+        std::string plugin_name;
+        bool is_instrument = false;
+        std::uint32_t preset_index = 0;
+        std::string preset_name;
+    };
+
+    void scan_samples();
+    void cache_presets();
+
+    void draw_samples_tab();
+    void draw_plugins_tab();
+    void draw_presets_tab();
+
+    void add_sample_as_clip(const SampleEntry& entry) const;
+    void load_plugin_on_target_track(const std::string& plugin_id, bool is_instrument,
+                                     bool is_effect, const std::string& plugin_name) const;
+    void apply_preset(const PresetEntry& entry) const;
+
+    audio::AudioEngine& engine_;
+    core::CommandBus& bus_;
+
+    std::array<char, 128> search_buf_{};
+    bool samples_scanned_ = false;
+    bool presets_cached_ = false;
+    std::optional<std::size_t> selected_sample_idx_;
+    std::optional<std::size_t> selected_plugin_idx_;
+    std::optional<std::size_t> selected_preset_idx_;
+
+    std::vector<SampleEntry> samples_;
+    std::vector<PresetEntry> presets_;
+};
+
+} // namespace baccan::ui

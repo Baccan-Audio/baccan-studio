@@ -7,6 +7,57 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.2.0-alpha.3] - 2026-11-19
+
+### Added
+
+- **M8 — Live Audio Recording (PipeWire/JACK Inputs + Arm/Rec):**
+  - Stereo JACK input ports (`in_L`, `in_R`) in `AudioEngine` auto-connected to physical PipeWire/JACK capture ports, feeding a lock-free `SpscQueue<StereoFrame, 65536>` capture ring buffer with 0 RT allocations.
+  - Background capture collector thread (`begin_recording_capture`, `stop_recording_capture`) assembling recorded takes into `AudioClipBuffer` and exporting 16-bit PCM stereo WAV files to `~/.config/baccan-studio/recordings/`.
+  - Undoable `TrackModel::armed` flag (`CommandBus::set_track_armed`, `.baccan.json` persistence), red **Arm (`R`)** button on Audio tracks in `TimelineView`, live `"REC..."` clip overlay with peak meter, and global **Rec** / **Stop** take commit in `TransportBar`.
+  - Automated RT capture & undoable WAV clip test in `tests/audio/test_audio_engine_rt.cpp` (44/44 Catch2 tests passing across GCC Debug/Release and Clang 21).
+
+## [0.2.0-alpha.2] - 2026-11-19
+
+### Added
+
+- **M7 — Integrated Browser Panel & Real-Time Sample Audition:**
+  - Lock-free real-time sample audition voice in `AudioEngine` (`start_audition`, `stop_audition`, `is_auditioning`, `mix_audition_rt`) with linear-interpolation resampling and off-RT `Graveyard` buffer retirement (0 RT heap allocations).
+  - Dockable and detachable `BrowserPanel` (`src/ui/panels/browser_panel.*`) docked in the left sidebar by default with instant text search, *Refresh*, *Stop* audition button, and 3 tabs: **Samples** (recursive WAV discovery, click to audition, double-click/drag to Timeline), **Plugins** (first-party + scanned CLAP/VST3, double-click/drag to load), and **Presets** (all first-party factory presets, double-click to apply atomically via `CommandBus::set_device_params_batch`).
+  - Drag & drop target on `TimelineView` accepting `"BACCAN_WAV_PATH"` (creates an undoable Audio Clip at the snapped beat) and `"BACCAN_PLUGIN_ID"` (loads Instrument/FX onto the target track via `CommandBus`).
+  - Automated RT safety test in `tests/audio/test_audio_engine_rt.cpp` (43/43 Catch2 tests passing across GCC Debug/Release and Clang 21).
+
+## [0.2.0-alpha.1] - 2026-11-18
+
+### Added
+
+- **M6 — Automation Lanes:**
+  - `AutomationTargetKind`, `AutomationPoint`, `AutomationLane`, and `evaluate_automation_lane()` in `ProjectModel` (`src/core/project_model.*`) with lossless `.baccan.json` serialization/deserialization for all Source and Aux tracks (`src/core/project_io.cpp`).
+  - Undoable `CommandBus` automation API (`create_automation_lane`, `remove_automation_lane`, `set_automation_lane_enabled`, `add_automation_point`, `move_automation_point` with drag coalescing, `delete_automation_point`, and atomic `set_automation_lane_points`).
+  - Real-time, zero-allocation automation curve evaluation in `AudioGraph::schedule_segment_rt()` via pre-compiled `ScheduledAutomationLane` entries inside immutable `GraphPlan`s, modulating Track Volume, Pan, and any Instrument/FX plugin parameter during both live playback and offline WAV export.
+  - Interactive Automation Lanes on `TimelineView` (`src/ui/panels/timeline_view.*`): per-track `A` expand/collapse toggle next to `M`/`S`, target switcher (`Volume`, `Pan`, Instrument/FX params), `On`/`Off` lane bypass, piecewise-linear curve rendering, click to add point, drag to move, and right-click to delete.
+  - MCP & CLI automation control: `automation_lanes` exposed in `baccan://tracks/{track_id}`, new MCP tools `automation_set_lane` (with parameter slug/name resolution) and `automation_clear_lane`, plus `set-automation` / `clear-automation` subcommands in `tools/baccan_ctl.py`.
+  - Unit & integration tests in `tests/audio/test_automation_m6.cpp` (42/42 Catch2 tests passing across GCC Debug/Release and Clang 21).
+
+## [0.1.5-alpha] - 2026-11-18
+
+### Added
+
+- **M5.5 — First-Party Multi-Wave Synth (`baccan-synth`), FX Suite (`baccan-fx`) & Mandatory AI/MCP + CLI Control:**
+  - **Baccan Multi-Wave Synth** (`plugins/baccan-synth`, `baccan.synth` / `builtin.basic_synth` & standalone `baccan-synth.clap`): upgraded 27-parameter 16-voice polyphonic synthesizer featuring Dual PolyBLEP Oscillators (Osc 1 + Osc 2 with independent waveform, octave, fine detune, mix, and Pulse-Width Modulation), 1–7 voice stereo Unison / SuperSaw stack with detune and stereo pan spread, `-1 oct` Sub Oscillator, White Noise generator, Multi-Mode Stereo Cytomic SVF Filter (Low-Pass, High-Pass, Band-Pass, Notch) with pre-filter saturation Drive, LFO (modulating Filter Cutoff and Pitch/PWM), Portamento Glide, and 8 factory presets (*Init Classic Saw*, *Wide SuperSaw Lead*, *Warm Analog Pad*, *Reese Sub Bass*, *Pluck Arp*, *80s Synth Brass*, *PWM Hollow Strings*, *Crystal Bell Keys*).
+  - **Baccan FX Suite** (`plugins/baccan-fx`, built-in & standalone multi-plugin `baccan-fx.clap`):
+    - **Baccan Reverb Pro** (`baccan.reverb` / `builtin.reverb`): 7 parameters (Room Size, Damping, Width, Mix, Pre-Delay up to 250 ms, Low-Cut, High-Cut) + 5 factory presets.
+    - **Baccan Delay Pro** (`baccan.delay` / `builtin.delay`): 7 parameters (Time, Feedback, High-Cut, Mix, Low-Cut, Ping-Pong cross-feedback, Tape Wow/Flutter Modulation) + 5 factory presets.
+    - **Baccan Stereo Chorus** (`baccan.chorus`): quadrature LFO stereo modulated chorus & ensemble widener (6 parameters + 4 factory presets).
+    - **Baccan 3-Band EQ & Drive** (`baccan.eq3`): Low Shelf (100 Hz), parametric Mid Bell (150–6000 Hz), High Shelf (6000 Hz), soft-clip Drive, and Output Trim (7 parameters + 4 factory presets).
+    - **Baccan Bus Compressor & Limiter** (`baccan.compressor`): feed-forward stereo-linked dynamics processor with Threshold, Ratio, Attack, Release, Soft Knee, Makeup Gain, and Parallel Mix (7 parameters + 4 factory presets).
+  - **Mandatory First-Party AI / MCP & CLI Control Standard** (codified as Invariant #7 in `AGENTS.md`):
+    - New MCP resource `baccan://plugins/catalog` returning complete parameter schemas (`id`, `name`, `slug`, `group`, `unit`, `default_normalized`, `default_display`) and `presets` lists for all first-party and scanned plugins.
+    - Enhanced `plugin_set_param` supporting parameter lookup by human name or snake_case `slug` (e.g. `"unison_voices"`, `"cutoff"`, `"Stereo Width"`) and targeting by `instance_id` or `track_id` + `slot_role`/`slot_index`.
+    - New MCP tools `plugin_set_params_batch` and `plugin_load_preset` backed by `CommandBus::set_device_params_batch` for single-step atomic Undo/Redo.
+    - New CLI utility `tools/baccan_ctl.py` (`catalog`, `status`, `params`, `load-plugin`, `set-param`, `set-batch`, `load-preset`, `undo`, `redo`).
+    - Factory Preset combo selector and grouped parameter section headers (`OSC 1`, `OSC 2`, `UNISON & SUB`, `FILTER`, `AMP ENV`, `MOD & GLIDE`, `MASTER`) in `DevicePanel`.
+
 ## [0.1.0-alpha] - 2026-11-18
 
 ### Added

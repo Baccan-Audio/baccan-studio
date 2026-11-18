@@ -296,6 +296,36 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         }
     }
 
+    // 5. Compile per-track automation lanes (Sources and Aux tracks)
+    staged_automation_lanes_.clear();
+    for (const core::TrackModel& tm : project.tracks) {
+        if (tm.automation_lanes.empty()) {
+            continue;
+        }
+        ChannelStrip* strip = find_strip(tm.track_id);
+        if (strip == nullptr) {
+            continue;
+        }
+        for (const core::AutomationLane& lane : tm.automation_lanes) {
+            if (!lane.enabled || lane.points.empty()) {
+                continue;
+            }
+            ScheduledAutomationLane sl;
+            sl.strip = strip;
+            sl.target_kind = lane.target_kind;
+            sl.slot_index = lane.slot_index;
+            sl.param_id = lane.param_id;
+            sl.points.reserve(lane.points.size());
+            for (const core::AutomationPoint& pt : lane.points) {
+                sl.points.push_back(ScheduledAutomationPoint{pt.beat, pt.value});
+            }
+            std::ranges::sort(sl.points,
+                              [](const ScheduledAutomationPoint& a,
+                                 const ScheduledAutomationPoint& b) { return a.beat < b.beat; });
+            staged_automation_lanes_.push_back(std::move(sl));
+        }
+    }
+
     publish_plan();
 }
 
@@ -549,6 +579,7 @@ GraphPlan* AudioGraph::compile_plan() {
     }
 
     plan->schedules = staged_schedules_;
+    plan->automation_lanes = staged_automation_lanes_;
     plan->retire_on_activate = std::move(pending_retire_);
     pending_retire_.clear();
     return plan;
@@ -764,6 +795,48 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
                                  frac * (ac.buffer->samples_r[idx1] - ac.buffer->samples_r[idx0]);
                 sched.strip->add_input_sample(frame_offset + f, sl, sr);
             }
+        }
+    }
+
+    // 3. Evaluate pre-compiled Automation Lanes at segment midpoint (0 RT allocations)
+    const double eval_beat = 0.5 * (beat_start + beat_end);
+    for (const ScheduledAutomationLane& lane : active_plan_->automation_lanes) {
+        if (lane.strip == nullptr || lane.points.empty()) {
+            continue;
+        }
+        float val = lane.points.back().value;
+        if (eval_beat <= lane.points.front().beat) {
+            val = lane.points.front().value;
+        } else if (eval_beat < lane.points.back().beat) {
+            for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+                const ScheduledAutomationPoint& p0 = lane.points[i];
+                const ScheduledAutomationPoint& p1 = lane.points[i + 1];
+                if (eval_beat >= p0.beat && eval_beat <= p1.beat) {
+                    const double span = p1.beat - p0.beat;
+                    if (span <= 1e-9) {
+                        val = p1.value;
+                    } else {
+                        const auto t = static_cast<float>((eval_beat - p0.beat) / span);
+                        val = p0.value + t * (p1.value - p0.value);
+                    }
+                    break;
+                }
+            }
+        }
+        val = std::clamp(val, 0.0F, 1.0F);
+
+        switch (lane.target_kind) {
+        case core::AutomationTargetKind::StripGain:
+            lane.strip->set_gain_db(core::automation_norm_to_gain_db(val));
+            break;
+        case core::AutomationTargetKind::StripPan:
+            lane.strip->set_pan(core::automation_norm_to_pan(val));
+            break;
+        case core::AutomationTargetKind::DeviceParam:
+            if (AudioDevice* dev = lane.strip->device_at_slot(lane.slot_index); dev != nullptr) {
+                dev->set_param_normalized(lane.param_id, val);
+            }
+            break;
         }
     }
 }

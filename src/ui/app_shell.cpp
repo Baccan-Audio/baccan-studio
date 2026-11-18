@@ -13,6 +13,7 @@
 #include "plugins/plugin_event_loop.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "ui/panel_host.hpp"
+#include "ui/panels/browser_panel.hpp"
 #include "ui/panels/device_panel.hpp"
 #include "ui/panels/mixer_view.hpp"
 #include "ui/panels/piano_roll_view.hpp"
@@ -463,9 +464,12 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     ImGuiID top = 0;
     ImGuiID rest = 0;
     ImGui::DockBuilderSplitNode(dockspace_id, ImGuiDir_Up, 0.09F, &top, &rest);
+    ImGuiID left_browser = 0;
+    ImGuiID main_area = 0;
+    ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.18F, &left_browser, &main_area);
     ImGuiID bottom = 0;
     ImGuiID center = 0;
-    ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.44F, &bottom, &center);
+    ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Down, 0.44F, &bottom, &center);
     ImGuiID center_left = 0;
     ImGuiID center_right = 0;
     ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.56F, &center_left, &center_right);
@@ -478,12 +482,14 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     }
 
     const TransportBar dummy_tp{audio_engine, command_bus};
+    const BrowserPanel dummy_br{audio_engine, command_bus};
     PianoRollView dummy_pr{audio_engine, command_bus};
     const TimelineView dummy_tl{audio_engine, command_bus, dummy_pr};
     DevicePanel dummy_dp{audio_engine, command_bus};
     const MixerView dummy_mx{audio_engine, command_bus, dummy_dp};
 
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tp).c_str(), top);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), left_browser);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tl).c_str(), center_left);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_pr).c_str(), center_right);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_mx).c_str(), bottom_left);
@@ -811,6 +817,7 @@ int AppShell::run() {
     s.device_panel = dev_panel.get();
 
     s.panels.add(std::make_unique<TransportBar>(s.audio_engine, s.command_bus));
+    s.panels.add(std::make_unique<BrowserPanel>(s.audio_engine, s.command_bus));
     s.panels.add(std::make_unique<TimelineView>(s.audio_engine, s.command_bus, *s.piano_roll));
     s.panels.add(std::move(pr_panel));
     s.panels.add(std::make_unique<MixerView>(s.audio_engine, s.command_bus, *s.device_panel));

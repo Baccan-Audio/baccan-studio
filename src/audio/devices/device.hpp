@@ -15,12 +15,13 @@ enum class DeviceKind : std::uint8_t {
     AudioEffect,
 };
 
-/// Metadata for a single device parameter (SPEC DV-2).
+/// Metadata for a single device parameter (SPEC DV-2, AI-5).
 struct ParamInfo {
     std::uint32_t id = 0;
     const char* name = "";
     const char* unit = "";
     float default_normalized = 0.0F;
+    const char* group = "General";
 };
 
 /// Real-time note event passed to instruments during `process()` (SPEC §7).
@@ -124,6 +125,13 @@ public:
     virtual void format_param(std::uint32_t param_id, float normalized, char* buf,
                               std::size_t buf_size) const noexcept = 0;
 
+    // ---- Factory Presets (First-Party Plugin Contract for UI, MCP & CLI) ----------------------
+    [[nodiscard]] virtual std::uint32_t preset_count() const noexcept { return 0; }
+    [[nodiscard]] virtual const char* preset_name(std::uint32_t /*index*/) const noexcept {
+        return "";
+    }
+    virtual bool load_preset(std::uint32_t /*index*/) noexcept { return false; }
+
     // ---- Optional External Plugin State & X11 GUI Hooks (M4, SPEC §9, §12 PS-4) ---------------
     [[nodiscard]] virtual bool has_state_stream() const noexcept { return false; }
     [[nodiscard]] virtual std::size_t save_state_to_buffer(std::uint8_t* /*dst*/,
@@ -145,8 +153,9 @@ public:
     virtual void resize_gui(std::uint32_t /*width*/, std::uint32_t /*height*/) noexcept {}
 };
 
-/// Non-RT factory for built-in devices (`"builtin.basic_synth"`, `"builtin.delay"`,
-/// `"builtin.reverb"`). When `is_on_aux` is true, effects default to 100 % wet (SPEC §7.2).
+/// Non-RT factory for first-party Baccan devices (`"builtin.basic_synth"`, `"baccan.synth"`,
+/// `"builtin.delay"`, `"baccan.delay"`, `"builtin.reverb"`, `"baccan.reverb"`, `"baccan.chorus"`,
+/// `"baccan.eq3"`, `"baccan.compressor"`). When `is_on_aux` is true, effects default to 100 % wet.
 std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id,
                                                    bool is_on_aux = false);
 

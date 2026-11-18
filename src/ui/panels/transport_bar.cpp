@@ -1,8 +1,14 @@
 #include "ui/panels/transport_bar.hpp"
 
+#include "core/paths.hpp"
+#include "core/wav_io.hpp"
 #include "ui/theme.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <string>
 
 namespace baccan::ui {
 
@@ -18,6 +24,34 @@ bool toggle_button(const char* label, bool active, ImU32 active_color) {
         ImGui::PopStyleColor(2);
     }
     return pressed;
+}
+
+void commit_recorded_take(audio::AudioEngine& engine, core::CommandBus& bus) {
+    auto take = engine.stop_recording_capture();
+    if (!take.has_value() || take->buffer == nullptr || take->buffer->frame_count() == 0) {
+        return;
+    }
+
+    const std::filesystem::path rec_dir = core::config_dir() / "recordings";
+    std::error_code ec;
+    std::filesystem::create_directories(rec_dir, ec);
+
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::filesystem::path wav_path = rec_dir / ("rec_" + std::to_string(now_ms) + ".wav");
+
+    const std::size_t frames = take->buffer->frame_count();
+    const std::uint32_t sample_rate =
+        take->buffer->sample_rate > 0 ? take->buffer->sample_rate : 48000U;
+    (void)core::write_wav_file(wav_path, take->buffer->samples_l.data(),
+                               take->buffer->samples_r.data(), frames, sample_rate);
+
+    const double dur_sec =
+        static_cast<double>(frames) / std::max(1.0, static_cast<double>(sample_rate));
+    const double dur_beats = std::max(0.25, dur_sec * (bus.model().transport.bpm / 60.0));
+    (void)bus.create_audio_clip(take->track_id, wav_path.stem().string(), take->start_beat,
+                                dur_beats, wav_path.string(), take->buffer);
 }
 
 } // namespace
@@ -38,10 +72,43 @@ void TransportBar::draw_toolbar() {
     ImGui::SameLine();
     if (ImGui::Button("Stop", ImVec2(ImGui::GetFrameHeight() * 2.4F, 0.0F))) {
         engine_.submit_command(audio::EngineCommand::make_stop());
+        if (engine_.is_capturing_audio()) {
+            commit_recorded_take(engine_, bus_);
+        }
     }
     ImGui::SameLine();
     if (toggle_button("Rec", recording, IM_COL32(170, 40, 40, 255))) {
-        engine_.submit_command(audio::EngineCommand::make_recording(!recording));
+        if (!recording) {
+            std::uint32_t tid = 0;
+            const auto& tracks = bus_.model().tracks;
+            for (const core::TrackModel& trk : tracks) {
+                if (trk.kind == core::TrackCategory::Audio && trk.armed) {
+                    tid = trk.track_id;
+                    break;
+                }
+            }
+            if (tid == 0) {
+                for (const core::TrackModel& trk : tracks) {
+                    if (trk.kind == core::TrackCategory::Audio) {
+                        tid = trk.track_id;
+                        break;
+                    }
+                }
+            }
+            if (tid == 0) {
+                tid = bus_.create_track(core::TrackCategory::Audio, "Rec Audio", 0xD45555FF);
+                if (tid != 0) {
+                    (void)bus_.set_track_armed(tid, true);
+                }
+            }
+            if (tid != 0) {
+                (void)engine_.begin_recording_capture(tid, tp.beat_position());
+            }
+            engine_.submit_command(audio::EngineCommand::make_recording(true));
+        } else {
+            engine_.submit_command(audio::EngineCommand::make_recording(false));
+            commit_recorded_take(engine_, bus_);
+        }
     }
 
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.5F);

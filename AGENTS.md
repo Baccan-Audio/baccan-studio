@@ -18,6 +18,7 @@ The rules here are **binding**.
 4. **1:1 routing** — every Source Track has exactly one Channel Strip; Aux tracks receive only via Sends; the graph rejects cycles.
 5. **Stable C ABI** for `baccan_extension_api.h`: never break compatibility without bumping `BACCAN_EXT_API_VERSION`.
 6. **Clean build**: `-Wall -Wextra -Werror` on project targets (not on third-party dependencies).
+7. **Mandatory AI / MCP & CLI Control for First-Party Plugins** — every first-party Baccan Audio plugin (present and future, in `plugins/baccan-synth`, `plugins/baccan-fx`, or new submodule repos) MUST expose 100 % self-describing parameters (`id`, `name`, `slug`, `group`, `unit`, `default_normalized`, formatted value) and factory presets (`preset_count()`, `preset_name()`, `load_preset()`), and MUST be inspectable (`baccan://plugins/catalog`, `baccan://plugins/{instance_id}/parameters`) and autonomously controllable by numeric ID or human/slug name (`plugin_set_param`, `plugin_set_params_batch`, `plugin_load_preset`) via the MCP Server and CLI (`tools/baccan_ctl.py`) with all mutations routed through `CommandBus` (undoable/redoable).
 
 ## References
 

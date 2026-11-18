@@ -81,6 +81,59 @@ const ClipModel* ProjectModel::find_clip(std::uint32_t track_id,
     return nullptr;
 }
 
+float evaluate_automation_lane(const AutomationLane& lane, double beat) noexcept {
+    if (lane.points.empty()) {
+        return 0.5F;
+    }
+    if (beat <= lane.points.front().beat) {
+        return std::clamp(lane.points.front().value, 0.0F, 1.0F);
+    }
+    if (beat >= lane.points.back().beat) {
+        return std::clamp(lane.points.back().value, 0.0F, 1.0F);
+    }
+    for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+        const AutomationPoint& p0 = lane.points[i];
+        const AutomationPoint& p1 = lane.points[i + 1];
+        if (beat >= p0.beat && beat <= p1.beat) {
+            const double span = p1.beat - p0.beat;
+            if (span <= 1e-9) {
+                return std::clamp(p1.value, 0.0F, 1.0F);
+            }
+            const auto t = static_cast<float>((beat - p0.beat) / span);
+            return std::clamp(p0.value + t * (p1.value - p0.value), 0.0F, 1.0F);
+        }
+    }
+    return std::clamp(lane.points.back().value, 0.0F, 1.0F);
+}
+
+AutomationLane* ProjectModel::find_automation_lane(std::uint32_t track_id,
+                                                   std::uint32_t lane_id) noexcept {
+    TrackModel* track = find_track(track_id);
+    if (track == nullptr) {
+        return nullptr;
+    }
+    for (AutomationLane& lane : track->automation_lanes) {
+        if (lane.lane_id == lane_id) {
+            return &lane;
+        }
+    }
+    return nullptr;
+}
+
+const AutomationLane* ProjectModel::find_automation_lane(std::uint32_t track_id,
+                                                         std::uint32_t lane_id) const noexcept {
+    const TrackModel* track = find_track(track_id);
+    if (track == nullptr) {
+        return nullptr;
+    }
+    for (const AutomationLane& lane : track->automation_lanes) {
+        if (lane.lane_id == lane_id) {
+            return &lane;
+        }
+    }
+    return nullptr;
+}
+
 bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
     if (format_version != other.format_version || title != other.title ||
         !doubles_close(transport.bpm, other.transport.bpm) ||
@@ -102,7 +155,8 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
             a.color_rgba != b.color_rgba || !floats_close(a.strip.gain_db, b.strip.gain_db) ||
             !floats_close(a.strip.pan, b.strip.pan) || a.strip.mute != b.strip.mute ||
             a.strip.solo != b.strip.solo || a.instrument.has_value() != b.instrument.has_value() ||
-            a.sends.size() != b.sends.size() || a.clips.size() != b.clips.size()) {
+            a.sends.size() != b.sends.size() || a.clips.size() != b.clips.size() ||
+            a.automation_lanes.size() != b.automation_lanes.size()) {
             return false;
         }
         if (a.instrument.has_value()) {
@@ -128,6 +182,22 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
         for (std::size_t c = 0; c < a.clips.size(); ++c) {
             if (!(a.clips[c] == b.clips[c])) {
                 return false;
+            }
+        }
+        for (std::size_t l = 0; l < a.automation_lanes.size(); ++l) {
+            const AutomationLane& la = a.automation_lanes[l];
+            const AutomationLane& lb = b.automation_lanes[l];
+            if (la.lane_id != lb.lane_id || la.target_kind != lb.target_kind ||
+                la.slot_index != lb.slot_index || la.param_id != lb.param_id ||
+                la.enabled != lb.enabled || la.points.size() != lb.points.size()) {
+                return false;
+            }
+            for (std::size_t k = 0; k < la.points.size(); ++k) {
+                if (la.points[k].point_id != lb.points[k].point_id ||
+                    !doubles_close(la.points[k].beat, lb.points[k].beat) ||
+                    !floats_close(la.points[k].value, lb.points[k].value)) {
+                    return false;
+                }
             }
         }
     }

@@ -103,6 +103,58 @@ struct StripModel {
     bool operator==(const StripModel&) const = default;
 };
 
+/// Target parameter kind for a track Automation Lane (M6).
+enum class AutomationTargetKind : std::uint8_t {
+    StripGain = 0,   ///< Normalized [0, 1] mapped to [-60.0 dB, +6.0 dB]
+    StripPan = 1,    ///< Normalized [0, 1] mapped to [-1.0 L, +1.0 R]
+    DeviceParam = 2, ///< Normalized [0, 1] plugin parameter (`slot_index` -1..3, `param_id`)
+};
+
+/// Single breakpoint on an Automation Lane (M6).
+struct AutomationPoint {
+    std::uint32_t point_id = 0;
+    double beat = 0.0;
+    float value = 0.5F; ///< Normalized [0.0, 1.0]
+
+    bool operator==(const AutomationPoint&) const = default;
+};
+
+/// Piecewise-linear automation curve attached to a track (M6).
+struct AutomationLane {
+    std::uint32_t lane_id = 0;
+    AutomationTargetKind target_kind = AutomationTargetKind::StripGain;
+    int slot_index = -1;        ///< -1 = Instrument, 0..3 = FX Insert (used when DeviceParam)
+    std::uint32_t param_id = 0; ///< Parameter ID (used when DeviceParam)
+    bool enabled = true;
+    bool expanded = false;
+    std::vector<AutomationPoint> points; ///< Sorted by `beat` ascending
+
+    bool operator==(const AutomationLane&) const = default;
+};
+
+/// Evaluates an AutomationLane at `beat` via piecewise-linear interpolation (0 allocations).
+[[nodiscard]] float evaluate_automation_lane(const AutomationLane& lane, double beat) noexcept;
+
+/// Converts normalized [0, 1] automation value to strip gain in dB [-60.0, +6.0].
+[[nodiscard]] constexpr float automation_norm_to_gain_db(float norm) noexcept {
+    return -60.0F + norm * 66.0F;
+}
+
+/// Converts strip gain in dB [-60.0, +6.0] to normalized [0, 1] automation value.
+[[nodiscard]] constexpr float gain_db_to_automation_norm(float gain_db) noexcept {
+    return (gain_db + 60.0F) / 66.0F;
+}
+
+/// Converts normalized [0, 1] automation value to stereo pan [-1.0, +1.0].
+[[nodiscard]] constexpr float automation_norm_to_pan(float norm) noexcept {
+    return -1.0F + norm * 2.0F;
+}
+
+/// Converts stereo pan [-1.0, +1.0] to normalized [0, 1] automation value.
+[[nodiscard]] constexpr float pan_to_automation_norm(float pan) noexcept {
+    return (pan + 1.0F) * 0.5F;
+}
+
 /// Source (`Instrument`, `Audio`) or `Aux` track in the project (SPEC §6.1, RO-1..RO-4).
 struct TrackModel {
     static constexpr std::size_t kMaxInserts = 4;
@@ -111,11 +163,13 @@ struct TrackModel {
     TrackCategory kind = TrackCategory::Instrument;
     std::string name = "Track";
     std::uint32_t color_rgba = 0xD49B3DFF;
+    bool armed = false;
     StripModel strip;
     std::optional<DeviceInstanceModel> instrument;
     std::array<std::optional<DeviceInstanceModel>, kMaxInserts> inserts{};
     std::vector<SendModel> sends;
     std::vector<ClipModel> clips;
+    std::vector<AutomationLane> automation_lanes;
 
     bool operator==(const TrackModel&) const = default;
 };
@@ -144,6 +198,8 @@ struct ProjectModel {
     std::uint32_t next_clip_id = 1;
     std::uint32_t next_note_id = 1;
     std::uint32_t next_instance_id = 1;
+    std::uint32_t next_lane_id = 1;
+    std::uint32_t next_point_id = 1;
 
     [[nodiscard]] TrackModel* find_track(std::uint32_t track_id) noexcept;
     [[nodiscard]] const TrackModel* find_track(std::uint32_t track_id) const noexcept;
@@ -151,6 +207,11 @@ struct ProjectModel {
     [[nodiscard]] ClipModel* find_clip(std::uint32_t track_id, std::uint32_t clip_id) noexcept;
     [[nodiscard]] const ClipModel* find_clip(std::uint32_t track_id,
                                              std::uint32_t clip_id) const noexcept;
+
+    [[nodiscard]] AutomationLane* find_automation_lane(std::uint32_t track_id,
+                                                       std::uint32_t lane_id) noexcept;
+    [[nodiscard]] const AutomationLane* find_automation_lane(std::uint32_t track_id,
+                                                             std::uint32_t lane_id) const noexcept;
 
     bool operator==(const ProjectModel& other) const noexcept;
 };

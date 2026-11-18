@@ -57,6 +57,7 @@ add_executable(baccan_tests
     audio/test_audio_graph.cpp
     audio/test_audio_engine_rt.cpp
     audio/test_first_playable.cpp
+    audio/test_automation_m6.cpp
     plugins/test_plugins_m4.cpp
     ai/test_mcp_and_extensions_m5.cpp
 )

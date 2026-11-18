@@ -1,11 +1,14 @@
 #include "ui/panels/timeline_view.hpp"
 
+#include "core/wav_io.hpp"
+#include "plugins/plugin_scanner.hpp"
 #include "ui/theme.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <numbers>
 
 namespace baccan::ui {
@@ -14,7 +17,7 @@ namespace {
 
 constexpr float kMinPixelsPerBeat = 4.0F;
 constexpr float kMaxPixelsPerBeat = 256.0F;
-constexpr float kHeaderWidth = 196.0F;
+constexpr float kHeaderWidth = 222.0F;
 constexpr float kLaneHeight = 62.0F;
 
 ImU32 rgba_to_imu32(std::uint32_t rgba, std::uint32_t alpha_override = 0) noexcept {
@@ -193,6 +196,78 @@ void TimelineView::draw() {
     ImGui::InvisibleButton("##timeline_canvas", avail,
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
                                ImGuiButtonFlags_MouseButtonMiddle);
+
+    // Accept Drag & Drop from BrowserPanel (WAV samples & Plugins, M7)
+    if (ImGui::BeginDragDropTarget()) {
+        const double drop_beat = snap_beat(std::max(
+            0.0, static_cast<double>(scroll_beats_) +
+                     static_cast<double>(io.MousePos.x - lane_x0) /
+                         static_cast<double>(pixels_per_beat_)));
+        if (const ImGuiPayload* wav_payload = ImGui::AcceptDragDropPayload("BACCAN_WAV_PATH")) {
+            const std::filesystem::path wav_path(static_cast<const char*>(wav_payload->Data));
+            if (auto buf = core::load_wav_file(wav_path); buf != nullptr && buf->frame_count() > 0) {
+                std::uint32_t target_tid = 0;
+                if (const core::TrackModel* sel = proj.find_track(selected_track_id_);
+                    sel != nullptr && sel->kind == core::TrackCategory::Audio) {
+                    target_tid = sel->track_id;
+                } else {
+                    for (const core::TrackModel& tm : proj.tracks) {
+                        if (tm.kind == core::TrackCategory::Audio) {
+                            target_tid = tm.track_id;
+                            break;
+                        }
+                    }
+                }
+                if (target_tid == 0U) {
+                    target_tid = bus_.create_track(core::TrackCategory::Audio,
+                                                   wav_path.stem().string(), 0x4EA378FF);
+                }
+                if (target_tid != 0U) {
+                    const double dur_sec =
+                        static_cast<double>(buf->frame_count()) /
+                        std::max(1.0, static_cast<double>(buf->sample_rate));
+                    const double dur_beats = std::max(0.25, dur_sec * (proj.transport.bpm / 60.0));
+                    (void)bus_.create_audio_clip(target_tid, wav_path.stem().string(), drop_beat,
+                                                 dur_beats, wav_path.string(), std::move(buf));
+                }
+            }
+        }
+        if (const ImGuiPayload* plug_payload = ImGui::AcceptDragDropPayload("BACCAN_PLUGIN_ID")) {
+            const std::string plugin_id(static_cast<const char*>(plug_payload->Data));
+            if (const auto desc = plugins::PluginScanner::global().find_descriptor(plugin_id);
+                desc.has_value()) {
+                if (desc->is_instrument) {
+                    std::uint32_t tid = selected_track_id_;
+                    const core::TrackModel* sel = proj.find_track(tid);
+                    if (sel == nullptr || sel->kind != core::TrackCategory::Instrument) {
+                        tid = bus_.create_track(core::TrackCategory::Instrument, desc->name,
+                                                0xD49B3DFF, plugin_id);
+                    } else {
+                        (void)bus_.load_device(tid, -1, plugin_id);
+                    }
+                } else if (desc->is_effect) {
+                    std::uint32_t tid = selected_track_id_;
+                    const core::TrackModel* sel = proj.find_track(tid);
+                    if (sel == nullptr && !proj.tracks.empty()) {
+                        sel = &proj.tracks.front();
+                        tid = sel->track_id;
+                    }
+                    if (sel != nullptr) {
+                        int slot = 0;
+                        for (int i = 0; i < static_cast<int>(core::TrackModel::kMaxInserts); ++i) {
+                            if (!sel->inserts[static_cast<std::size_t>(i)].has_value()) {
+                                slot = i;
+                                break;
+                            }
+                        }
+                        (void)bus_.load_device(tid, slot, plugin_id);
+                    }
+                }
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+
     const bool hovered = ImGui::IsItemHovered();
     const bool left_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
     const bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
@@ -285,8 +360,22 @@ void TimelineView::draw() {
     std::uint32_t hovered_clip_id = 0;
     bool hovered_clip_resize = false;
     std::uint32_t hovered_lane_track = 0;
+    std::uint32_t toggle_arm_track = 0;
     std::uint32_t toggle_mute_track = 0;
     std::uint32_t toggle_solo_track = 0;
+    std::uint32_t toggle_auto_track = 0;
+    std::uint32_t cycle_auto_target_track = 0;
+    std::uint32_t toggle_auto_enable_track = 0;
+    std::uint32_t toggle_auto_enable_lane = 0;
+    bool toggle_auto_enable_next = true;
+
+    std::uint32_t hovered_auto_track = 0;
+    std::uint32_t hovered_auto_lane = 0;
+    std::uint32_t hovered_auto_point = 0;
+    float hovered_auto_y0 = 0.0F;
+    float hovered_auto_y1 = 0.0F;
+
+    const float auto_lane_h = 52.0F * scale;
 
     float y_cursor = origin.y + ruler_h;
     for (const core::TrackModel& trk : proj.tracks) {
@@ -294,19 +383,35 @@ void TimelineView::draw() {
         if (y_cursor >= end.y) {
             break;
         }
+        const bool is_audio = (trk.kind == core::TrackCategory::Audio);
         const bool is_aux = (trk.kind == core::TrackCategory::Aux);
         const bool is_sel = (trk.track_id == selected_track_id_);
+        const bool has_auto_data = !trk.automation_lanes.empty();
+        const bool is_auto_open = auto_expanded_.contains(trk.track_id)
+                                      ? auto_expanded_[trk.track_id]
+                                      : false;
 
-        // Mute (M) and Solo (S) button rectangles inside the right side of the track header box
+        // Record Arm (R), Automation (A), Mute (M), and Solo (S) button rectangles inside header
         const float btn_sz = 22.0F * scale;
         const float btn_y = y_cursor + (lane_h - btn_sz) * 0.5F;
         const float s_x0 = lane_x0 - 8.0F * scale - btn_sz;
         const float m_x0 = is_aux ? s_x0 : (s_x0 - 4.0F * scale - btn_sz);
+        const float a_x0 = m_x0 - 4.0F * scale - btn_sz;
+        const float r_x0 = a_x0 - 4.0F * scale - btn_sz;
+        const ImVec2 r_min(r_x0, btn_y);
+        const ImVec2 r_max(r_x0 + btn_sz, btn_y + btn_sz);
+        const ImVec2 a_min(a_x0, btn_y);
+        const ImVec2 a_max(a_x0 + btn_sz, btn_y + btn_sz);
         const ImVec2 m_min(m_x0, btn_y);
         const ImVec2 m_max(m_x0 + btn_sz, btn_y + btn_sz);
         const ImVec2 s_min(s_x0, btn_y);
         const ImVec2 s_max(s_x0 + btn_sz, btn_y + btn_sz);
 
+        const bool r_hov = is_audio && hovered && io.MousePos.x >= r_min.x &&
+                           io.MousePos.x <= r_max.x && io.MousePos.y >= r_min.y &&
+                           io.MousePos.y <= r_max.y;
+        const bool a_hov = hovered && io.MousePos.x >= a_min.x && io.MousePos.x <= a_max.x &&
+                           io.MousePos.y >= a_min.y && io.MousePos.y <= a_max.y;
         const bool m_hov = hovered && io.MousePos.x >= m_min.x && io.MousePos.x <= m_max.x &&
                            io.MousePos.y >= m_min.y && io.MousePos.y <= m_max.y;
         const bool s_hov = !is_aux && hovered && io.MousePos.x >= s_min.x &&
@@ -315,7 +420,11 @@ void TimelineView::draw() {
 
         if (hovered && io.MousePos.y >= y_cursor && io.MousePos.y < y1) {
             if (io.MousePos.x < lane_x0 && left_clicked) {
-                if (m_hov) {
+                if (r_hov) {
+                    toggle_arm_track = trk.track_id;
+                } else if (a_hov) {
+                    toggle_auto_track = trk.track_id;
+                } else if (m_hov) {
                     toggle_mute_track = trk.track_id;
                 } else if (s_hov) {
                     toggle_solo_track = trk.track_id;
@@ -348,6 +457,40 @@ void TimelineView::draw() {
         }
         dl->AddText(ImVec2(origin.x + 12.0F * scale, y_cursor + 30.0F * scale),
                     ImGui::GetColorU32(ImGuiCol_TextDisabled), sub);
+
+        // Render Record Arm (R) toggle button on Audio tracks
+        if (is_audio) {
+            const ImU32 r_bg =
+                trk.armed ? IM_COL32(195, 45, 45, 255)
+                          : (r_hov ? IM_COL32(62, 65, 76, 255) : IM_COL32(42, 44, 52, 255));
+            dl->AddRectFilled(r_min, r_max, r_bg, 3.0F);
+            dl->AddRect(r_min, r_max, IM_COL32(15, 16, 20, 180), 3.0F);
+            const ImVec2 r_ts = ImGui::CalcTextSize("R");
+            dl->AddText(
+                ImVec2(r_min.x + (btn_sz - r_ts.x) * 0.5F, r_min.y + (btn_sz - r_ts.y) * 0.5F),
+                IM_COL32(250, 240, 240, 255), "R");
+            if (r_hov) {
+                ImGui::SetTooltip("Record Arm %s (%s)", trk.name.c_str(),
+                                  trk.armed ? "Armed" : "Disarmed");
+            }
+        }
+
+        // Render Automation (A) toggle button
+        const ImU32 a_bg =
+            is_auto_open
+                ? IM_COL32(68, 130, 196, 255)
+                : (has_auto_data
+                       ? IM_COL32(48, 80, 118, 255)
+                       : (a_hov ? IM_COL32(62, 65, 76, 255) : IM_COL32(42, 44, 52, 255)));
+        dl->AddRectFilled(a_min, a_max, a_bg, 3.0F);
+        dl->AddRect(a_min, a_max, IM_COL32(15, 16, 20, 180), 3.0F);
+        const ImVec2 a_ts = ImGui::CalcTextSize("A");
+        dl->AddText(ImVec2(a_min.x + (btn_sz - a_ts.x) * 0.5F, a_min.y + (btn_sz - a_ts.y) * 0.5F),
+                    IM_COL32(240, 244, 255, 255), "A");
+        if (a_hov) {
+            ImGui::SetTooltip("Automation Lanes for %s (%zu active)", trk.name.c_str(),
+                              trk.automation_lanes.size());
+        }
 
         // Render Mute (M) button
         const ImU32 m_bg = trk.strip.mute
@@ -452,10 +595,248 @@ void TimelineView::draw() {
             }
         }
 
+        // Live audio recording overlay clip (M8)
+        if (engine_.is_capturing_audio() && engine_.capture_target_track_id() == trk.track_id) {
+            const double rec_start = engine_.capture_start_beat();
+            const double rec_end =
+                std::max(rec_start + 0.25, engine_.transport().beat_position());
+            const float rx0 =
+                lane_x0 + (static_cast<float>(rec_start) - scroll_beats_) * pixels_per_beat_;
+            const float rx1 =
+                lane_x0 + (static_cast<float>(rec_end) - scroll_beats_) * pixels_per_beat_;
+            if (rx1 > lane_x0 && rx0 < end.x) {
+                const float draw_x0 = std::max(lane_x0, rx0);
+                const float draw_x1 = std::min(end.x, rx1);
+                const float cy0 = y_cursor + 3.0F * scale;
+                const float cy1 = y1 - 3.0F * scale;
+                const float title_h = 16.0F * scale;
+
+                dl->AddRectFilled(ImVec2(draw_x0, cy0), ImVec2(draw_x1, cy1),
+                                  IM_COL32(210, 45, 45, 90), 4.0F);
+                dl->AddRectFilled(ImVec2(draw_x0, cy0), ImVec2(draw_x1, cy0 + title_h),
+                                  IM_COL32(205, 45, 45, 200), 4.0F);
+                dl->AddRect(ImVec2(draw_x0, cy0), ImVec2(draw_x1, cy1),
+                            IM_COL32(245, 85, 85, 235), 4.0F, 1.5F);
+                dl->AddText(ImVec2(draw_x0 + 5.0F * scale, cy0 + 1.0F * scale),
+                            IM_COL32(255, 245, 245, 255), "REC...");
+
+                const float body_y0 = cy0 + title_h + 3.0F * scale;
+                const float body_y1 = cy1 - 3.0F * scale;
+                if (body_y1 > body_y0 && draw_x1 > draw_x0 + 4.0F * scale) {
+                    const float peak = std::clamp(engine_.capture_live_peak(), 0.0F, 1.0F);
+                    const float bar_max_w = draw_x1 - draw_x0 - 6.0F * scale;
+                    const float bar_w = std::max(2.0F * scale, peak * bar_max_w);
+                    const float bar_h = std::min(8.0F * scale, body_y1 - body_y0);
+                    const float bar_y0 = 0.5F * (body_y0 + body_y1 - bar_h);
+                    dl->AddRectFilled(ImVec2(draw_x0 + 3.0F * scale, bar_y0),
+                                      ImVec2(draw_x0 + 3.0F * scale + bar_w, bar_y0 + bar_h),
+                                      IM_COL32(255, 110, 110, 220), 2.0F);
+                }
+            }
+        }
+
         dl->AddLine(ImVec2(origin.x, y1), ImVec2(end.x, y1), IM_COL32(14, 15, 18, 255));
         y_cursor = y1;
+
+        // Expanded Automation Sub-Lane (M6)
+        if (is_auto_open && y_cursor < end.y) {
+            const float ay0 = y_cursor;
+            const float ay1 = ay0 + auto_lane_h;
+            const float pad_y = 6.0F * scale;
+            const float curve_y0 = ay0 + pad_y;
+            const float curve_y1 = ay1 - pad_y;
+
+            dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(end.x, ay1), IM_COL32(22, 25, 32, 255));
+            dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(lane_x0, ay1), IM_COL32(28, 32, 42, 255));
+            dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(origin.x + 5.0F * scale, ay1),
+                              IM_COL32(68, 130, 196, 255));
+
+            // Horizontal 50% reference line
+            const float mid_ay = 0.5F * (curve_y0 + curve_y1);
+            dl->AddLine(ImVec2(lane_x0, mid_ay), ImVec2(end.x, mid_ay), IM_COL32(55, 62, 78, 110));
+
+            const core::AutomationLane* active_lane = nullptr;
+            if (!trk.automation_lanes.empty()) {
+                const std::size_t idx =
+                    auto_lane_choice_[trk.track_id] % trk.automation_lanes.size();
+                active_lane = &trk.automation_lanes[idx];
+            }
+
+            // Build human-readable label for the active automation target
+            std::string target_label = "Volume (dB)";
+            if (active_lane != nullptr) {
+                if (active_lane->target_kind == core::AutomationTargetKind::StripPan) {
+                    target_label = "Pan (L/R)";
+                } else if (active_lane->target_kind == core::AutomationTargetKind::DeviceParam) {
+                    const audio::ChannelStrip* st = engine_.graph().find_strip(trk.track_id);
+                    const audio::AudioDevice* dev =
+                        st != nullptr ? st->device_at_slot(active_lane->slot_index) : nullptr;
+                    if (dev != nullptr && active_lane->param_id < dev->param_count()) {
+                        target_label = std::string(dev->param_info(active_lane->param_id).name);
+                    } else {
+                        target_label = "Param #" + std::to_string(active_lane->param_id);
+                    }
+                }
+            }
+
+            dl->AddText(ImVec2(origin.x + 12.0F * scale, ay0 + 6.0F * scale),
+                        IM_COL32(140, 190, 245, 255), target_label.c_str());
+
+            // Target cycle button ("Next") and Enable toggle ("On"/"Off") inside automation header
+            const float small_h = 18.0F * scale;
+            const float small_y = ay0 + 26.0F * scale;
+            const ImVec2 cyc_min(origin.x + 12.0F * scale, small_y);
+            const ImVec2 cyc_max(origin.x + 74.0F * scale, small_y + small_h);
+            const ImVec2 en_min(origin.x + 80.0F * scale, small_y);
+            const ImVec2 en_max(origin.x + 122.0F * scale, small_y + small_h);
+
+            const bool cyc_hov = hovered && io.MousePos.x >= cyc_min.x &&
+                                 io.MousePos.x <= cyc_max.x && io.MousePos.y >= cyc_min.y &&
+                                 io.MousePos.y <= cyc_max.y;
+            const bool en_hov = hovered && io.MousePos.x >= en_min.x && io.MousePos.x <= en_max.x &&
+                                io.MousePos.y >= en_min.y && io.MousePos.y <= en_max.y;
+
+            dl->AddRectFilled(cyc_min, cyc_max,
+                              cyc_hov ? IM_COL32(65, 72, 88, 255) : IM_COL32(44, 48, 60, 255),
+                              3.0F);
+            dl->AddText(ImVec2(cyc_min.x + 6.0F * scale, cyc_min.y + 2.0F * scale),
+                        IM_COL32(230, 235, 245, 255), "Target >");
+
+            const bool is_enabled = (active_lane != nullptr) ? active_lane->enabled : true;
+            dl->AddRectFilled(
+                en_min, en_max,
+                is_enabled ? IM_COL32(55, 130, 80, 255) : IM_COL32(75, 45, 45, 255), 3.0F);
+            dl->AddText(ImVec2(en_min.x + 8.0F * scale, en_min.y + 2.0F * scale),
+                        IM_COL32(240, 245, 240, 255), is_enabled ? "On" : "Off");
+
+            if (left_clicked && cyc_hov) {
+                cycle_auto_target_track = trk.track_id;
+            } else if (left_clicked && en_hov && active_lane != nullptr) {
+                toggle_auto_enable_track = trk.track_id;
+                toggle_auto_enable_lane = active_lane->lane_id;
+                toggle_auto_enable_next = !active_lane->enabled;
+            }
+
+            // Draw polyline & breakpoint handles
+            if (active_lane != nullptr) {
+                const ImU32 line_col =
+                    active_lane->enabled ? IM_COL32(105, 185, 255, 235) : IM_COL32(120, 125, 135, 160);
+                const float pt_r = 4.5F * scale;
+
+                if (!active_lane->points.empty()) {
+                    const auto beat_to_x = [&](double beat) {
+                        return lane_x0 +
+                               (static_cast<float>(beat) - scroll_beats_) * pixels_per_beat_;
+                    };
+                    const auto val_to_y = [&](float norm_v) {
+                        return curve_y1 - std::clamp(norm_v, 0.0F, 1.0F) * (curve_y1 - curve_y0);
+                    };
+
+                    // Flat extension from lane_x0 to first point
+                    const float first_x = beat_to_x(active_lane->points.front().beat);
+                    const float first_y = val_to_y(active_lane->points.front().value);
+                    if (first_x > lane_x0) {
+                        dl->AddLine(ImVec2(lane_x0, first_y), ImVec2(std::min(end.x, first_x), first_y),
+                                    line_col, 1.8F);
+                    }
+
+                    // Segments between consecutive points
+                    for (std::size_t k = 0; k + 1 < active_lane->points.size(); ++k) {
+                        const float x0 = beat_to_x(active_lane->points[k].beat);
+                        const float y0p = val_to_y(active_lane->points[k].value);
+                        const float x1 = beat_to_x(active_lane->points[k + 1].beat);
+                        const float y1p = val_to_y(active_lane->points[k + 1].value);
+                        if (x1 >= lane_x0 && x0 <= end.x) {
+                            dl->AddLine(ImVec2(x0, y0p), ImVec2(x1, y1p), line_col, 2.0F);
+                        }
+                    }
+
+                    // Flat extension from last point to end.x
+                    const float last_x = beat_to_x(active_lane->points.back().beat);
+                    const float last_y = val_to_y(active_lane->points.back().value);
+                    if (last_x < end.x) {
+                        dl->AddLine(ImVec2(std::max(lane_x0, last_x), last_y), ImVec2(end.x, last_y),
+                                    line_col, 1.8F);
+                    }
+
+                    // Breakpoint handles & hit-testing
+                    for (const core::AutomationPoint& pt : active_lane->points) {
+                        const float px = beat_to_x(pt.beat);
+                        const float py = val_to_y(pt.value);
+                        if (px < lane_x0 - pt_r || px > end.x + pt_r) {
+                            continue;
+                        }
+                        const float dx = io.MousePos.x - px;
+                        const float dy = io.MousePos.y - py;
+                        const bool pt_hov = hovered && (dx * dx + dy * dy) <= (pt_r * 2.2F) * (pt_r * 2.2F);
+                        if (pt_hov) {
+                            hovered_auto_track = trk.track_id;
+                            hovered_auto_lane = active_lane->lane_id;
+                            hovered_auto_point = pt.point_id;
+                            hovered_auto_y0 = curve_y0;
+                            hovered_auto_y1 = curve_y1;
+                            ImGui::SetTooltip("Beat %.2f | Val %.0f%% (Drag to move, Right-click to delete)",
+                                              pt.beat, static_cast<double>(pt.value * 100.0F));
+                        }
+                        const bool is_drag_pt =
+                            dragging_auto_point_ && drag_auto_point_ == pt.point_id;
+                        dl->AddCircleFilled(
+                            ImVec2(px, py), pt_r,
+                            (pt_hov || is_drag_pt) ? IM_COL32(255, 255, 255, 255) : palette::kAccent);
+                        dl->AddCircle(ImVec2(px, py), pt_r, IM_COL32(15, 16, 20, 220), 0, 1.5F);
+                    }
+                }
+
+                if (hovered && hovered_auto_point == 0 && io.MousePos.x >= lane_x0 &&
+                    io.MousePos.y >= ay0 && io.MousePos.y <= ay1) {
+                    hovered_auto_track = trk.track_id;
+                    hovered_auto_lane = active_lane->lane_id;
+                    hovered_auto_y0 = curve_y0;
+                    hovered_auto_y1 = curve_y1;
+                }
+            }
+
+            dl->AddLine(ImVec2(origin.x, ay1), ImVec2(end.x, ay1), IM_COL32(14, 15, 18, 255));
+            y_cursor = ay1;
+        }
     }
 
+    if (toggle_auto_track != 0) {
+        const bool next_open = !auto_expanded_[toggle_auto_track];
+        auto_expanded_[toggle_auto_track] = next_open;
+        if (next_open) {
+            if (const core::TrackModel* trk = proj.find_track(toggle_auto_track);
+                trk != nullptr && trk->automation_lanes.empty()) {
+                (void)bus_.create_automation_lane(
+                    toggle_auto_track, core::AutomationTargetKind::StripGain, -1, 0U);
+            }
+        }
+    }
+    if (cycle_auto_target_track != 0) {
+        if (const core::TrackModel* trk = proj.find_track(cycle_auto_target_track); trk != nullptr) {
+            // Cycle among Volume -> Pan -> Instrument Cutoff (if Instrument) -> existing lanes
+            const std::size_t next_choice = auto_lane_choice_[cycle_auto_target_track] + 1U;
+            if (next_choice == 1U && trk->automation_lanes.size() < 2U) {
+                (void)bus_.create_automation_lane(
+                    cycle_auto_target_track, core::AutomationTargetKind::StripPan, -1, 0U);
+            } else if (next_choice == 2U && trk->kind == core::TrackCategory::Instrument &&
+                       trk->automation_lanes.size() < 3U) {
+                (void)bus_.create_automation_lane(
+                    cycle_auto_target_track, core::AutomationTargetKind::DeviceParam, -1, 3U);
+            }
+            auto_lane_choice_[cycle_auto_target_track] = next_choice;
+        }
+    }
+    if (toggle_auto_enable_track != 0 && toggle_auto_enable_lane != 0) {
+        (void)bus_.set_automation_lane_enabled(
+            toggle_auto_enable_track, toggle_auto_enable_lane, toggle_auto_enable_next);
+    }
+
+    if (toggle_arm_track != 0) {
+        if (const core::TrackModel* trk = proj.find_track(toggle_arm_track); trk != nullptr) {
+            (void)bus_.set_track_armed(toggle_arm_track, !trk->armed);
+        }
+    }
     if (toggle_mute_track != 0) {
         if (const core::TrackModel* trk = proj.find_track(toggle_mute_track); trk != nullptr) {
             const bool next_mute = !trk->strip.mute;
@@ -470,6 +851,58 @@ void TimelineView::draw() {
             bus_.set_strip_solo(toggle_solo_track, next_solo);
             engine_.submit_command(
                 audio::EngineCommand::make_strip_solo(toggle_solo_track, next_solo));
+        }
+    }
+
+    // Automation point interaction: click to add, drag to move, right-click to delete
+    if (hovered_auto_lane != 0 && hovered_auto_track != 0) {
+        if (hovered_auto_point != 0 && right_clicked) {
+            (void)bus_.delete_automation_point(
+                hovered_auto_track, hovered_auto_lane, hovered_auto_point);
+        } else if (hovered_auto_point != 0 && left_clicked) {
+            dragging_auto_point_ = true;
+            drag_auto_track_ = hovered_auto_track;
+            drag_auto_lane_ = hovered_auto_lane;
+            drag_auto_point_ = hovered_auto_point;
+            drag_auto_y0_ = hovered_auto_y0;
+            drag_auto_y1_ = hovered_auto_y1;
+        } else if (hovered_auto_point == 0 && left_clicked) {
+            const double click_b = snap_beat(std::max(
+                0.0, static_cast<double>(scroll_beats_) +
+                         static_cast<double>(io.MousePos.x - lane_x0) /
+                             static_cast<double>(pixels_per_beat_)));
+            const float norm_v = std::clamp(
+                (hovered_auto_y1 - io.MousePos.y) /
+                    std::max(1.0F, hovered_auto_y1 - hovered_auto_y0),
+                0.0F, 1.0F);
+            const std::uint32_t new_pid =
+                bus_.add_automation_point(hovered_auto_track, hovered_auto_lane, click_b, norm_v);
+            if (new_pid != 0U) {
+                dragging_auto_point_ = true;
+                drag_auto_track_ = hovered_auto_track;
+                drag_auto_lane_ = hovered_auto_lane;
+                drag_auto_point_ = new_pid;
+                drag_auto_y0_ = hovered_auto_y0;
+                drag_auto_y1_ = hovered_auto_y1;
+            }
+        }
+    }
+
+    if (dragging_auto_point_) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            const double drag_b = snap_beat(std::max(
+                0.0, static_cast<double>(scroll_beats_) +
+                         static_cast<double>(io.MousePos.x - lane_x0) /
+                             static_cast<double>(pixels_per_beat_)));
+            const float drag_v = std::clamp(
+                (drag_auto_y1_ - io.MousePos.y) / std::max(1.0F, drag_auto_y1_ - drag_auto_y0_),
+                0.0F, 1.0F);
+            (void)bus_.move_automation_point(
+                drag_auto_track_, drag_auto_lane_, drag_auto_point_, drag_b, drag_v, true);
+        } else {
+            dragging_auto_point_ = false;
+            drag_auto_point_ = 0;
+            bus_.break_coalescing();
         }
     }
 

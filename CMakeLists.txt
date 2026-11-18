@@ -49,6 +49,8 @@ add_library(baccan_core STATIC
 )
 target_include_directories(baccan_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/baccan-synth/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/baccan-fx/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json PRIVATE baccan::warnings)
@@ -98,6 +100,7 @@ add_library(baccan_ui STATIC
     src/ui/panels/device_panel.cpp
     src/ui/panels/piano_roll_view.cpp
     src/ui/panels/plugin_window.cpp
+    src/ui/panels/browser_panel.cpp
 )
 target_link_libraries(baccan_ui
     PUBLIC  baccan_core baccan_audio
@@ -121,6 +124,9 @@ set_target_properties(hello_baccan_ext PROPERTIES
     OUTPUT_NAME "hello_baccan_ext"
     SUFFIX ".so"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/extensions")
+
+add_subdirectory(plugins/baccan-synth)
+add_subdirectory(plugins/baccan-fx)
 
 install(TARGETS baccan-studio baccan-plugin-worker RUNTIME DESTINATION bin)
 install(FILES include/baccan_sdk/baccan_extension_api.h DESTINATION include/baccan_sdk)

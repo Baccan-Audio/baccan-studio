@@ -167,6 +167,39 @@ void DevicePanel::draw() {
         ImGui::EndCombo();
     }
 
+    if (dev != nullptr && dev->preset_count() > 0U) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0F);
+        if (ImGui::BeginCombo("##preset_loader", "Presets...")) {
+            const std::uint32_t pcount = dev->preset_count();
+            for (std::uint32_t p = 0; p < pcount; ++p) {
+                const char* pname = dev->preset_name(p);
+                if (ImGui::Selectable(pname, false)) {
+                    if (dev->load_preset(p)) {
+                        std::vector<std::pair<std::uint32_t, float>> batch;
+                        batch.reserve(dev->param_count());
+                        for (std::uint32_t k = 0; k < dev->param_count(); ++k) {
+                            const auto pinfo = dev->param_info(k);
+                            const float norm = dev->get_param_normalized(pinfo.id);
+                            batch.emplace_back(pinfo.id, norm);
+                            engine_.submit_command(audio::EngineCommand::make_device_param(
+                                strip->track_id(),
+                                static_cast<std::int8_t>(selected_slot_index_),
+                                pinfo.id,
+                                norm));
+                        }
+                        (void)bus_.set_device_params_batch(
+                            strip->track_id(),
+                            selected_slot_index_,
+                            batch,
+                            std::string("Load Preset: ") + pname);
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+
     if (dev != nullptr && dev->has_gui() && plugin_windows_ != nullptr) {
         ImGui::SameLine();
         const bool is_open = plugin_windows_->is_window_open(dev);
@@ -203,8 +236,23 @@ void DevicePanel::draw_parameters(audio::ChannelStrip& strip, audio::AudioDevice
     const int cols = std::max(1, static_cast<int>(avail_w / cell_w));
     const std::uint32_t count = device.param_count();
 
+    std::string_view current_group;
+    int col_in_group = 0;
+
     for (std::uint32_t i = 0; i < count; ++i) {
         const audio::ParamInfo info = device.param_info(i);
+        const std::string_view grp = (info.group != nullptr && *info.group != '\0')
+                                         ? std::string_view(info.group)
+                                         : std::string_view("General");
+        if (grp != current_group) {
+            if (i > 0U && col_in_group != 0) {
+                ImGui::NewLine();
+            }
+            ImGui::SeparatorText(info.group != nullptr ? info.group : "General");
+            current_group = grp;
+            col_in_group = 0;
+        }
+
         float val = device.get_param_normalized(info.id);
         char formatted[48]{};
         device.format_param(info.id, val, formatted, sizeof(formatted));
@@ -222,9 +270,17 @@ void DevicePanel::draw_parameters(audio::ChannelStrip& strip, audio::AudioDevice
         ImGui::EndGroup();
         ImGui::PopID();
 
-        if (((i + 1) % static_cast<std::uint32_t>(cols)) != 0 && (i + 1) < count) {
+        ++col_in_group;
+        const bool next_same_group =
+            (i + 1 < count) &&
+            (std::string_view(device.param_info(i + 1).group != nullptr
+                                  ? device.param_info(i + 1).group
+                                  : "General") == current_group);
+
+        if ((col_in_group % cols) != 0 && next_same_group) {
             ImGui::SameLine(0.0F, 18.0F * scale);
         } else {
+            col_in_group = 0;
             ImGui::Spacing();
         }
     }

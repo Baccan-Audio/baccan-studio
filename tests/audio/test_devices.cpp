@@ -138,3 +138,100 @@ TEST_CASE("BuiltinDelay and BuiltinReverb process impulse and default to 100% we
     REQUIRE(delay_energy > 0.01F);
     REQUIRE(reverb_energy > 0.01F);
 }
+
+TEST_CASE("Baccan Multi-Wave Synth 27 parameters, 7-voice stereo Unison, Osc2/Sub/Noise, Multi-Mode Filter, LFO, Glide and 8 presets run with 0 RT allocations",
+          "[audio][devices][synth][m5_5]") {
+    auto synth_dev = create_builtin_device("baccan.synth", false);
+    REQUIRE(synth_dev != nullptr);
+    REQUIRE(synth_dev->param_count() == 27U);
+    REQUIRE(synth_dev->preset_count() == 8U);
+    synth_dev->activate(48000.0, 256);
+
+    std::array<float, 256> out_l{};
+    std::array<float, 256> out_r{};
+    const NoteEvent note_c{NoteEventType::NoteOn, 0, 60, 0, 0.9F};
+    const NoteEvent note_g{NoteEventType::NoteOn, 0, 67, 128, 0.9F};
+    const std::array<NoteEvent, 2> notes{note_c, note_g};
+
+    ProcessContext ctx{};
+    ctx.out_l            = out_l.data();
+    ctx.out_r            = out_r.data();
+    ctx.nframes          = 256;
+    ctx.sample_rate      = 48000.0;
+    ctx.bpm              = 128.0;
+
+    // Verify every factory preset loads, formats all 27 parameters, and synthesizes stereo audio with 0 RT allocations
+    for (std::uint32_t p = 0; p < synth_dev->preset_count(); ++p) {
+        REQUIRE(synth_dev->load_preset(p));
+        REQUIRE(synth_dev->preset_name(p)[0] != '\0');
+        synth_dev->reset();
+
+        reset_rt_alloc_violations();
+        {
+            const ScopedRtAudioGuard guard;
+            ctx.note_events      = notes.data();
+            ctx.note_event_count = static_cast<std::uint32_t>(notes.size());
+            synth_dev->process(ctx);
+            ctx.note_events      = nullptr;
+            ctx.note_event_count = 0;
+            synth_dev->process(ctx);
+        }
+        CHECK(rt_alloc_violations() == 0);
+        CHECK(buffer_rms(out_l.data(), out_l.size()) > 0.002F);
+        CHECK(buffer_rms(out_r.data(), out_r.size()) > 0.002F);
+    }
+
+    // Verify 7-voice stereo unison produces wide stereo separation (L != R)
+    REQUIRE(synth_dev->load_preset(1U)); // "Wide SuperSaw Lead" (7x unison)
+    synth_dev->reset();
+    ctx.note_events      = &note_c;
+    ctx.note_event_count = 1;
+    synth_dev->process(ctx);
+    float stereo_diff = 0.0F;
+    for (std::size_t i = 0; i < out_l.size(); ++i) {
+        stereo_diff += std::fabs(out_l[i] - out_r[i]);
+    }
+    CHECK(stereo_diff > 0.1F);
+}
+
+TEST_CASE("Baccan FX Suite (Chorus, 3-Band EQ & Drive, Bus Compressor, Reverb Pro, Delay Pro) presets and 0 RT allocations",
+          "[audio][devices][fx][m5_5]") {
+    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.eq3", "baccan.compressor"}) {
+        auto fx = create_builtin_device(fx_id, false);
+        REQUIRE(fx != nullptr);
+        CHECK(fx->kind() == DeviceKind::AudioEffect);
+        CHECK(fx->param_count() >= 5U);
+        CHECK(fx->preset_count() >= 4U);
+        fx->activate(48000.0, 256);
+
+        std::array<float, 256> in_l{};
+        std::array<float, 256> in_r{};
+        std::array<float, 256> out_l{};
+        std::array<float, 256> out_r{};
+        for (std::size_t i = 0; i < 256; ++i) {
+            const float s = 0.5F * std::sin(2.0F * 3.14159265F * 440.0F * static_cast<float>(i) / 48000.0F);
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+
+        ProcessContext ctx{};
+        ctx.in_l        = in_l.data();
+        ctx.in_r        = in_r.data();
+        ctx.out_l       = out_l.data();
+        ctx.out_r       = out_r.data();
+        ctx.nframes     = 256;
+        ctx.sample_rate = 48000.0;
+
+        for (std::uint32_t p = 0; p < fx->preset_count(); ++p) {
+            REQUIRE(fx->load_preset(p));
+            REQUIRE(fx->preset_name(p)[0] != '\0');
+            reset_rt_alloc_violations();
+            {
+                const ScopedRtAudioGuard guard;
+                fx->process(ctx);
+            }
+            CHECK(rt_alloc_violations() == 0);
+            CHECK(buffer_rms(out_l.data(), out_l.size()) > 0.01F);
+        }
+    }
+}

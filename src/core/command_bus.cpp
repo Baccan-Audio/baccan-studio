@@ -302,6 +302,17 @@ bool CommandBus::set_strip_solo(std::uint32_t track_id, bool solo) {
     });
 }
 
+bool CommandBus::set_track_armed(std::uint32_t track_id, bool armed) {
+    return execute("Toggle Record Arm", [track_id, armed](ProjectModel& proj) {
+        TrackModel* trk = proj.find_track(track_id);
+        if (trk == nullptr || trk->kind != TrackCategory::Audio) {
+            return false;
+        }
+        trk->armed = armed;
+        return true;
+    });
+}
+
 bool CommandBus::configure_send(std::uint32_t source_track_id, std::size_t send_index,
                                 std::uint32_t aux_track_id, float gain_db, bool pre_fader,
                                 bool enabled, bool coalesce) {
@@ -335,7 +346,7 @@ bool CommandBus::load_device(std::uint32_t track_id, int slot_index, std::string
     const std::string pid{plugin_id};
     return execute("Load Device", [track_id, slot_index, pid](ProjectModel& proj) {
         if (track_id == 0) {
-            if (slot_index < 0 || slot_index >= static_cast<int>(MasterModel::kMaxInserts)) {
+            if (slot_index < 0 || std::cmp_greater_equal(slot_index, MasterModel::kMaxInserts)) {
                 return false;
             }
             auto& slot = proj.master.inserts[static_cast<std::size_t>(slot_index)];
@@ -363,7 +374,7 @@ bool CommandBus::load_device(std::uint32_t track_id, int slot_index, std::string
             }
             return true;
         }
-        if (slot_index >= 0 && slot_index < static_cast<int>(TrackModel::kMaxInserts)) {
+        if (slot_index >= 0 && std::cmp_less(slot_index, TrackModel::kMaxInserts)) {
             auto& slot = trk->inserts[static_cast<std::size_t>(slot_index)];
             const bool is_aux = (trk->kind == TrackCategory::Aux);
             if (pid.empty()) {
@@ -390,14 +401,14 @@ bool CommandBus::set_device_param(std::uint32_t track_id, int slot_index, std::u
         [=](ProjectModel& proj) {
             std::optional<DeviceInstanceModel>* slot_ptr = nullptr;
             if (track_id == 0) {
-                if (slot_index >= 0 && slot_index < static_cast<int>(MasterModel::kMaxInserts)) {
+                if (slot_index >= 0 && std::cmp_less(slot_index, MasterModel::kMaxInserts)) {
                     slot_ptr = &proj.master.inserts[static_cast<std::size_t>(slot_index)];
                 }
             } else if (TrackModel* trk = proj.find_track(track_id); trk != nullptr) {
                 if (slot_index == -1) {
                     slot_ptr = &trk->instrument;
                 } else if (slot_index >= 0 &&
-                           slot_index < static_cast<int>(TrackModel::kMaxInserts)) {
+                           std::cmp_less(slot_index, TrackModel::kMaxInserts)) {
                     slot_ptr = &trk->inserts[static_cast<std::size_t>(slot_index)];
                 }
             }
@@ -415,6 +426,52 @@ bool CommandBus::set_device_param(std::uint32_t track_id, int slot_index, std::u
             return true;
         },
         key);
+}
+
+bool CommandBus::set_device_params_batch(
+    std::uint32_t track_id, int slot_index,
+    const std::vector<std::pair<std::uint32_t, float>>& params_batch,
+    std::string description) {
+    if (params_batch.empty()) {
+        return false;
+    }
+    return execute(
+        std::move(description),
+        [track_id, slot_index, params_batch](ProjectModel& proj) {
+            std::optional<DeviceInstanceModel>* slot_ptr = nullptr;
+            if (track_id == 0) {
+                if (slot_index >= 0 && std::cmp_less(slot_index, MasterModel::kMaxInserts)) {
+                    slot_ptr = &proj.master.inserts[static_cast<std::size_t>(slot_index)];
+                }
+            } else if (TrackModel* trk = proj.find_track(track_id); trk != nullptr) {
+                if (slot_index == -1) {
+                    slot_ptr = &trk->instrument;
+                } else if (slot_index >= 0 &&
+                           std::cmp_less(slot_index, TrackModel::kMaxInserts)) {
+                    slot_ptr = &trk->inserts[static_cast<std::size_t>(slot_index)];
+                }
+            }
+            if (slot_ptr == nullptr || !slot_ptr->has_value()) {
+                return false;
+            }
+            auto& params = (*slot_ptr)->params;
+            for (const auto& [param_id, raw_val] : params_batch) {
+                const float clamped = std::clamp(raw_val, 0.0F, 1.0F);
+                bool found = false;
+                for (auto& [id, val] : params) {
+                    if (id == param_id) {
+                        val = clamped;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    params.emplace_back(param_id, clamped);
+                }
+            }
+            return true;
+        },
+        0);
 }
 
 bool CommandBus::set_transport_bpm(double bpm, bool coalesce) {
@@ -587,6 +644,174 @@ bool CommandBus::delete_midi_note(std::uint32_t track_id, std::uint32_t clip_id,
             clip->notes, [note_id](const MidiNote& n) { return n.note_id == note_id; });
         return erased > 0;
     });
+}
+
+std::uint32_t CommandBus::create_automation_lane(std::uint32_t track_id,
+                                                 AutomationTargetKind target_kind, int slot_index,
+                                                 std::uint32_t param_id) {
+    std::uint32_t result_id = 0;
+    const bool ok = execute("Create Automation Lane", [&](ProjectModel& proj) {
+        TrackModel* trk = proj.find_track(track_id);
+        if (trk == nullptr) {
+            return false;
+        }
+        for (AutomationLane& existing : trk->automation_lanes) {
+            if (existing.target_kind == target_kind && existing.slot_index == slot_index &&
+                existing.param_id == param_id) {
+                existing.enabled = true;
+                existing.expanded = true;
+                result_id = existing.lane_id;
+                return true;
+            }
+        }
+        AutomationLane lane;
+        lane.lane_id = proj.next_lane_id++;
+        lane.target_kind = target_kind;
+        lane.slot_index = slot_index;
+        lane.param_id = param_id;
+        lane.enabled = true;
+        lane.expanded = true;
+        result_id = lane.lane_id;
+        trk->automation_lanes.push_back(std::move(lane));
+        return true;
+    });
+    return ok ? result_id : 0;
+}
+
+bool CommandBus::remove_automation_lane(std::uint32_t track_id, std::uint32_t lane_id) {
+    return execute("Remove Automation Lane", [track_id, lane_id](ProjectModel& proj) {
+        TrackModel* trk = proj.find_track(track_id);
+        if (trk == nullptr) {
+            return false;
+        }
+        const auto erased = std::erase_if(
+            trk->automation_lanes, [lane_id](const AutomationLane& l) { return l.lane_id == lane_id; });
+        return erased > 0;
+    });
+}
+
+bool CommandBus::set_automation_lane_enabled(std::uint32_t track_id, std::uint32_t lane_id,
+                                             bool enabled) {
+    return execute("Toggle Automation Lane", [track_id, lane_id, enabled](ProjectModel& proj) {
+        AutomationLane* lane = proj.find_automation_lane(track_id, lane_id);
+        if (lane == nullptr) {
+            return false;
+        }
+        lane->enabled = enabled;
+        return true;
+    });
+}
+
+std::uint32_t CommandBus::add_automation_point(std::uint32_t track_id, std::uint32_t lane_id,
+                                               double beat, float normalized_value) {
+    std::uint32_t created_id = 0;
+    const double clamped_beat = std::max(0.0, beat);
+    const float clamped_val = std::clamp(normalized_value, 0.0F, 1.0F);
+    const bool ok = execute("Add Automation Point", [&](ProjectModel& proj) {
+        AutomationLane* lane = proj.find_automation_lane(track_id, lane_id);
+        if (lane == nullptr) {
+            return false;
+        }
+        AutomationPoint pt;
+        pt.point_id = proj.next_point_id++;
+        pt.beat = clamped_beat;
+        pt.value = clamped_val;
+        created_id = pt.point_id;
+        lane->points.push_back(pt);
+        std::ranges::sort(lane->points, [](const AutomationPoint& a, const AutomationPoint& b) {
+            return a.beat < b.beat;
+        });
+        return true;
+    });
+    return ok ? created_id : 0;
+}
+
+bool CommandBus::move_automation_point(std::uint32_t track_id, std::uint32_t lane_id,
+                                       std::uint32_t point_id, double new_beat, float new_value,
+                                       bool coalesce) {
+    const double clamped_beat = std::max(0.0, new_beat);
+    const float clamped_val = std::clamp(new_value, 0.0F, 1.0F);
+    const std::uint64_t key = coalesce ? make_coalesce_key(9, lane_id, point_id) : 0;
+    return execute(
+        "Move Automation Point",
+        [=](ProjectModel& proj) {
+            AutomationLane* lane = proj.find_automation_lane(track_id, lane_id);
+            if (lane == nullptr) {
+                return false;
+            }
+            for (AutomationPoint& pt : lane->points) {
+                if (pt.point_id == point_id) {
+                    pt.beat = clamped_beat;
+                    pt.value = clamped_val;
+                    std::ranges::sort(lane->points,
+                                      [](const AutomationPoint& a, const AutomationPoint& b) {
+                                          return a.beat < b.beat;
+                                      });
+                    return true;
+                }
+            }
+            return false;
+        },
+        key);
+}
+
+bool CommandBus::delete_automation_point(std::uint32_t track_id, std::uint32_t lane_id,
+                                         std::uint32_t point_id) {
+    return execute("Delete Automation Point", [=](ProjectModel& proj) {
+        AutomationLane* lane = proj.find_automation_lane(track_id, lane_id);
+        if (lane == nullptr) {
+            return false;
+        }
+        const auto erased = std::erase_if(
+            lane->points, [point_id](const AutomationPoint& p) { return p.point_id == point_id; });
+        return erased > 0;
+    });
+}
+
+std::uint32_t CommandBus::set_automation_lane_points(
+    std::uint32_t track_id, AutomationTargetKind target_kind, int slot_index,
+    std::uint32_t param_id, const std::vector<std::pair<double, float>>& points, bool enabled) {
+    std::uint32_t result_id = 0;
+    const bool ok = execute("Set Automation Curve", [&](ProjectModel& proj) {
+        TrackModel* trk = proj.find_track(track_id);
+        if (trk == nullptr) {
+            return false;
+        }
+        AutomationLane* lane_ptr = nullptr;
+        for (AutomationLane& existing : trk->automation_lanes) {
+            if (existing.target_kind == target_kind && existing.slot_index == slot_index &&
+                existing.param_id == param_id) {
+                lane_ptr = &existing;
+                break;
+            }
+        }
+        if (lane_ptr == nullptr) {
+            AutomationLane lane;
+            lane.lane_id = proj.next_lane_id++;
+            lane.target_kind = target_kind;
+            lane.slot_index = slot_index;
+            lane.param_id = param_id;
+            lane.expanded = true;
+            trk->automation_lanes.push_back(std::move(lane));
+            lane_ptr = &trk->automation_lanes.back();
+        }
+        lane_ptr->enabled = enabled;
+        lane_ptr->points.clear();
+        lane_ptr->points.reserve(points.size());
+        for (const auto& [beat, val] : points) {
+            AutomationPoint pt;
+            pt.point_id = proj.next_point_id++;
+            pt.beat = std::max(0.0, beat);
+            pt.value = std::clamp(val, 0.0F, 1.0F);
+            lane_ptr->points.push_back(pt);
+        }
+        std::ranges::sort(lane_ptr->points, [](const AutomationPoint& a, const AutomationPoint& b) {
+            return a.beat < b.beat;
+        });
+        result_id = lane_ptr->lane_id;
+        return true;
+    });
+    return ok ? result_id : 0;
 }
 
 } // namespace baccan::core

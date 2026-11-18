@@ -23,10 +23,16 @@ void silence_jack_error(const char* /*msg*/) noexcept {
 
 } // namespace
 
-AudioEngine::AudioEngine() = default;
+AudioEngine::AudioEngine()
+    : capture_queue_(new (std::nothrow) core::SpscQueue<StereoFrame, kCaptureQueueCapacity>()) {
+}
 
 AudioEngine::~AudioEngine() {
+    (void)stop_recording_capture();
     stop();
+    delete pending_audition_.exchange(nullptr, std::memory_order_acq_rel);
+    delete active_audition_;
+    active_audition_ = nullptr;
 }
 
 void AudioEngine::setup_default_m2_session() {
@@ -80,6 +86,10 @@ bool AudioEngine::start(bool allow_fallback) {
                                          JackPortIsOutput, 0);
         out_port_r_ = jack_port_register(client, "master_out_R", JACK_DEFAULT_AUDIO_TYPE,
                                          JackPortIsOutput, 0);
+        in_port_l_ = jack_port_register(client, "in_L", JACK_DEFAULT_AUDIO_TYPE,
+                                        JackPortIsInput, 0);
+        in_port_r_ = jack_port_register(client, "in_R", JACK_DEFAULT_AUDIO_TYPE,
+                                        JackPortIsInput, 0);
         midi_in_port_ =
             jack_port_register(client, "midi_in", JACK_DEFAULT_MIDI_TYPE, JackPortIsInput, 0);
 
@@ -105,6 +115,25 @@ bool AudioEngine::start(bool allow_fallback) {
                 jack_free(static_cast<void*>(playback_ports));
             }
 
+            if (in_port_l_ != nullptr && in_port_r_ != nullptr) {
+                const auto* in_l_port = static_cast<const jack_port_t*>(in_port_l_);
+                const auto* in_r_port = static_cast<const jack_port_t*>(in_port_r_);
+                if (const char** capture_ports = jack_get_ports(
+                        client, nullptr, JACK_DEFAULT_AUDIO_TYPE,
+                        JackPortIsPhysical | JackPortIsOutput);
+                    capture_ports != nullptr) {
+                    if (capture_ports[0] != nullptr) {
+                        jack_connect(client, capture_ports[0], jack_port_name(in_l_port));
+                    }
+                    if (capture_ports[1] != nullptr) {
+                        jack_connect(client, capture_ports[1], jack_port_name(in_r_port));
+                    } else if (capture_ports[0] != nullptr) {
+                        jack_connect(client, capture_ports[0], jack_port_name(in_r_port));
+                    }
+                    jack_free(static_cast<void*>(capture_ports));
+                }
+            }
+
             if (midi_in_port_ != nullptr) {
                 const auto* port_midi = static_cast<const jack_port_t*>(midi_in_port_);
                 if (const char** midi_ports =
@@ -127,6 +156,8 @@ bool AudioEngine::start(bool allow_fallback) {
         jack_client_ = nullptr;
         out_port_l_ = nullptr;
         out_port_r_ = nullptr;
+        in_port_l_ = nullptr;
+        in_port_r_ = nullptr;
         midi_in_port_ = nullptr;
     }
 
@@ -178,6 +209,8 @@ void AudioEngine::stop() noexcept {
         jack_client_ = nullptr;
         out_port_l_ = nullptr;
         out_port_r_ = nullptr;
+        in_port_l_ = nullptr;
+        in_port_r_ = nullptr;
         midi_in_port_ = nullptr;
     }
 
@@ -196,8 +229,18 @@ int AudioEngine::jack_process_cb(std::uint32_t nframes, void* arg) noexcept {
     auto* client = static_cast<jack_client_t*>(self->jack_client_);
     auto* out_l = static_cast<float*>(jack_port_get_buffer(port_l, nframes));
     auto* out_r = static_cast<float*>(jack_port_get_buffer(port_r, nframes));
+    const float* in_l =
+        (self->in_port_l_ != nullptr)
+            ? static_cast<const float*>(
+                  jack_port_get_buffer(static_cast<jack_port_t*>(self->in_port_l_), nframes))
+            : nullptr;
+    const float* in_r =
+        (self->in_port_r_ != nullptr)
+            ? static_cast<const float*>(
+                  jack_port_get_buffer(static_cast<jack_port_t*>(self->in_port_r_), nframes))
+            : nullptr;
     self->process_jack_midi_rt(nframes);
-    self->process_block(out_l, out_r, nframes);
+    self->process_block(out_l, out_r, nframes, in_l, in_r);
     self->telemetry_.cpu_load_percent.store(jack_cpu_load(client), std::memory_order_relaxed);
     return 0;
 }
@@ -431,16 +474,178 @@ bool AudioEngine::render_offline_to_wav(const core::ProjectModel& project,
                                 static_cast<std::size_t>(total_frames), sample_rate);
 }
 
-void AudioEngine::process_block(float* out_l, float* out_r, std::uint32_t nframes) noexcept {
+void AudioEngine::start_audition(std::shared_ptr<const core::AudioClipBuffer> buffer,
+                                 float gain) noexcept {
+    if (buffer == nullptr || buffer->frame_count() == 0) {
+        stop_audition();
+        return;
+    }
+    auto* holder = new (std::nothrow) AuditionBufferHolder{std::move(buffer), std::clamp(gain, 0.0F, 2.0F)};
+    if (holder == nullptr) {
+        return;
+    }
+    audition_stop_requested_.store(false, std::memory_order_release);
+    AuditionBufferHolder* unconsumed = pending_audition_.exchange(holder, std::memory_order_acq_rel);
+    delete unconsumed;
+    audition_active_.store(true, std::memory_order_release);
+}
+
+void AudioEngine::stop_audition() noexcept {
+    audition_stop_requested_.store(true, std::memory_order_release);
+    AuditionBufferHolder* unconsumed = pending_audition_.exchange(nullptr, std::memory_order_acq_rel);
+    delete unconsumed;
+    audition_active_.store(false, std::memory_order_release);
+}
+
+void AudioEngine::mix_audition_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept {
+    if (AuditionBufferHolder* next = pending_audition_.exchange(nullptr, std::memory_order_acquire);
+        next != nullptr) {
+        if (active_audition_ != nullptr) {
+            graveyard_.retire(active_audition_);
+        }
+        active_audition_ = next;
+        audition_read_pos_ = 0.0;
+        audition_active_.store(true, std::memory_order_release);
+    }
+
+    if (audition_stop_requested_.exchange(false, std::memory_order_acquire)) {
+        if (active_audition_ != nullptr) {
+            graveyard_.retire(active_audition_);
+            active_audition_ = nullptr;
+        }
+        audition_read_pos_ = 0.0;
+        audition_active_.store(false, std::memory_order_release);
+        return;
+    }
+
+    if (active_audition_ == nullptr || active_audition_->buffer == nullptr || out_l == nullptr ||
+        out_r == nullptr || nframes == 0) {
+        return;
+    }
+
+    const auto& buf = *active_audition_->buffer;
+    const std::size_t total = buf.frame_count();
+    if (total == 0) {
+        graveyard_.retire(active_audition_);
+        active_audition_ = nullptr;
+        audition_active_.store(false, std::memory_order_release);
+        return;
+    }
+
+    const double engine_sr = std::max(8000.0, transport_.sample_rate());
+    const double step = static_cast<double>(buf.sample_rate) / engine_sr;
+    const float gain = active_audition_->gain;
+
+    for (std::uint32_t i = 0; i < nframes; ++i) {
+        const auto idx0 = static_cast<std::size_t>(audition_read_pos_);
+        if (idx0 >= total) {
+            graveyard_.retire(active_audition_);
+            active_audition_ = nullptr;
+            audition_read_pos_ = 0.0;
+            audition_active_.store(false, std::memory_order_release);
+            break;
+        }
+        const std::size_t idx1 = std::min(idx0 + 1, total - 1);
+        const auto frac = static_cast<float>(audition_read_pos_ - std::floor(audition_read_pos_));
+        const float sl = buf.samples_l[idx0] + frac * (buf.samples_l[idx1] - buf.samples_l[idx0]);
+        const float sr = buf.samples_r[idx0] + frac * (buf.samples_r[idx1] - buf.samples_r[idx0]);
+        out_l[i] += sl * gain;
+        out_r[i] += sr * gain;
+        audition_read_pos_ += step;
+    }
+}
+
+bool AudioEngine::begin_recording_capture(std::uint32_t target_track_id, double start_beat) {
+    if (capture_queue_ == nullptr || capture_active_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // Drain any stale frames before starting a fresh take
+    StereoFrame stale{};
+    while (capture_queue_->try_pop(stale)) {
+    }
+
+    auto buf = std::make_shared<core::AudioClipBuffer>();
+    buf->sample_rate = static_cast<std::uint32_t>(std::max(8000.0, transport_.sample_rate()));
+    buf->samples_l.reserve(static_cast<std::size_t>(buf->sample_rate) * 10U);
+    buf->samples_r.reserve(static_cast<std::size_t>(buf->sample_rate) * 10U);
+
+    capture_target_track_id_ = target_track_id;
+    capture_start_beat_ = std::max(0.0, start_beat);
+    capture_buffer_ = std::move(buf);
+    capture_live_peak_.store(0.0F, std::memory_order_relaxed);
+    capture_active_.store(true, std::memory_order_release);
+
+    capture_thread_ = std::thread([this]() {
+        StereoFrame f{};
+        while (capture_active_.load(std::memory_order_acquire)) {
+            bool got_any = false;
+            while (capture_queue_->try_pop(f)) {
+                capture_buffer_->samples_l.push_back(f.left);
+                capture_buffer_->samples_r.push_back(f.right);
+                got_any = true;
+            }
+            if (!got_any) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        // Final drain after capture_active_ flips to false
+        while (capture_queue_->try_pop(f)) {
+            capture_buffer_->samples_l.push_back(f.left);
+            capture_buffer_->samples_r.push_back(f.right);
+        }
+    });
+    return true;
+}
+
+std::optional<AudioEngine::RecordedTake> AudioEngine::stop_recording_capture() {
+    if (!capture_active_.exchange(false, std::memory_order_acq_rel)) {
+        if (capture_thread_.joinable()) {
+            capture_thread_.join();
+        }
+        return std::nullopt;
+    }
+    if (capture_thread_.joinable()) {
+        capture_thread_.join();
+    }
+    capture_live_peak_.store(0.0F, std::memory_order_relaxed);
+    if (capture_buffer_ == nullptr || capture_buffer_->frame_count() == 0) {
+        capture_buffer_.reset();
+        return std::nullopt;
+    }
+    RecordedTake take{capture_target_track_id_, capture_start_beat_, std::move(capture_buffer_)};
+    capture_buffer_.reset();
+    return take;
+}
+
+void AudioEngine::capture_input_rt(const float* in_l, const float* in_r,
+                                   std::uint32_t nframes) noexcept {
+    if (!capture_active_.load(std::memory_order_acquire) || capture_queue_ == nullptr ||
+        nframes == 0) {
+        return;
+    }
+    float block_peak = 0.0F;
+    for (std::uint32_t i = 0; i < nframes; ++i) {
+        const float sl = (in_l != nullptr) ? in_l[i] : 0.0F;
+        const float sr = (in_r != nullptr) ? in_r[i] : sl;
+        block_peak = std::max(block_peak, std::max(std::fabs(sl), std::fabs(sr)));
+        (void)capture_queue_->try_push(StereoFrame{sl, sr});
+    }
+    capture_live_peak_.store(block_peak, std::memory_order_relaxed);
+}
+
+void AudioEngine::process_block(float* out_l, float* out_r, std::uint32_t nframes,
+                                const float* in_l, const float* in_r) noexcept {
     const ScopedRtAudioGuard rt_guard;
 
     graph_.swap_pending_plan_rt(graveyard_);
     drain_commands_rt();
+    capture_input_rt(in_l, in_r, nframes);
     graph_.schedule_timeline_rt(transport_, nframes);
 
     graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(), transport_.bpm(),
                       graveyard_);
     mix_metronome_rt(out_l, out_r, nframes);
+    mix_audition_rt(out_l, out_r, nframes);
     transport_.advance(nframes);
 
     if (out_l != nullptr && out_r != nullptr && nframes > 0) {
