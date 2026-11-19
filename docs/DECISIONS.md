@@ -19,6 +19,7 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
 - **Status:** Accepted (2026-11-18)
 - **Context:** the spec calls for Vulkan with an OpenGL 4.6 fallback. The ImGui OpenGL3 backend is simpler to bring up and supports multi-viewport without friction; Vulkan needs more setup code (a swapchain per viewport).
 - **Decision:** M1 ships on **OpenGL** (4.6 core requested, 3.3 core fallback). Vulkan becomes a selectable backend later (tracked in the ROADMAP backlog). Rendering code stays behind `AppShell` so the backend can be swapped.
+- **Update (M13, 2026-11-19):** superseded by [D-010](#d-010).
 
 ## D-003 — Test framework
 
@@ -62,3 +63,14 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
 
 - **Status:** Accepted (2026-11-18)
 - **Decision:** all repository content (docs, code, comments, commits, issues) is in **English**. The original Italian draft is kept unchanged in `docs/reference/` as an archive.
+
+## D-010 — Vulkan renderer with OpenGL fallback (M13)
+
+- **Status:** Accepted (2026-11-19)
+- **Context:** SPEC ST-6 asks for Vulkan with an OpenGL fallback; D-002 postponed it. Rendering is now isolated behind `ui::Renderer` (`src/ui/renderer*.cpp`).
+- **Decision:**
+  - Setting `renderer` = `auto` (default) | `vulkan` | `opengl`, overridable with `--renderer=` / `$BACCAN_RENDERER`. `auto` tries Vulkan and falls back to OpenGL when the loader, driver, surface or swapchain is unavailable (the window is recreated with the right flags). Changing it applies at the next start.
+  - Vulkan device selection prefers the **integrated GPU** (it usually drives the panel on laptops/APUs, saves power and avoids waking a dedicated GPU for a 2D UI); `vulkan_gpu` (device-name substring) overrides it from Settings → Interface.
+  - Vulkan support is optional at build time (`find_package(Vulkan)`); without it a stub keeps OpenGL-only builds working.
+  - Present mode: FIFO with VSync, MAILBOX/IMMEDIATE without (swapchain rebuilt at runtime). The main swapchain has `TRANSFER_SRC` usage so `--screenshot` works on both backends.
+- **Consequences:** both backends render the same ImGui draw data, including detached panels (multi-viewport, backend-managed swapchains). Plugin editor windows are plain X11/SDL windows and are unaffected.

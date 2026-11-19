@@ -13,7 +13,9 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace baccan::audio {
 
@@ -25,6 +27,26 @@ namespace baccan::audio {
 class AudioEngine {
 public:
     static constexpr std::size_t kCommandQueueCapacity = 1024;
+
+    /// User preferences for the JACK / PipeWire backend (Settings → Audio / MIDI).
+    struct BackendConfig {
+        std::uint32_t requested_buffer_size = 0; ///< 0 = server default
+        std::uint32_t requested_sample_rate = 0; ///< 0 = server default
+        std::vector<std::string> output_ports;   ///< empty = first physical playback ports
+        std::vector<std::string> input_ports;    ///< empty = first physical capture ports
+        bool auto_connect_inputs = true;
+        bool midi_connect_all = true;
+        std::vector<std::string> midi_inputs;    ///< used when !midi_connect_all
+    };
+
+    enum class PortKind : std::uint8_t { AudioPlayback, AudioCapture, MidiSource };
+
+    struct PortInfo {
+        std::string name;  ///< Full JACK port name ("client:port")
+        std::string alias; ///< First alias if any (often the hardware name)
+        bool physical = false;
+        bool connected = false; ///< Connected to one of Baccan's ports
+    };
 
     AudioEngine();
     AudioEngine(const AudioEngine&) = delete;
@@ -40,12 +62,50 @@ public:
     /// Stops audio processing, closes JACK client and drains the Graveyard.
     void stop() noexcept;
 
+    /// Non-RT: stores backend preferences. Buffer size / sample rate requests apply on the next
+    /// `start()`; port connections can be re-applied live with `apply_connections()`.
+    void set_backend_config(BackendConfig config);
+    [[nodiscard]] const BackendConfig& backend_config() const noexcept { return backend_config_; }
+
+    /// Non-RT: lists JACK ports usable for connections (empty when JACK is not running).
+    [[nodiscard]] std::vector<PortInfo> list_ports(PortKind kind) const;
+
+    /// Non-RT: (re)connects master out / inputs (`audio`) and the MIDI input (`midi`)
+    /// according to the config.
+    void apply_connections(bool audio = true, bool midi = true);
+
+    /// Non-RT: true once after JACK reported a port (un)registration (device hot-plug).
+    [[nodiscard]] bool consume_ports_changed() noexcept {
+        return ports_changed_.exchange(false, std::memory_order_acq_rel);
+    }
+
+    /// True once after the JACK server went away while running (UI should offer a restart).
+    [[nodiscard]] bool consume_server_lost() noexcept {
+        return server_lost_.exchange(false, std::memory_order_acq_rel);
+    }
+
+    /// Backend description, e.g. "JACK 1.9.22" / "PipeWire (JACK API)" / "Simulated clock".
+    [[nodiscard]] const std::string& backend_name() const noexcept { return backend_name_; }
+
     /// Populates the default M2 studio routing layout.
     void setup_default_m2_session();
 
     /// Non-RT: synchronizes Transport and AudioGraph (tracks, devices, params, sends and clips)
     /// from the authoritative `ProjectModel`.
     void sync_from_project(const core::ProjectModel& project);
+
+    /// Non-RT (M15): instantiate VST3 / yabridge plugins on loader threads (GUI only).
+    void set_async_plugin_loading(bool enabled) noexcept { graph_.set_async_plugin_loading(enabled); }
+
+    /// Main thread, once per UI frame: installs finished plugins and re-applies the current
+    /// parameters from `project`. Returns true if the graph changed.
+    bool poll_async_loads(const core::ProjectModel& project) {
+        if (!graph_.poll_async_loads()) {
+            return false;
+        }
+        graph_.sync_from_project(project);
+        return true;
+    }
 
     /// Non-RT: renders `project` offline at `sample_rate` and writes a 16-bit PCM stereo WAV file
     /// to `wav_path` (SPEC PS-6, D-008). When `duration_beats <= 0.0`, renders the full song span
@@ -128,6 +188,10 @@ private:
     static int jack_xrun_cb(void* arg) noexcept;
     static int jack_sample_rate_cb(std::uint32_t nframes, void* arg) noexcept;
     static int jack_buffer_size_cb(std::uint32_t nframes, void* arg) noexcept;
+    static void jack_shutdown_cb(void* arg) noexcept;
+    static void jack_port_registration_cb(std::uint32_t port_id, int registered,
+                                          void* arg) noexcept;
+    void apply_pipewire_requests() const;
 
     void drain_commands_rt() noexcept;
     void process_jack_midi_rt(std::uint32_t nframes) noexcept;
@@ -172,6 +236,11 @@ private:
 
     std::atomic<bool> fallback_running_{false};
     std::thread fallback_thread_;
+
+    BackendConfig backend_config_;
+    std::string backend_name_ = "Not started";
+    std::atomic<bool> ports_changed_{false};
+    std::atomic<bool> server_lost_{false};
 };
 
 } // namespace baccan::audio

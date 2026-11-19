@@ -52,15 +52,19 @@ add_executable(baccan_tests
     core/test_video_driver.cpp
     core/test_spsc_queue.cpp
     core/test_project_and_commands.cpp
+    core/test_flp_import.cpp
     audio/test_transport.cpp
     audio/test_devices.cpp
     audio/test_audio_graph.cpp
     audio/test_audio_engine_rt.cpp
     audio/test_first_playable.cpp
     audio/test_automation_m6.cpp
+    audio/test_async_loading.cpp
     plugins/test_plugins_m4.cpp
+    plugins/test_wine_plugins.cpp
     ai/test_mcp_and_extensions_m5.cpp
     ai/test_ai_layer2_m11.cpp
+    ai/test_mcp_import_tools.cpp
 )
 target_compile_definitions(baccan_tests PRIVATE
     BACCAN_TEST_PLUGINS_DIR="${BACCAN_TEST_PLUGINS_OUTPUT_DIR}"

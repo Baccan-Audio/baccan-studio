@@ -8,6 +8,11 @@
 #include "core/project_model.hpp"
 
 #include <atomic>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +42,7 @@ struct ScheduledAudioClip {
     double start_beat = 0.0;
     double length_beats = 0.0;
     std::shared_ptr<const core::AudioClipBuffer> buffer;
+    double source_offset_beats = 0.0;
 };
 
 /// Per-track timeline playback schedule compiled on the main thread.
@@ -104,6 +110,21 @@ public:
     /// Non-RT: synchronizes tracks, devices, parameters, sends and timeline clips from `project`
     /// while preserving live `ChannelStrip` and `AudioDevice` instances when IDs match.
     void sync_from_project(const core::ProjectModel& project);
+
+    /// Non-RT (M15): when enabled, VST3 plugins (incl. yabridge-bridged Windows plugins, whose
+    /// Wine start takes ~1 s) are instantiated on a loader thread instead of blocking
+    /// `sync_from_project()`. The slot stays empty ("loading") until `poll_async_loads()`
+    /// installs the device. CLAP plugins are always created synchronously (the CLAP spec
+    /// requires the main thread). Disabled by default (offline render, tests, headless).
+    void set_async_plugin_loading(bool enabled) noexcept { async_loading_ = enabled; }
+
+    /// Main thread: installs plugins finished by loader threads; returns true if any changed.
+    bool poll_async_loads();
+
+    /// Main thread: true while the plugin for (`track_id`, `slot_index`) is being created
+    /// (`slot_index` -1 = instrument, 0..3 = inserts; track 0 = Master).
+    [[nodiscard]] bool is_slot_loading(std::uint32_t track_id, int slot_index) const;
+    [[nodiscard]] std::size_t loading_count() const noexcept { return loading_.size(); }
 
     /// Non-RT: captures live plugin state streams (CLAP/VST3) into `project` as Base64 blobs
     /// before saving a `.baccan.json` file (SPEC §12 PS-4, Issue #48).
@@ -185,6 +206,30 @@ private:
     std::vector<std::unique_ptr<ChannelStrip>> strips_;
     std::vector<TrackSchedule> staged_schedules_;
     std::vector<ScheduledAutomationLane> staged_automation_lanes_;
+    // ---- Async plugin loading (M15) ---------------------------------------------------------
+    struct LoadResult {
+        std::uint64_t ticket = 0;
+        std::uint32_t track_id = 0;
+        int slot = -1;
+        core::DeviceInstanceModel model;
+        std::unique_ptr<AudioDevice> device;
+        std::thread::id worker;
+    };
+    /// Creates / keeps / replaces the device in one slot according to `model`.
+    void sync_slot(ChannelStrip& strip, int slot, const core::DeviceInstanceModel& model,
+                   bool is_aux);
+    void clear_slot(ChannelStrip& strip, int slot);
+    void retire_device(std::unique_ptr<AudioDevice> dev);
+    [[nodiscard]] static bool should_load_async(std::string_view plugin_id);
+
+    bool async_loading_ = false;
+    std::uint64_t next_ticket_ = 1;
+    /// (track_id, slot) → (expected plugin id, ticket) for jobs in flight.
+    std::map<std::pair<std::uint32_t, int>, std::pair<std::string, std::uint64_t>> loading_;
+    std::mutex load_mutex_;
+    std::deque<LoadResult> load_done_;  ///< guarded by load_mutex_
+    std::vector<std::thread> loader_threads_;
+
     std::vector<GarbageItem> pending_retire_;
 
     RtThreadPool rt_pool_;

@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace baccan::ui {
 
@@ -19,12 +20,21 @@ struct AppOptions {
     std::filesystem::path save_project_path;
     /// Optional `.wav` path for offline song bounce/export (SPEC PS-6, D-008).
     std::filesystem::path export_wav_path;
+    /// Optional FL Studio `.flp` project to import at startup (replaces the demo song).
+    std::filesystem::path import_flp_path;
+    /// Extra sample folders for the FLP import (in addition to the saved settings).
+    std::vector<std::filesystem::path> flp_sample_dirs;
+    /// Renderer override: "auto", "vulkan" or "opengl" (empty = settings / $BACCAN_RENDERER).
+    std::string renderer;
     /// Optional Unix socket path for the embedded MCP JSON-RPC 2.0 server.
     std::filesystem::path mcp_socket_path;
     /// Optional additional directory from which to load `.so` extensions.
     std::filesystem::path extensions_dir;
     /// Run the embedded MCP server over stdin/stdout (headless AI agent mode).
     bool mcp_stdio = false;
+    /// Open the Settings window at startup.
+    bool open_settings = false;
+    std::string open_settings_section; ///< --settings=SECTION
     /// Discard the saved layout and rebuild the default one.
     bool reset_layout = false;
 };

@@ -61,16 +61,23 @@ void MixerView::draw() {
         return;
     }
 
-    const auto& strips = engine_.graph().strips();
+    // Snapshot the strip pointers: any edit made inside draw_strip() (fader, pan, sends...)
+    // goes through the CommandBus, whose change listener re-syncs the AudioGraph and replaces
+    // its strips vector. Iterating graph().strips() directly would use invalidated iterators.
+    // The ChannelStrip objects themselves stay alive (ownership is moved, not reallocated).
+    strip_snapshot_.clear();
+    for (const auto& s : engine_.graph().strips()) {
+        strip_snapshot_.push_back(s.get());
+    }
 
-    for (const auto& s : strips) {
+    for (audio::ChannelStrip* s : strip_snapshot_) {
         if (s->kind() == audio::TrackKind::Instrument || s->kind() == audio::TrackKind::Audio) {
             draw_strip(*s, strip_w, avail_h);
             ImGui::SameLine();
         }
     }
 
-    for (const auto& s : strips) {
+    for (audio::ChannelStrip* s : strip_snapshot_) {
         if (s->kind() == audio::TrackKind::Aux) {
             draw_strip(*s, strip_w, avail_h);
             ImGui::SameLine();
@@ -132,7 +139,8 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
         if (selected) {
             ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccentDim);
         }
-        const char* label = dev != nullptr ? dev->name() : empty_label;
+        const bool loading = dev == nullptr && engine_.graph().is_slot_loading(tid, slot_idx);
+        const char* label = dev != nullptr ? dev->name() : (loading ? "Loading..." : empty_label);
         if (ImGui::Button(label, ImVec2(inner_w, ImGui::GetFrameHeight() * 0.85F))) {
             device_panel_.select_slot(tid, slot_idx);
             if (kind == audio::TrackKind::Instrument) {

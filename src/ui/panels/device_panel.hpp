@@ -5,6 +5,7 @@
 #include "ui/panel.hpp"
 #include "ui/panels/plugin_window.hpp"
 
+#include <functional>
 #include <array>
 #include <cstdint>
 
@@ -17,6 +18,8 @@ public:
     DevicePanel(audio::AudioEngine& engine, core::CommandBus& command_bus) noexcept;
     ~DevicePanel() override = default;
 
+    /// Replaces the synchronous "Scan Plugins" action (Settings → Plugins background scan).
+    void set_scan_handler(std::function<void()> handler) { scan_handler_ = std::move(handler); }
     void set_plugin_window_manager(panels::PluginWindowManager* mgr) noexcept {
         plugin_windows_ = mgr;
     }
@@ -53,6 +56,7 @@ private:
     int base_octave_ = 4;
     int mouse_held_key_ = -1;
     std::array<bool, 128> key_down_{};
+    std::function<void()> scan_handler_;
 };
 
 } // namespace baccan::ui

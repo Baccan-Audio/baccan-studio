@@ -154,3 +154,106 @@ TEST_CASE("Project save and reload (.baccan.json) round-trip is lossless (SPEC P
 
     std::filesystem::remove_all(tmp_dir);
 }
+
+TEST_CASE("CommandBus batch note and clip edits for multi-selection are single undo steps",
+          "[core][command_bus][selection]") {
+    CommandBus bus(make_first_playable_demo_project());
+    const std::uint32_t tid = bus.create_track(TrackCategory::Instrument, "Keys", 0x5A9BD4FF);
+    REQUIRE(tid != 0);
+    const std::uint32_t cid = bus.create_midi_clip(tid, "Chords", 0.0, 8.0);
+    REQUIRE(cid != 0);
+
+    // Paste three notes in one undo step
+    const std::vector<MidiNote> chord{{0, 60, 100, 0.0, 1.0}, {0, 64, 90, 0.0, 1.0},
+                                      {0, 67, 80, 0.0, 1.0}};
+    const std::size_t undo_before = bus.undo_count();
+    const std::vector<std::uint32_t> ids = bus.add_midi_notes(tid, cid, chord);
+    REQUIRE(ids.size() == 3);
+    REQUIRE(bus.undo_count() == undo_before + 1);
+
+    // Group drag (transpose + move) coalesces into a single undo entry
+    for (int step = 1; step <= 3; ++step) {
+        std::vector<MidiNote> moved = bus.model().find_clip(tid, cid)->notes;
+        for (MidiNote& n : moved) {
+            n.pitch = static_cast<std::uint8_t>(chord[0].pitch + 12);
+            n.start_beat = static_cast<double>(step);
+        }
+        REQUIRE(bus.update_midi_notes(tid, cid, moved, true));
+    }
+    bus.break_coalescing();
+    REQUIRE(bus.undo_count() == undo_before + 2);
+    for (const MidiNote& n : bus.model().find_clip(tid, cid)->notes) {
+        CHECK(n.start_beat == Approx(3.0));
+    }
+
+    // Delete the whole selection at once, then undo restores all three notes
+    REQUIRE(bus.delete_midi_notes(tid, cid, ids));
+    CHECK(bus.model().find_clip(tid, cid)->notes.empty());
+    REQUIRE(bus.undo());
+    CHECK(bus.model().find_clip(tid, cid)->notes.size() == 3);
+
+    // Clip batch move + delete
+    const std::uint32_t cid2 = bus.create_midi_clip(tid, "Lead", 8.0, 4.0);
+    REQUIRE(cid2 != 0);
+    REQUIRE(bus.move_clips({{tid, cid, 4.0}, {tid, cid2, 12.0}}));
+    CHECK(bus.model().find_clip(tid, cid)->start_beat == Approx(4.0));
+    CHECK(bus.model().find_clip(tid, cid2)->start_beat == Approx(12.0));
+    const std::size_t undo_mid = bus.undo_count();
+    REQUIRE(bus.delete_clips({{tid, cid, 0.0}, {tid, cid2, 0.0}}));
+    REQUIRE(bus.undo_count() == undo_mid + 1);
+    CHECK(bus.model().find_clip(tid, cid) == nullptr);
+    CHECK(bus.model().find_clip(tid, cid2) == nullptr);
+    REQUIRE(bus.undo());
+    CHECK(bus.model().find_clip(tid, cid) != nullptr);
+    CHECK(bus.model().find_clip(tid, cid2) != nullptr);
+}
+
+TEST_CASE("M14 markers: add / move / rename / delete are undoable and stay sorted",
+          "[markers][m14]") {
+    baccan::core::CommandBus bus(baccan::core::make_first_playable_demo_project());
+    const auto a = bus.add_marker(16.0, "Chorus", 0xFF0000FFU);
+    const auto b = bus.add_marker(0.0, "Intro");
+    const auto c = bus.add_marker(8.0, "");
+    REQUIRE(a != 0U);
+    REQUIRE(bus.model().markers.size() == 3U);
+    CHECK(bus.model().markers[0].marker_id == b);
+    CHECK(bus.model().markers[1].marker_id == c);
+    CHECK(bus.model().markers[1].name == "Marker " + std::to_string(c)); // default name
+    CHECK(bus.model().markers[2].name == "Chorus");
+
+    // Drag (coalesced) past the chorus → reorders, one undo step
+    REQUIRE(bus.update_marker(c, 20.0, "", 0xE0A030FFU, true));
+    REQUIRE(bus.update_marker(c, 24.0, "", 0xE0A030FFU, true));
+    bus.break_coalescing();
+    CHECK(bus.model().markers.back().marker_id == c);
+    CHECK(bus.model().markers.back().beat == Catch::Approx(24.0));
+    REQUIRE(bus.undo());
+    CHECK(bus.model().find_marker(c)->beat == Catch::Approx(8.0));
+
+    REQUIRE(bus.update_marker(a, 16.0, "Drop", 0x00FF00FFU));
+    CHECK(bus.model().find_marker(a)->name == "Drop");
+    CHECK(bus.model().find_marker(a)->color_rgba == 0x00FF00FFU);
+
+    REQUIRE(bus.delete_marker(b));
+    CHECK(bus.model().find_marker(b) == nullptr);
+    CHECK_FALSE(bus.delete_marker(9999));
+    REQUIRE(bus.undo());
+    CHECK(bus.model().find_marker(b) != nullptr);
+}
+
+TEST_CASE("M14 markers and loop survive save/load", "[markers][m14]") {
+    baccan::core::CommandBus bus(baccan::core::make_first_playable_demo_project());
+    (void)bus.add_marker(4.0, "Verse", 0x3A7BD5FFU);
+    (void)bus.add_marker(12.5, "Bridge");
+    REQUIRE(bus.set_transport_loop(true, 4.0, 12.0));
+
+    const auto json_text = baccan::core::project_to_json_string(bus.model());
+    const auto loaded = baccan::core::project_from_json_string(json_text, {});
+    REQUIRE(loaded.has_value());
+    CHECK(*loaded == bus.model());
+    CHECK(loaded->markers.size() == 2U);
+    CHECK(loaded->markers[1].beat == Catch::Approx(12.5));
+    CHECK(loaded->transport.loop_enabled);
+    CHECK(loaded->transport.loop_end_beats == Catch::Approx(12.0));
+    CHECK(loaded->next_marker_id > loaded->markers[1].marker_id);
+}

@@ -96,14 +96,33 @@ public:
     bool set_transport_loop(bool enabled, double start_beats, double end_beats,
                             bool coalesce = false);
 
+    // ---- Markers (M14) -------------------------------------------------------------------------
+    /// Adds a marker; returns its id (0 on failure). Markers stay sorted by beat.
+    std::uint32_t add_marker(double beat, std::string name, std::uint32_t color_rgba = 0xE0A030FF);
+    /// Moves / renames / recolours a marker. `coalesce` merges consecutive drags into one step.
+    bool update_marker(std::uint32_t marker_id, double beat, std::string name,
+                       std::uint32_t color_rgba, bool coalesce = false);
+    bool delete_marker(std::uint32_t marker_id);
+
     std::uint32_t create_midi_clip(std::uint32_t track_id, std::string name, double start_beat,
                                    double length_beats, std::vector<MidiNote> initial_notes = {});
     std::uint32_t create_audio_clip(std::uint32_t track_id, std::string name, double start_beat,
                                     double length_beats, std::string audio_path,
-                                    std::shared_ptr<const AudioClipBuffer> audio_buffer);
+                                    std::shared_ptr<const AudioClipBuffer> audio_buffer,
+                                    double source_offset_beats = 0.0);
     bool move_resize_clip(std::uint32_t track_id, std::uint32_t clip_id, double new_start_beat,
                           double new_length_beats, bool coalesce = false);
     bool delete_clip(std::uint32_t track_id, std::uint32_t clip_id);
+
+    /// Batch clip reference used by Timeline multi-selection.
+    struct ClipRef {
+        std::uint32_t track_id = 0;
+        std::uint32_t clip_id = 0;
+        double start_beat = 0.0; ///< New start for `move_clips` (ignored by `delete_clips`)
+    };
+    /// Moves several clips in one undo step (`coalesce` merges consecutive drag frames).
+    bool move_clips(const std::vector<ClipRef>& clips, bool coalesce = false);
+    bool delete_clips(const std::vector<ClipRef>& clips);
 
     std::uint32_t add_midi_note(std::uint32_t track_id, std::uint32_t clip_id, std::uint8_t pitch,
                                 std::uint8_t velocity, double start_beat, double length_beats);
@@ -111,6 +130,19 @@ public:
                           std::uint8_t pitch, std::uint8_t velocity, double start_beat,
                           double length_beats, bool coalesce = false);
     bool delete_midi_note(std::uint32_t track_id, std::uint32_t clip_id, std::uint32_t note_id);
+
+    // ---- Batch MIDI note editing (multi-selection, single undo step) ---------------------------
+    /// Adds `notes` (their `note_id` is ignored and reassigned). Returns the new IDs in order.
+    std::vector<std::uint32_t> add_midi_notes(std::uint32_t track_id, std::uint32_t clip_id,
+                                              const std::vector<MidiNote>& notes,
+                                              std::string description = "Add MIDI Notes");
+    /// Replaces pitch/velocity/start/length of every note whose `note_id` matches. When
+    /// `coalesce` is true, consecutive calls on the same clip merge into one undo step (drags).
+    bool update_midi_notes(std::uint32_t track_id, std::uint32_t clip_id,
+                           const std::vector<MidiNote>& notes, bool coalesce = false,
+                           std::string description = "Edit MIDI Notes");
+    bool delete_midi_notes(std::uint32_t track_id, std::uint32_t clip_id,
+                           const std::vector<std::uint32_t>& note_ids);
 
     // ---- Automation Lanes (M6) ----------------------------------------------------------------
     std::uint32_t create_automation_lane(std::uint32_t track_id, AutomationTargetKind target_kind,

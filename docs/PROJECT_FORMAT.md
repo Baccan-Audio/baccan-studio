@@ -9,6 +9,7 @@
 - Stable integer IDs (`id`, `instance_id`) preserved across save/load round-trips (`SPEC PS-2`).
 - External audio referenced by `audio_path` (resolved relative to the project folder when relative, `SPEC PS-3`) and preloaded into RAM (`AudioClipBuffer`) on load (`SPEC CL-2`).
 - Built-in device parameters stored as `{ "id": <param_id>, "value": <normalized_0_to_1> }` arrays; external plugin state stored as `state_b64` blobs (`SPEC PS-4`).
+- `markers` (M14, optional): Timeline section markers sorted by `beat`; `color` is `0xRRGGBBAA` as an integer. Files without markers load unchanged.
 - UI layout is **not** stored in the project but per user in `~/.config/baccan-studio/` (`SPEC PS-5`).
 
 ## Schema (`format_version: 1`)
@@ -23,6 +24,10 @@
     "time_signature": [4, 4],
     "loop": { "enabled": true, "start_beat": 0.0, "end_beat": 16.0 }
   },
+  "markers": [
+    { "id": 1, "beat": 0.0, "name": "Intro", "color": 3768594687 },
+    { "id": 2, "beat": 32.0, "name": "Chorus", "color": 3762965247 }
+  ],
   "tracks": [
     {
       "id": 1,

@@ -7,6 +7,66 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.3.0-alpha.4] - 2026-11-19
+
+### Changed
+
+- **Performance (M15):** VST3 / yabridge plugins are instantiated and activated on loader threads in the GUI (slot shows *Loading...*; loading Nexus no longer freezes the UI: 1230 ms → 4 ms); `has_gui` taken from the scan cache; `Vst3Host::activate()` idempotent; thread-safe `PluginEventLoop`. **Power saving when idle** (Settings → Interface, default on): 60/30/10 fps caps when playing / idle / in the background, woken instantly by input and MCP requests.
+
+## [0.3.0-alpha.3] - 2026-11-19
+
+### Added
+
+- **Loop region & markers (M14):** the Timeline ruler now has a marker lane, an editable loop strip and the time strip. Markers: add (double-click / `Ctrl+M`), drag, rename, recolour, delete, jump (click / `Ctrl+←/→`), "loop to next marker". Loop: drag to create / resize / move, double-click or `Ctrl+L` toggle, loop selected clips / whole song / bar; *Loop* button in the transport bar. Markers are undoable (`CommandBus::add_marker / update_marker / delete_marker`) and saved in `.baccan.json`. MCP `transport_set_loop`, `marker_add|update|delete` (markers in `baccan://project/summary`); CLI `baccan_ctl.py loop`, `markers`. FL Studio import maps playlist markers.
+
+### Fixed
+
+- **VST3 `Linux::IRunLoop` IID** was wrong, so plugins (and yabridge) could not obtain the host run loop from `IPlugFrame`. yabridge fell back to "naive GUI function execution", leaving bridged Windows plugin editors (e.g. reFX Nexus) black and unresponsive. The IID now matches the Steinberg SDK and a regression test pins the Linux GUI interface IDs.
+
+## [0.3.0-alpha.2] - 2026-11-19
+
+### Added
+
+- **Vulkan renderer (M13)** with automatic OpenGL fallback ([D-010](docs/DECISIONS.md#d-010)): `ui::Renderer` abstraction, Vulkan device/swapchain via SDL3 + ImGui Vulkan backend with multi-viewport, integrated-GPU-first device selection (Settings → Interface → Vulkan GPU), VSync via present mode, swapchain readback for `--screenshot`. Setting `renderer` (`auto`/`vulkan`/`opengl`), `--renderer=`, `$BACCAN_RENDERER`. The menu bar and startup log show the active renderer and GPU.
+
+## [0.3.0-alpha.1] - 2026-11-19
+
+M12 — Settings & Preferences, FL Studio import, MCP HTTP transport, VST3 / yabridge hosting fixes.
+
+### Added
+
+- **Settings window (M12)** — Edit → Settings… (`Ctrl+,`, `--settings[=SECTION]`), see [docs/SETTINGS.md](docs/SETTINGS.md):
+  - **Audio:** backend status (JACK / PipeWire / simulated), requested buffer size & sample rate (`PIPEWIRE_LATENCY` / `PIPEWIRE_RATE`, `jack_set_buffer_size` on plain JACK), output/input port selection, xruns/CPU, *Apply & restart engine*; detection of a lost JACK server (`jack_on_shutdown`).
+  - **MIDI:** per-device input selection or "connect all", hot-plug reconnection.
+  - **Plugins:** custom CLAP/VST3 folders, background rescan with progress/cancel, crashed/failed list; **Windows plugins in Wine prefixes** (Wine, Bottles, Lutris, PlayOnLinux) with yabridge status and one-click *Add to yabridge & sync*.
+  - **MCP / AI:** enable/disable (SPEC AI-4), socket path, **local HTTP transport** (Streamable HTTP `POST /mcp` + legacy SSE `GET /sse`, loopback-only with Host/Origin checks, SPEC AI-2).
+  - **Interface:** video driver, VSync, UI scale; **Library:** Browser and FLP sample folders.
+  - MCP resource `baccan://settings`, tool `settings_set` (merge-patch / dotted path); CLI `baccan_ctl.py settings [get|set]`.
+
+- **Timeline:** right-click context menu on track headers / empty lane space (Rename, Mute, Solo, Record Arm, **Delete Track**, all undoable).
+- **Timeline:** continuous playhead scrubbing — click & drag on the ruler, on the playhead line/handle, or on empty lane space (Shift snaps to grid, auto-scroll at the edges).
+- **Timeline:** clip multi-selection (Ctrl+Click toggle, Shift+Click add, Ctrl/Shift+drag box selection, Ctrl+A, Esc, Del) with group move and group delete.
+- **Piano Roll:** note multi-selection (Ctrl+Click, Shift+Click, Ctrl/Shift+drag box selection) with group move/resize/velocity edit, plus shortcuts Ctrl+A, Esc, Del, Ctrl+C/X/V (paste at playhead), Ctrl+D (duplicate), Up/Down (transpose, Shift = octave), Left/Right (nudge by snap step).
+- `CommandBus` batch APIs `add_midi_notes`, `update_midi_notes`, `delete_midi_notes`, `move_clips`, `delete_clips` so every multi-selection edit is a single undo step.
+- **FL Studio import** (`.flp`, FL 12 → 26): **File → Import FL Studio Project**, `--import-flp` / `--flp-samples`, MCP `project_import_flp`, `baccan_ctl.py import-flp`. Converts tempo, channels (mapped to `baccan.synth` presets / `baccan.drums`), patterns, playlist, audio clips (WAV), Sampler one-shots, mixer levels and effects, with a conversion report and remembered sample folders. See [docs/FLP_IMPORT.md](docs/FLP_IMPORT.md).
+- **MCP:** new tools `clip_create_audio` (WAV import with `source_offset_beats`), `clip_delete`, `track_rename`, `track_remove`.
+- **Audio clips:** `source_offset_beats` (start position inside the source file), persisted in `.baccan.json`, honoured by playback and the Timeline waveform.
+
+### Fixed
+
+- **VST3 hosting:** crash when unloading/scanning bridged Windows plugins (e.g. reFX Nexus via yabridge) — `Vst3Host` destroyed the host context / component handler before terminating the plugin (use-after-free). Teardown now follows the VST3 order; the in-component controller reference is released; the host context implements `IHostApplication`; separate controllers are connected through `IConnectionPoint` and receive the component state.
+- **VST3 hosting:** crash in the audio thread as soon as a bridged instrument (reFX Nexus via yabridge) processed audio — the host always passed one stereo input + one stereo output bus. The real bus layout is now queried (`getBusCount` / `getBusInfo`), every bus gets preallocated buffers, only main buses are activated, and the main output is copied to the track (mono → both sides).
+- **VST3 performance:** the Device Rack froze the UI and starved the audio thread (repeating buffer) with bridged plugins — every UI frame `has_gui()` created and destroyed a full plugin editor and all parameters were re-formatted through `getParamStringByValue()` (an IPC round-trip to Wine per parameter). The GUI probe is now done once and formatted values are cached until they change (Nexus: ~240 fps, 0 xruns).
+- **MCP:** `baccan://project/summary` now includes an `engine` object (backend, sample rate, buffer, CPU load, xruns).
+- **VST3 ABI:** `Event` was 56 bytes instead of 48 (union alignment) and `ProcessContext` 104 instead of 112 (`FrameRate` is 8 bytes) — plugins reading note events could overwrite memory. Layouts fixed and guarded by `static_assert`s; the process context now flags tempo / time signature as valid.
+- **Plugin scan:** out-of-process scan drains the worker pipe while waiting (Wine helpers inheriting it could block the read) and allows 45 s for yabridge plugins (cold Wine start), 8 s otherwise.
+- **Settings → Plugins:** Wine prefixes named `~/.wine-*` / `~/.wine_*` and prefixes referenced by yabridge's `plugin_dirs` are detected.
+
+- **MCP:** crash when driving the GUI over the Unix socket — socket requests mutated `ProjectModel` from the service thread while the UI thread was reading it. Requests are now executed on the UI thread (`McpServer::pump_main_thread_requests()`).
+- **MCP:** a second instance (or its shutdown) could delete the socket file of a running instance, leaving it unreachable. Live sockets are no longer stolen and `stop()` unlinks only its own socket.
+- **Mixer:** crash when moving a fader / pan / send with many tracks — the edit re-synced the `AudioGraph`, replacing the strips vector while `MixerView::draw()` was iterating it. The mixer now iterates a per-frame snapshot of strip pointers.
+- **Timeline:** audio clip waveform is now drawn at the correct time scale (tempo-aware) instead of being stretched over the clip.
+
 ## [0.2.0-alpha] - 2026-11-19
 
 First **v0.2.0-alpha** milestone release consolidating **M5.5 → M11** under the **Baccan Audio** (`@Baccan-Audio`) organization:

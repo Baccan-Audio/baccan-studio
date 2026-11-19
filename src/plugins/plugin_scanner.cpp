@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <nlohmann/json.hpp>
 #include <sys/types.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -600,28 +601,38 @@ std::vector<PluginDescriptor> PluginScanner::scan_binary_out_of_process(
     std::array<char, 1024> buf{};
     int status = 0;
     bool finished = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+    // Bridged Windows plugins start a Wine process (cold prefix start can take >10 s).
+    const auto timeout = detect_yabridge_binary(candidate_path) ? std::chrono::milliseconds(45000)
+                                                                : std::chrono::milliseconds(8000);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
 
+    // Drain the pipe while waiting (a full pipe would block the worker) and never block on
+    // read(): Wine helper processes spawned by yabridge may inherit the pipe and keep it open.
+    const auto drain = [&](int timeout_ms) {
+        pollfd pfd{pipe_fds[0], POLLIN, 0};
+        while (::poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN) != 0) {
+            const ssize_t n = ::read(pipe_fds[0], buf.data(), buf.size());
+            if (n <= 0) {
+                break;
+            }
+            output.append(buf.data(), static_cast<std::size_t>(n));
+            timeout_ms = 0;
+        }
+    };
     while (std::chrono::steady_clock::now() < deadline) {
+        drain(5);
         const pid_t w = ::waitpid(pid, &status, WNOHANG);
         if (w == pid) {
             finished = true;
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     if (!finished) {
         ::kill(pid, SIGKILL);
         (void)::waitpid(pid, &status, 0);
     } else {
-        for (;;) {
-            const ssize_t n = ::read(pipe_fds[0], buf.data(), buf.size());
-            if (n <= 0) {
-                break;
-            }
-            output.append(buf.data(), static_cast<std::size_t>(n));
-        }
+        drain(50);
     }
     ::close(pipe_fds[0]);
 
@@ -656,16 +667,40 @@ std::vector<PluginDescriptor> PluginScanner::scan_binary_out_of_process(
     return parsed;
 }
 
+std::vector<std::filesystem::path> PluginScanner::search_paths(
+    const std::vector<std::filesystem::path>& extra) {
+    std::vector<std::filesystem::path> paths = default_search_paths();
+    for (const auto& p : extra) {
+        auto norm = p.lexically_normal();
+        if (norm.has_parent_path() && !norm.has_filename()) {
+            norm = norm.parent_path(); // "/a/b/" → "/a/b"
+        }
+        if (!p.empty() && std::ranges::find(paths, norm) == paths.end()) {
+            paths.push_back(norm);
+        }
+    }
+    return paths;
+}
+
 std::size_t PluginScanner::scan_directories(
     const std::vector<std::filesystem::path>& directories,
-    bool                                      out_of_process) {
+    bool                                      out_of_process,
+    const ScanProgress&                       progress) {
     std::vector<std::filesystem::path> candidates;
     for (const auto& dir : directories) {
         collect_candidate_binaries(dir, candidates);
     }
+    // Overlapping search paths (e.g. ~/.vst3 and ~/.vst3/yabridge) must not scan twice.
+    std::ranges::sort(candidates);
+    candidates.erase(std::ranges::unique(candidates).begin(), candidates.end());
 
     std::size_t added_or_updated = 0;
+    std::size_t done = 0;
     for (const auto& candidate : candidates) {
+        if (progress && !progress(done, candidates.size(), candidate)) {
+            break;
+        }
+        ++done;
         auto scanned = out_of_process ? scan_binary_out_of_process(candidate)
                                       : scan_single_binary_in_process(candidate);
         const std::scoped_lock lock(mutex_);
@@ -786,7 +821,11 @@ std::unique_ptr<audio::AudioDevice> PluginScanner::create_device(
         if (cid_hex.starts_with("vst3.")) {
             cid_hex.remove_prefix(5);
         }
-        return Vst3Host::create(desc.binary_path, cid_hex);
+        auto host = Vst3Host::create(desc.binary_path, cid_hex);
+        if (host != nullptr && desc.status == ScanStatus::Ok) {
+            host->set_has_gui_hint(desc.has_gui); // avoid creating an editor just to probe
+        }
+        return host;
     }
     return nullptr;
 }

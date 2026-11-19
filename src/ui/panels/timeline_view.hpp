@@ -5,8 +5,11 @@
 #include "ui/panel.hpp"
 #include "ui/panels/piano_roll_view.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace baccan::ui {
 
@@ -32,6 +35,16 @@ public:
     [[nodiscard]] std::uint32_t selected_track_id() const noexcept { return selected_track_id_; }
     [[nodiscard]] std::uint32_t selected_clip_id() const noexcept { return selected_clip_id_; }
 
+    // ---- Loop region & markers (M14), also used by global shortcuts / transport bar ----------
+    void toggle_loop();
+    /// Sets (and enables) the loop region; `coalesce` merges drag frames into one undo step.
+    void set_loop(bool enabled, double start_beat, double end_beat, bool coalesce = false);
+    void loop_selection();     ///< Loop around the selected clips (or the selected track's clips)
+    void loop_whole_song();
+    void add_marker_at_playhead();
+    void jump_to_marker(int direction); ///< -1 previous, +1 next (relative to the playhead)
+    void seek_to_beat(double beat);
+
 private:
     enum class ClipDragMode : std::uint8_t {
         None = 0,
@@ -40,6 +53,41 @@ private:
     };
 
     [[nodiscard]] double snap_beat(double beat) const noexcept;
+    void draw_track_context_menu();
+
+    struct RulerGeometry {
+        float lane_x0;
+        float end_x;
+        float marker_y0;
+        float loop_y0;
+        float time_y0;
+        float bottom;
+        float scale;
+    };
+    /// Marker lane + loop strip interaction and drawing. Clears `left_clicked` / `right_clicked`
+    /// when the event was consumed by the ruler.
+    void handle_ruler(ImDrawList* dl, const RulerGeometry& g, bool hovered, bool& left_clicked,
+                      bool& right_clicked, bool double_clicked);
+    void draw_ruler_popups();
+    [[nodiscard]] float beat_to_x(double beat, float lane_x0) const noexcept {
+        return lane_x0 + (static_cast<float>(beat) - scroll_beats_) * pixels_per_beat_;
+    }
+    [[nodiscard]] double x_to_beat(float x, float lane_x0) const noexcept {
+        return std::max(0.0, static_cast<double>(scroll_beats_) +
+                                 static_cast<double>(x - lane_x0) /
+                                     static_cast<double>(pixels_per_beat_));
+    }
+
+    enum class RulerDrag : std::uint8_t { None, LoopCreate, LoopStart, LoopEnd, LoopMove, Marker };
+    RulerDrag ruler_drag_ = RulerDrag::None;
+    double ruler_anchor_beat_ = 0.0;
+    double ruler_orig_start_ = 0.0;
+    double ruler_orig_end_ = 0.0;
+    std::uint32_t ruler_marker_id_ = 0;
+    bool ruler_moved_ = false;
+    std::uint32_t ctx_marker_id_ = 0;
+    double ctx_ruler_beat_ = 0.0;
+    std::array<char, 64> marker_name_buf_{};
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
@@ -68,6 +116,30 @@ private:
     std::uint32_t drag_auto_point_ = 0;
     float drag_auto_y0_ = 0.0F;
     float drag_auto_y1_ = 0.0F;
+
+    // Playhead scrubbing (ruler / empty lane / playhead line drag)
+    bool scrubbing_playhead_ = false;
+    double last_scrub_beat_ = -1.0;
+
+    // Track header right-click context menu
+    std::uint32_t ctx_track_id_ = 0;
+    std::array<char, 64> rename_buf_{};
+
+    // Clip multi-selection (Ctrl/Shift+Click, Ctrl/Shift+drag box, Ctrl+A)
+    [[nodiscard]] bool is_clip_selected(std::uint32_t track_id, std::uint32_t clip_id) const noexcept;
+    void select_clip_only(std::uint32_t track_id, std::uint32_t clip_id);
+    void add_clip_to_selection(std::uint32_t track_id, std::uint32_t clip_id);
+    void toggle_clip_selection(std::uint32_t track_id, std::uint32_t clip_id);
+    void clear_clip_selection() noexcept;
+    void prune_clip_selection();
+    void handle_shortcuts();
+
+    std::vector<core::CommandBus::ClipRef> selected_clips_;
+    std::vector<core::CommandBus::ClipRef> drag_group_orig_; ///< start_beat = original start
+    bool marquee_active_ = false;
+    bool marquee_additive_ = false;
+    double marquee_beat0_ = 0.0;
+    float marquee_y0_ = 0.0F;
 };
 
 } // namespace baccan::ui

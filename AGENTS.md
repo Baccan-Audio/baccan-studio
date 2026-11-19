@@ -8,7 +8,8 @@ The rules here are **binding**.
 1. Read [ROADMAP.md](ROADMAP.md) and work **only** on the current milestone, in the listed order.
 2. Do not start the next milestone until the current one's *Acceptance* section is fully satisfied (clean build + green tests).
 3. When done, update ROADMAP, CHANGELOG and, if needed, `docs/`. Close the matching GitHub issue.
-4. Everything in the repository is written in **English**.
+4. Keep [docs/PROGRESS.md](docs/PROGRESS.md) current (state at the top, log at the bottom) and commit often, so work can be resumed in a new session.
+5. Everything in the repository is written in **English**.
 
 ## Non-negotiable invariants
 

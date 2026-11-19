@@ -1,0 +1,78 @@
+# Settings & Preferences (M12)
+
+**Edit → Settings…** (`Ctrl+,`, or `baccan-studio --settings[=SECTION]`) manages every per-user
+preference. Values live in `~/.config/baccan-studio/settings.json`, are validated on load
+(out-of-range values fall back to defaults) and are also reachable by AI agents and scripts:
+
+- MCP resource `baccan://settings` (full JSON) and tool `settings_set`
+  (`{"path": "audio.requested_buffer_size", "value": 256}` or `{"patch": {...}}` — JSON merge-patch)
+- CLI: `python3 tools/baccan_ctl.py settings [get|set] [path] [value]`
+
+Changes made through MCP are applied on the next UI frame (so a request can even disable the
+transport it arrived on).
+
+## Sections
+
+| Section | Settings | Applied |
+|---------|----------|---------|
+| **Audio** | Backend status (JACK / PipeWire / simulated clock), sample rate, buffer, latency, CPU, xruns; requested buffer size and sample rate; master out L/R and input L/R ports (automatic = first physical ports) | *Apply & restart audio engine* (≈ 100 ms, project kept) |
+| **MIDI** | Connect all MIDI sources automatically, or pick devices; live status | Immediately; hot-plugged devices are reconnected automatically |
+| **Plugins** | Default + custom CLAP/VST3 folders, out-of-process scan, background rescan with progress/cancel, crashed/failed list | Rescan |
+| **Plugins → Windows plugins** | Wine prefix detection, plugin folders found, yabridge status, *Add to yabridge & sync* | On demand |
+| **MCP / AI** | Enable server (SPEC AI-4), socket path, HTTP transport + port (SPEC AI-2), client config snippet | Immediately |
+| **Interface** | Video driver and renderer (Auto/Vulkan/OpenGL) + Vulkan GPU (next start), VSync, power saving when idle, UI scale (or follow display), reset layout | Immediately (driver/renderer: next start) |
+| **Library** | Browser sample folders, FL Studio import sample folders | Immediately |
+
+## Audio backend notes
+
+- Baccan talks to **JACK** (`libjack`). On PipeWire systems this works through the PipeWire JACK
+  bridge (`pipewire-jack`, run with `pw-jack` or with the system-wide libjack replacement). When
+  no server answers, Baccan runs on a simulated clock (no sound) and Settings → Audio says so.
+- **Buffer size:** on PipeWire it is requested per application via `PIPEWIRE_LATENCY=<frames>/<rate>`
+  (the graph runs at the smallest request); on plain JACK `jack_set_buffer_size()` changes the
+  server buffer. Requests are rounded to a power of two between 32 and 4096 frames.
+- **Sample rate:** requested via `PIPEWIRE_RATE=1/<rate>`; PipeWire switches only to rates listed in
+  `default.clock.allowed-rates` and when no other stream holds the device. Plain JACK uses the
+  server rate.
+- If the JACK server disappears while running, the status bar reports it; use *Restart audio
+  engine* once the server is back.
+
+## Windows plugins (Wine + yabridge)
+
+Baccan cannot load Windows `.dll`/`.vst3` binaries directly. [yabridge](https://github.com/robbert-vdh/yabridge)
+creates Linux bridge plugins for them:
+
+1. Baccan looks for Wine prefixes: `$WINEPREFIX`, `~/.wine`, `~/.local/share/wineprefixes/*`,
+   Bottles (`~/.local/share/bottles/bottles/*`, Flatpak `~/.var/app/com.usebottles.bottles/…`),
+   Lutris (`~/Games/*`), PlayOnLinux (`~/.PlayOnLinux/wineprefix/*`) and any extra prefix you add.
+2. In each prefix it lists the standard plugin folders (`Common Files/VST3`, `Common Files/CLAP`,
+   `VstPlugins`, `Steinberg/VstPlugins`, …) with the number of plugins found.
+3. A folder is **bridged** when it (or a parent) is registered in yabridgectl
+   (`~/.config/yabridgectl/config.toml`, `plugin_dirs`).
+4. *Add to yabridge & sync* runs `yabridgectl add <folder>` for each unbridged folder and
+   `yabridgectl sync`, then rescans. Bridged plugins appear in `~/.vst3/yabridge` and
+   `~/.clap/yabridge` (always scanned).
+
+VST2 folders are listed but marked unsupported: yabridge bridges VST2 plugins as VST2, a format
+Baccan does not host.
+
+## MCP HTTP transport
+
+Disabled by default. When enabled it listens on `127.0.0.1:<port>` (default 8765) only:
+
+- **Streamable HTTP:** `POST /mcp` with one JSON-RPC message or a batch → `application/json`
+  response (`202 Accepted` for notifications). `GET /mcp` → 405 (no server-initiated stream).
+- **Legacy HTTP+SSE:** `GET /sse` opens an event stream announcing
+  `event: endpoint` → `/messages?session_id=…`; `POST` JSON-RPC there, responses arrive as
+  `event: message`.
+- `GET /health` → `ok`.
+- Requests whose `Host` or `Origin` is not loopback get `403` (DNS-rebinding protection).
+
+Client configuration example: `{ "mcpServers": { "baccan": { "url": "http://127.0.0.1:8765/mcp" } } }`.
+
+## Power saving (M15)
+
+With **Power saving when idle** (default on) the UI no longer redraws at the monitor refresh
+rate when nothing happens: 60 fps while playing (30 in the background), 30 fps when stopped and
+focused, 10 fps when stopped in the background. Any input, plugin loading or an MCP request
+(the transport threads push an `SDL_EVENT_USER`) wakes the loop immediately.

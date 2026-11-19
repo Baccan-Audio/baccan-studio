@@ -18,6 +18,15 @@ namespace {
 
 using json = nlohmann::json;
 
+json markers_to_json(const std::vector<MarkerModel>& markers) {
+    json arr = json::array();
+    for (const MarkerModel& m : markers) {
+        arr.push_back({{"id", m.marker_id}, {"beat", m.beat}, {"name", m.name},
+                       {"color", m.color_rgba}});
+    }
+    return arr;
+}
+
 std::string color_to_hex(std::uint32_t rgba) {
     char buf[16]{};
     const unsigned r = (rgba >> 24U) & 0xFFU;
@@ -170,6 +179,9 @@ json track_to_json(const TrackModel& trk) {
             cj["notes"] = std::move(notes_arr);
         } else {
             cj["audio_path"] = clp.audio_path;
+            if (clp.source_offset_beats != 0.0) {
+                cj["source_offset_beats"] = clp.source_offset_beats;
+            }
         }
         clips_arr.push_back(std::move(cj));
     }
@@ -285,6 +297,7 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                 }
             } else if (clp.kind == ClipKind::Audio) {
                 clp.audio_path = cj.value("audio_path", std::string{});
+                clp.source_offset_beats = std::max(0.0, cj.value("source_offset_beats", 0.0));
                 if (!clp.audio_path.empty()) {
                     std::filesystem::path wav_p(clp.audio_path);
                     if (wav_p.is_relative() && !base_dir.empty()) {
@@ -372,6 +385,7 @@ std::string project_to_json_string(const ProjectModel& project) {
                   {"end_beat", project.transport.loop_end_beats},
               }},
          }},
+        {"markers", markers_to_json(project.markers)},
         {"tracks", std::move(tracks_arr)},
         {"aux_tracks", std::move(aux_arr)},
         {"master",
@@ -426,6 +440,21 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
             proj.transport.loop_start_beats = lp.value("start_beat", 0.0);
             proj.transport.loop_end_beats = lp.value("end_beat", 16.0);
         }
+    }
+
+    if (root.contains("markers") && root["markers"].is_array()) {
+        for (const auto& mj : root["markers"]) {
+            if (!mj.is_object()) {
+                continue;
+            }
+            MarkerModel m;
+            m.marker_id = mj.value("id", 0U);
+            m.beat = std::max(0.0, mj.value("beat", 0.0));
+            m.name = mj.value("name", std::string{"Marker"});
+            m.color_rgba = mj.value("color", 0xE0A030FFU);
+            proj.markers.push_back(std::move(m));
+        }
+        std::ranges::stable_sort(proj.markers, {}, &MarkerModel::beat);
     }
 
     if (root.contains("tracks") && root["tracks"].is_array()) {
@@ -503,6 +532,14 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
     proj.next_instance_id = max_inst + 1;
     proj.next_lane_id = max_lane + 1;
     proj.next_point_id = max_pt + 1;
+    std::uint32_t max_marker = 0;
+    for (MarkerModel& m : proj.markers) {
+        if (m.marker_id == 0U) {
+            m.marker_id = ++max_marker + 100000U; // legacy files without ids
+        }
+        max_marker = std::max(max_marker, m.marker_id);
+    }
+    proj.next_marker_id = max_marker + 1;
 
     return proj;
 }

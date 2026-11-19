@@ -251,7 +251,8 @@ public:
 /// Host IPlugFrame + Linux::IRunLoop + IComponentHandler implementation (SPEC PL-5).
 struct Vst3Host::HostFrameAndRunLoop final : public vst3::IPlugFrame,
                                              public vst3::IRunLoop,
-                                             public vst3::IComponentHandler {
+                                             public vst3::IComponentHandler,
+                                             public vst3::IHostApplication {
     Vst3Host* owner = nullptr;
     std::vector<std::pair<vst3::IEventHandler*, int>> fd_handlers;
     std::vector<std::pair<vst3::ITimerHandler*, std::uint32_t>> timer_handlers;
@@ -287,11 +288,33 @@ struct Vst3Host::HostFrameAndRunLoop final : public vst3::IPlugFrame,
             *obj = static_cast<vst3::IComponentHandler*>(this);
             return vst3::kResultOk;
         }
+        if (vst3::tuid_equal(iid, vst3::kIHostApplicationIid)) {
+            *obj = static_cast<vst3::IHostApplication*>(this);
+            return vst3::kResultOk;
+        }
         *obj = nullptr;
         return vst3::kNoInterface;
     }
     vst3::uint32 addRef() override { return 1; }
     vst3::uint32 release() override { return 1; }
+
+    // IHostApplication
+    vst3::tresult getName(vst3::char16 name[128]) override {
+        static constexpr char kName[] = "Baccan Studio";
+        std::size_t i = 0;
+        for (; kName[i] != '\0' && i < 127; ++i) {
+            name[i] = static_cast<vst3::char16>(kName[i]);
+        }
+        name[i] = 0;
+        return vst3::kResultOk;
+    }
+    vst3::tresult createInstance(vst3::TUID /*cid*/, vst3::TUID /*iid*/, void** obj) override {
+        // IMessage / IAttributeList are not provided: plugins fall back to direct calls.
+        if (obj != nullptr) {
+            *obj = nullptr;
+        }
+        return vst3::kNoInterface;
+    }
 
     vst3::tresult resizeView(vst3::IPlugView* view, vst3::ViewRect* new_size) override {
         if (view == nullptr || new_size == nullptr) {
@@ -391,13 +414,32 @@ Vst3Host::Vst3Host() noexcept
     : host_frame_(std::make_unique<HostFrameAndRunLoop>(this)) {}
 
 Vst3Host::~Vst3Host() {
+    // VST3 teardown order matters: the host context / component handler (host_frame_) must
+    // outlive every plugin object, because plugins (and yabridge proxies) release the handler
+    // and call back into the host while terminating. Destroying it first caused a
+    // use-after-free crash with bridged Windows plugins (e.g. reFX Nexus via yabridge).
     detach_gui();
     deactivate();
-    host_frame_.reset();
 
-    if (controller_ != nullptr && controller_is_separate_) {
-        controller_->terminate();
-        controller_->release();
+    if (component_cp_ != nullptr && controller_cp_ != nullptr) {
+        component_cp_->disconnect(controller_cp_);
+        controller_cp_->disconnect(component_cp_);
+    }
+    if (component_cp_ != nullptr) {
+        component_cp_->release();
+        component_cp_ = nullptr;
+    }
+    if (controller_cp_ != nullptr) {
+        controller_cp_->release();
+        controller_cp_ = nullptr;
+    }
+
+    if (controller_ != nullptr) {
+        controller_->setComponentHandler(nullptr);
+        if (controller_is_separate_) {
+            controller_->terminate();
+        }
+        controller_->release(); // created instance or queryInterface reference
         controller_ = nullptr;
     }
     if (processor_ != nullptr) {
@@ -421,6 +463,7 @@ Vst3Host::~Vst3Host() {
         ::dlclose(dl_handle_);
         dl_handle_ = nullptr;
     }
+    host_frame_.reset();
 }
 
 std::unique_ptr<Vst3Host> Vst3Host::create(std::string_view bundle_or_so_path,
@@ -521,7 +564,7 @@ bool Vst3Host::init_plugin(std::string_view bundle_or_so_path, std::string_view 
         return false;
     }
     component_ = static_cast<vst3::IComponent*>(comp_raw);
-    if (component_->initialize(static_cast<vst3::IPlugFrame*>(host_frame_.get())) !=
+    if (component_->initialize(static_cast<vst3::IHostApplication*>(host_frame_.get())) !=
         vst3::kResultOk) {
         return false;
     }
@@ -549,7 +592,7 @@ bool Vst3Host::init_plugin(std::string_view bundle_or_so_path, std::string_view 
                     &ctrl_raw) == vst3::kResultOk &&
                 ctrl_raw != nullptr) {
                 controller_ = static_cast<vst3::IEditController*>(ctrl_raw);
-                controller_->initialize(static_cast<vst3::IPlugFrame*>(host_frame_.get()));
+                controller_->initialize(static_cast<vst3::IHostApplication*>(host_frame_.get()));
                 controller_is_separate_ = true;
             }
         }
@@ -559,13 +602,106 @@ bool Vst3Host::init_plugin(std::string_view bundle_or_so_path, std::string_view 
         controller_->setComponentHandler(host_frame_.get());
     }
 
-    component_->activateBus(vst3::kAudio, vst3::kInput, 0, 1);
-    component_->activateBus(vst3::kAudio, vst3::kOutput, 0, 1);
-    component_->activateBus(vst3::kEvent, vst3::kInput, 0, 1);
+    // Separate controller: connect component ↔ controller and sync the component state, as
+    // required by the VST3 host workflow (many plugins rely on these messages).
+    if (controller_ != nullptr && controller_is_separate_) {
+        void* comp_cp = nullptr;
+        void* ctrl_cp = nullptr;
+        if (component_->queryInterface(vst3::kIConnectionPointIid.data(), &comp_cp) ==
+                vst3::kResultOk &&
+            comp_cp != nullptr &&
+            controller_->queryInterface(vst3::kIConnectionPointIid.data(), &ctrl_cp) ==
+                vst3::kResultOk &&
+            ctrl_cp != nullptr) {
+            component_cp_ = static_cast<vst3::IConnectionPoint*>(comp_cp);
+            controller_cp_ = static_cast<vst3::IConnectionPoint*>(ctrl_cp);
+            component_cp_->connect(controller_cp_);
+            controller_cp_->connect(component_cp_);
+        } else {
+            if (comp_cp != nullptr) {
+                static_cast<vst3::IConnectionPoint*>(comp_cp)->release();
+            }
+            if (ctrl_cp != nullptr) {
+                static_cast<vst3::IConnectionPoint*>(ctrl_cp)->release();
+            }
+        }
+        std::vector<std::uint8_t> state(1U << 20U);
+        BufferBStream out(state.data(), state.size());
+        if (component_->getState(&out) == vst3::kResultOk && out.bytes_written() > 0 &&
+            out.bytes_written() <= state.size()) {
+            BufferBStream in(state.data(), out.bytes_written());
+            controller_->setComponentState(&in);
+        }
+    }
+
+    setup_buses();
 
     cache_parameters();
     activate(48000.0, 1024);
     return true;
+}
+
+void Vst3Host::setup_buses() {
+    // Use the plugin's real bus layout: instruments usually have no audio input and may have
+    // several outputs. Passing a bus the plugin does not have crashes bridges such as yabridge.
+    const auto count = [this](vst3::int32 media, vst3::int32 dir) {
+        return std::min<std::size_t>(
+            static_cast<std::size_t>(std::max(0, component_->getBusCount(media, dir))), kMaxBuses);
+    };
+    num_in_buses_ = count(vst3::kAudio, vst3::kInput);
+    num_out_buses_ = count(vst3::kAudio, vst3::kOutput);
+
+    std::array<vst3::int32, kMaxBuses> in_ch{};
+    std::array<vst3::int32, kMaxBuses> out_ch{};
+    std::size_t total = 0;
+    const auto channels = [this, &total](vst3::int32 dir, std::size_t idx) {
+        vst3::BusInfo info{};
+        vst3::int32 ch = 2;
+        if (component_->getBusInfo(vst3::kAudio, dir, static_cast<vst3::int32>(idx), info) ==
+            vst3::kResultOk) {
+            ch = std::clamp<vst3::int32>(info.channel_count, 0,
+                                         static_cast<vst3::int32>(kMaxBusChannels));
+        }
+        total += static_cast<std::size_t>(ch);
+        return ch;
+    };
+    for (std::size_t i = 0; i < num_in_buses_; ++i) {
+        in_ch[i] = channels(vst3::kInput, i);
+    }
+    for (std::size_t i = 0; i < num_out_buses_; ++i) {
+        out_ch[i] = channels(vst3::kOutput, i);
+    }
+
+    channel_scratch_.assign(std::max<std::size_t>(total, 1U) * kBlockFrames, 0.0F);
+    channel_ptrs_.assign(std::max<std::size_t>(total, 1U), nullptr);
+    for (std::size_t c = 0; c < total; ++c) {
+        channel_ptrs_[c] = channel_scratch_.data() + c * kBlockFrames;
+    }
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < num_in_buses_; ++i) {
+        in_buses_[i] = {};
+        in_buses_[i].num_channels = in_ch[i];
+        in_buses_[i].channel_buffers32 = channel_ptrs_.data() + next;
+        next += static_cast<std::size_t>(in_ch[i]);
+    }
+    for (std::size_t i = 0; i < num_out_buses_; ++i) {
+        out_buses_[i] = {};
+        out_buses_[i].num_channels = out_ch[i];
+        out_buses_[i].channel_buffers32 = channel_ptrs_.data() + next;
+        next += static_cast<std::size_t>(out_ch[i]);
+    }
+
+    // Activate only the main buses (index 0); auxiliary buses stay inactive but still get
+    // valid buffers in ProcessData as the VST3 spec requires.
+    if (num_in_buses_ > 0U) {
+        component_->activateBus(vst3::kAudio, vst3::kInput, 0, 1);
+    }
+    if (num_out_buses_ > 0U) {
+        component_->activateBus(vst3::kAudio, vst3::kOutput, 0, 1);
+    }
+    if (component_->getBusCount(vst3::kEvent, vst3::kInput) > 0) {
+        component_->activateBus(vst3::kEvent, vst3::kInput, 0, 1);
+    }
 }
 
 void Vst3Host::cache_parameters() noexcept {
@@ -597,9 +733,14 @@ void Vst3Host::activate(double sample_rate, std::uint32_t max_frames) noexcept {
     if (component_ == nullptr || processor_ == nullptr) {
         return;
     }
+    const double sr = sample_rate > 1000.0 ? sample_rate : 48000.0;
+    const std::uint32_t mf = std::clamp(max_frames, 1U, 4096U);
+    if (active_ && processing_ && sr == sample_rate_ && mf == max_frames_) {
+        return; // already configured: avoid plugin round-trips (IPC to Wine for yabridge)
+    }
     deactivate();
-    sample_rate_ = sample_rate > 1000.0 ? sample_rate : 48000.0;
-    max_frames_ = std::clamp(max_frames, 1U, 4096U);
+    sample_rate_ = sr;
+    max_frames_ = mf;
 
     vst3::ProcessSetup setup{};
     setup.process_mode = vst3::kRealtime;
@@ -666,14 +807,21 @@ void Vst3Host::format_param(std::uint32_t param_id, float normalized, char* buf,
     }
     const float norm = std::clamp(normalized, 0.0F, 1.0F);
     if (param_id < param_count_ && controller_ != nullptr) {
-        vst3::char16 u16_str[128]{};
-        if (controller_->getParamStringByValue(params_[param_id].vst_id,
-                                               static_cast<double>(norm),
-                                               u16_str) == vst3::kResultOk &&
-            u16_str[0] != 0) {
-            utf16_to_ascii(buf, buf_size, u16_str);
-            return;
+        const CachedParam& cp = params_[param_id];
+        if (cp.formatted_norm != norm) {
+            vst3::char16 u16_str[128]{};
+            if (controller_->getParamStringByValue(cp.vst_id, static_cast<double>(norm),
+                                                   u16_str) == vst3::kResultOk &&
+                u16_str[0] != 0) {
+                utf16_to_ascii(cp.formatted.data(), cp.formatted.size(), u16_str);
+            } else {
+                std::snprintf(cp.formatted.data(), cp.formatted.size(), "%.0f %%",
+                              static_cast<double>(norm * 100.0F));
+            }
+            cp.formatted_norm = norm;
         }
+        std::snprintf(buf, buf_size, "%s", cp.formatted.data());
+        return;
     }
     std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(norm * 100.0F));
 }
@@ -719,39 +867,57 @@ void Vst3Host::process(const audio::ProcessContext& ctx) noexcept {
         event_list.addEvent(vev);
     }
 
+    // Main input bus ← track signal (effects); instruments usually have no input bus.
     const float* src_l = ctx.in_l != nullptr ? ctx.in_l : ctx.out_l;
     const float* src_r = ctx.in_r != nullptr ? ctx.in_r : ctx.out_r;
-    std::copy_n(src_l, nframes, scratch_in_l_.data());
-    std::copy_n(src_r, nframes, scratch_in_r_.data());
-
-    std::array<float*, 2> in_ch{{scratch_in_l_.data(), scratch_in_r_.data()}};
-    std::array<float*, 2> out_ch{{ctx.out_l, ctx.out_r}};
-
-    vst3::AudioBusBuffers in_bus{};
-    in_bus.num_channels = 2;
-    in_bus.channel_buffers32 = in_ch.data();
-
-    vst3::AudioBusBuffers out_bus{};
-    out_bus.num_channels = 2;
-    out_bus.channel_buffers32 = out_ch.data();
+    for (std::size_t b = 0; b < num_in_buses_; ++b) {
+        vst3::AudioBusBuffers& bus = in_buses_[b];
+        for (vst3::int32 c = 0; c < bus.num_channels; ++c) {
+            float* dst = bus.channel_buffers32[c];
+            if (b == 0 && c < 2) {
+                std::copy_n(c == 0 ? src_l : src_r, nframes, dst);
+            } else {
+                std::fill_n(dst, nframes, 0.0F);
+            }
+        }
+        bus.silence_flags = 0;
+    }
+    for (std::size_t b = 0; b < num_out_buses_; ++b) {
+        out_buses_[b].silence_flags = 0;
+    }
 
     vst3::VstProcessContext vst_ctx{};
+    constexpr vst3::uint32 kTempoValid = 1U << 10U;
+    constexpr vst3::uint32 kTimeSigValid = 1U << 13U;
+    vst_ctx.state = kTempoValid | kTimeSigValid;
     vst_ctx.sample_rate = ctx.sample_rate;
     vst_ctx.tempo = ctx.bpm;
+    vst_ctx.time_sig_numerator = 4;
+    vst_ctx.time_sig_denominator = 4;
 
     vst3::ProcessData data{};
     data.process_mode = vst3::kRealtime;
     data.symbolic_sample_size = vst3::kSample32;
     data.num_samples = static_cast<vst3::int32>(nframes);
-    data.num_inputs = 1;
-    data.num_outputs = 1;
-    data.inputs = &in_bus;
-    data.outputs = &out_bus;
+    data.num_inputs = static_cast<vst3::int32>(num_in_buses_);
+    data.num_outputs = static_cast<vst3::int32>(num_out_buses_);
+    data.inputs = num_in_buses_ > 0U ? in_buses_.data() : nullptr;
+    data.outputs = num_out_buses_ > 0U ? out_buses_.data() : nullptr;
     data.input_parameter_changes = &param_changes;
     data.input_events = &event_list;
     data.process_context = &vst_ctx;
 
     processor_->process(data);
+
+    // Main output bus → track (mono buses feed both sides).
+    if (num_out_buses_ > 0U && out_buses_[0].num_channels > 0) {
+        const vst3::AudioBusBuffers& out = out_buses_[0];
+        std::copy_n(out.channel_buffers32[0], nframes, ctx.out_l);
+        std::copy_n(out.channel_buffers32[out.num_channels > 1 ? 1 : 0], nframes, ctx.out_r);
+    } else {
+        std::fill_n(ctx.out_l, nframes, 0.0F);
+        std::fill_n(ctx.out_r, nframes, 0.0F);
+    }
 }
 
 std::size_t Vst3Host::save_state_to_buffer(std::uint8_t* dst,
@@ -783,17 +949,24 @@ bool Vst3Host::load_state_from_buffer(const std::uint8_t* src, std::size_t size)
 }
 
 bool Vst3Host::has_gui() const noexcept {
+    // Called every UI frame by the Device Rack: probing creates (and destroys) a full plugin
+    // editor, which for yabridge plugins means spawning the Windows GUI. Probe once.
+    if (has_gui_cached_ >= 0) {
+        return has_gui_cached_ == 1;
+    }
     if (controller_ == nullptr) {
         return false;
     }
     vst3::IPlugView* test_view = controller_->createView("editor");
     if (test_view == nullptr) {
+        has_gui_cached_ = 0;
         return false;
     }
     const bool supported =
         (test_view->isPlatformTypeSupported(vst3::kPlatformTypeX11EmbedWindowID) ==
          vst3::kResultOk);
     test_view->release();
+    has_gui_cached_ = supported ? 1 : 0;
     return supported;
 }
 

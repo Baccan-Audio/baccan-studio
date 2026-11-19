@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -62,12 +63,21 @@ public:
 
     [[nodiscard]] static std::vector<std::filesystem::path> default_search_paths();
 
+    /// Default paths followed by `extra` (user folders from Settings → Plugins), de-duplicated.
+    [[nodiscard]] static std::vector<std::filesystem::path> search_paths(
+        const std::vector<std::filesystem::path>& extra);
+
+    /// Progress callback: (candidates done, total, current binary). Return false to cancel.
+    using ScanProgress =
+        std::function<bool(std::size_t, std::size_t, const std::filesystem::path&)>;
+
     // Scans the given directories for .clap and .vst3 binaries.
     // When out_of_process is true and baccan-plugin-worker is available, each candidate
     // binary is probed in a separate child process so SIGSEGV/SIGABRT crashes are caught.
     std::size_t scan_directories(
         const std::vector<std::filesystem::path>& directories,
-        bool                                      out_of_process = true);
+        bool                                      out_of_process = true,
+        const ScanProgress&                       progress       = {});
 
     std::size_t scan_default_paths(bool out_of_process = true);
 

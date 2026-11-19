@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace baccan::plugins {
@@ -61,6 +62,7 @@ private:
         TimerCallback callback;
     };
 
+    std::mutex mutex_; ///< guards fds_ / timers_ / next_timer_id_ (callbacks run unlocked)
     std::uint32_t next_timer_id_ = 1;
     std::vector<FdEntry> fds_;
     std::vector<TimerEntry> timers_;

@@ -5,6 +5,7 @@
 #include "ui/panel.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace baccan::ui {
 
@@ -42,17 +43,35 @@ private:
         MoveNote,
         ResizeNote,
         EditVelocity,
+        Marquee,
     };
 
     void ensure_valid_clip() noexcept;
     [[nodiscard]] double snap_beat(double beat) const noexcept;
+
+    // ---- Selection helpers ----------------------------------------------------------------------
+    [[nodiscard]] bool is_selected(std::uint32_t note_id) const noexcept;
+    void select_only(std::uint32_t note_id);
+    void toggle_selected(std::uint32_t note_id);
+    void add_selected(std::uint32_t note_id);
+    void clear_selection() noexcept { selected_notes_.clear(); }
+    /// Drops selected IDs that no longer exist in the clip (after undo/delete).
+    void prune_selection(const core::ClipModel& clip);
+
+    // ---- Keyboard shortcuts (focused window) ------------------------------------------------------
+    void handle_shortcuts(const core::ClipModel& clip);
+    void delete_selection();
+    void copy_selection(const core::ClipModel& clip);
+    void paste_clipboard(const core::ClipModel& clip, double at_beat);
+    void nudge_selection(const core::ClipModel& clip, int semitones, double beats);
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
 
     std::uint32_t track_id_ = 1;
     std::uint32_t clip_id_ = 1;
-    std::uint32_t selected_note_id_ = 0;
+    std::vector<std::uint32_t> selected_notes_;
+    std::vector<core::MidiNote> clipboard_;
     bool focus_requested_ = false;
 
     float pixels_per_beat_ = 64.0F;
@@ -63,10 +82,17 @@ private:
     double default_note_beats_ = 0.5;
 
     DragMode drag_mode_ = DragMode::None;
-    std::uint32_t drag_note_id_ = 0;
+    std::uint32_t drag_note_id_ = 0;      ///< Note under the cursor that started the drag
     double drag_anchor_beat_ = 0.0;
-    double drag_orig_start_ = 0.0;
-    double drag_orig_len_ = 0.5;
+    int drag_anchor_pitch_ = 60;
+    std::vector<core::MidiNote> drag_orig_notes_; ///< Snapshot of selected notes at drag start
+    bool drag_moved_ = false;
+
+    // Marquee (rubber-band) selection in beat/pitch space so it survives scrolling
+    double marquee_beat0_ = 0.0;
+    float marquee_pitch0_ = 0.0F;
+    bool marquee_additive_ = false;
+
     int audition_pitch_ = -1;
 };
 

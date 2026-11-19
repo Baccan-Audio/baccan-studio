@@ -179,14 +179,16 @@ void BrowserPanel::scan_samples() {
     selected_sample_idx_.reset();
     samples_.clear();
 
-    std::vector<std::filesystem::path> roots;
-    roots.emplace_back("assets");
-    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        roots.emplace_back(std::filesystem::path(home) / "Music");
-    }
-    std::error_code cwd_ec;
-    if (const auto cwd = std::filesystem::current_path(cwd_ec); !cwd_ec && !cwd.empty()) {
-        roots.push_back(cwd);
+    std::vector<std::filesystem::path> roots = custom_roots_;
+    if (roots.empty()) {
+        roots.emplace_back("assets");
+        if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+            roots.emplace_back(std::filesystem::path(home) / "Music");
+        }
+        std::error_code cwd_ec;
+        if (const auto cwd = std::filesystem::current_path(cwd_ec); !cwd_ec && !cwd.empty()) {
+            roots.push_back(cwd);
+        }
     }
 
     std::unordered_set<std::string> seen_paths;

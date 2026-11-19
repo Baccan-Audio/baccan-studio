@@ -88,6 +88,8 @@ struct ClipModel {
     double length_beats = 4.0;
     std::vector<MidiNote> notes;
     std::string audio_path; ///< Relative or absolute WAV path (SPEC PS-3)
+    /// Audio clips only: position inside the source file (in beats) that plays at `start_beat`.
+    double source_offset_beats = 0.0;
     std::shared_ptr<const AudioClipBuffer> audio_buffer;
 
     bool operator==(const ClipModel& other) const noexcept;
@@ -184,6 +186,16 @@ struct MasterModel {
     bool operator==(const MasterModel&) const = default;
 };
 
+/// Named section marker on the Timeline (M14): "Intro", "Chorus", …
+struct MarkerModel {
+    std::uint32_t marker_id = 0;
+    double beat = 0.0;
+    std::string name = "Marker";
+    std::uint32_t color_rgba = 0xE0A030FF;
+
+    bool operator==(const MarkerModel&) const = default;
+};
+
 /// Canonical in-memory project representation mutated exclusively via `CommandBus` (SPEC §4.3, §6).
 struct ProjectModel {
     static constexpr int kCurrentFormatVersion = 1;
@@ -193,6 +205,7 @@ struct ProjectModel {
     TransportModel transport;
     std::vector<TrackModel> tracks;
     MasterModel master;
+    std::vector<MarkerModel> markers; ///< Sorted by beat (M14)
 
     std::uint32_t next_track_id = 1;
     std::uint32_t next_clip_id = 1;
@@ -200,6 +213,10 @@ struct ProjectModel {
     std::uint32_t next_instance_id = 1;
     std::uint32_t next_lane_id = 1;
     std::uint32_t next_point_id = 1;
+    std::uint32_t next_marker_id = 1;
+
+    [[nodiscard]] MarkerModel* find_marker(std::uint32_t marker_id) noexcept;
+    [[nodiscard]] const MarkerModel* find_marker(std::uint32_t marker_id) const noexcept;
 
     [[nodiscard]] TrackModel* find_track(std::uint32_t track_id) noexcept;
     [[nodiscard]] const TrackModel* find_track(std::uint32_t track_id) const noexcept;

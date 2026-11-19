@@ -32,6 +32,12 @@ public:
     void draw_toolbar() override;
     void draw() override;
 
+    /// Sample folders from Settings → Library (empty = defaults). Triggers a rescan.
+    void set_sample_roots(std::vector<std::filesystem::path> roots) {
+        custom_roots_ = std::move(roots);
+        samples_scanned_ = false;
+    }
+
 private:
     struct SampleEntry {
         std::filesystem::path path;
@@ -72,6 +78,7 @@ private:
 
     std::vector<SampleEntry> samples_;
     std::vector<PresetEntry> presets_;
+    std::vector<std::filesystem::path> custom_roots_;
 };
 
 } // namespace baccan::ui

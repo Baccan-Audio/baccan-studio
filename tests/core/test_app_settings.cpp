@@ -70,3 +70,79 @@ TEST_CASE("Settings save and load through the filesystem", "[settings]") {
     std::filesystem::remove_all(dir);
     CHECK(baccan::core::load_settings(file) == AppSettings{});
 }
+
+TEST_CASE("M12 settings sections round-trip (audio, MIDI, plugins, MCP, UI, library)",
+          "[settings][m12]") {
+    AppSettings s;
+    s.ui_scale = 1.25F;
+    s.audio.requested_buffer_size = 256;
+    s.audio.requested_sample_rate = 96000;
+    s.audio.output_ports = {"system:playback_1", "system:playback_2"};
+    s.audio.input_ports = {"system:capture_1"};
+    s.audio.auto_connect_inputs = false;
+    s.midi.connect_all_inputs = false;
+    s.midi.enabled_inputs = {"a2j:KeyStep [24] (capture): KeyStep MIDI 1"};
+    s.plugins.extra_paths = {"/opt/plugins/clap"};
+    s.plugins.scan_out_of_process = false;
+    s.plugins.scan_wine_prefixes = false;
+    s.plugins.extra_wine_prefixes = {"/home/u/prefixes/music"};
+    s.mcp.enabled = false;
+    s.mcp.socket_path = "/tmp/baccan-test.sock";
+    s.mcp.http_enabled = true;
+    s.mcp.http_port = 9123;
+    s.browser_dirs = {"/home/u/Samples"};
+    s.flp_sample_dirs = {"/mnt/fl/Data/Patches"};
+
+    const AppSettings back = baccan::core::settings_from_json(baccan::core::to_json(s));
+    CHECK(back == s);
+}
+
+TEST_CASE("M12 settings sanitize out-of-range values", "[settings][m12]") {
+    const AppSettings s = baccan::core::settings_from_json(R"({
+        "ui_scale": 9.0,
+        "audio": { "requested_buffer_size": 300, "requested_sample_rate": 5 },
+        "mcp": { "http_port": 80, "socket_path": 12 },
+        "plugins": { "extra_paths": ["", "/ok", 3] }
+    })");
+    CHECK(s.ui_scale == 2.5F);
+    CHECK(s.audio.requested_buffer_size == 512); // rounded up to a power of two
+    CHECK(s.audio.requested_sample_rate == 0);
+    CHECK(s.mcp.http_port == baccan::core::McpSettings{}.http_port);
+    CHECK(s.mcp.socket_path.empty());
+    CHECK(s.plugins.extra_paths == std::vector<std::string>{"/ok"});
+    CHECK(baccan::core::settings_from_json(R"({"audio":{"requested_buffer_size":100000}})")
+              .audio.requested_buffer_size == 4096);
+}
+
+TEST_CASE("M12 settings JSON merge-patch", "[settings][m12]") {
+    AppSettings base;
+    base.vsync = true;
+    base.mcp.http_port = 9000;
+    std::string err;
+    const auto next = baccan::core::apply_settings_patch(
+        base, R"({"vsync": false, "mcp": {"http_enabled": true}, "audio": {"requested_buffer_size": 128}})",
+        &err);
+    REQUIRE(next.has_value());
+    CHECK_FALSE(next->vsync);
+    CHECK(next->mcp.http_enabled);
+    CHECK(next->mcp.http_port == 9000); // untouched keys survive
+    CHECK(next->audio.requested_buffer_size == 128);
+    CHECK_FALSE(baccan::core::apply_settings_patch(base, "[1,2]", &err).has_value());
+    CHECK_FALSE(err.empty());
+}
+
+TEST_CASE("M13 renderer preference round-trips and invalid values fall back to auto",
+          "[settings][m13]") {
+    AppSettings s;
+    CHECK(s.renderer == "auto");
+    s.renderer = "vulkan";
+    s.vulkan_gpu = "NVIDIA";
+    CHECK(s.idle_power_saving); // M15 default
+    s.idle_power_saving = false;
+    const AppSettings back = baccan::core::settings_from_json(baccan::core::to_json(s));
+    CHECK(back.renderer == "vulkan");
+    CHECK(back.vulkan_gpu == "NVIDIA");
+    CHECK_FALSE(back.idle_power_saving);
+    CHECK(baccan::core::settings_from_json(R"({"renderer":"directx"})").renderer == "auto");
+    CHECK(baccan::core::settings_from_json(R"({"renderer":"opengl"})").renderer == "opengl");
+}

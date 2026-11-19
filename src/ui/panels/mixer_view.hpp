@@ -5,6 +5,8 @@
 #include "ui/panel.hpp"
 #include "ui/panels/device_panel.hpp"
 
+#include <vector>
+
 namespace baccan::ui {
 
 /// Mixer View synced 1:1 with Source Tracks + Aux Returns + Master Bus via CommandBus
@@ -26,6 +28,7 @@ private:
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
     DevicePanel& device_panel_;
+    std::vector<audio::ChannelStrip*> strip_snapshot_; ///< Per-frame copy, see draw()
 };
 
 } // namespace baccan::ui

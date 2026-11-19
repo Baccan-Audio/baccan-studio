@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace baccan::core {
 
@@ -27,6 +29,47 @@ struct PanelState {
     bool operator==(const PanelState&) const = default;
 };
 
+/// Audio backend preferences (JACK / PipeWire). 0 / empty = let the server decide.
+struct AudioSettings {
+    std::uint32_t requested_buffer_size = 0; ///< frames (64..4096), 0 = server default
+    std::uint32_t requested_sample_rate = 0; ///< Hz, 0 = server default
+    /// Explicit playback ports for master L/R (empty = first physical playback ports).
+    std::vector<std::string> output_ports;
+    /// Explicit capture ports for in L/R (empty = first physical capture ports).
+    std::vector<std::string> input_ports;
+    bool auto_connect_inputs = true;
+
+    bool operator==(const AudioSettings&) const = default;
+};
+
+/// MIDI input preferences.
+struct MidiSettings {
+    bool connect_all_inputs = true;      ///< Connect every physical MIDI source
+    std::vector<std::string> enabled_inputs; ///< Used when connect_all_inputs == false
+
+    bool operator==(const MidiSettings&) const = default;
+};
+
+/// Plugin discovery preferences.
+struct PluginSettings {
+    std::vector<std::string> extra_paths; ///< Additional CLAP/VST3 folders
+    bool scan_out_of_process = true;
+    bool scan_wine_prefixes = true;       ///< Detect Windows plugins installed in Wine prefixes
+    std::vector<std::string> extra_wine_prefixes;
+
+    bool operator==(const PluginSettings&) const = default;
+};
+
+/// Embedded MCP server preferences (SPEC AI-2, AI-4).
+struct McpSettings {
+    bool enabled = true;
+    std::string socket_path;  ///< empty = <config_dir>/mcp.sock
+    bool http_enabled = false;
+    std::uint16_t http_port = 8765; ///< bound on 127.0.0.1 only
+
+    bool operator==(const McpSettings&) const = default;
+};
+
 /// Per-user application settings stored in `<config_dir>/settings.json`.
 /// UI layout geometry for docked panels lives in ImGui's own `imgui.ini` next to it.
 struct AppSettings {
@@ -34,13 +77,35 @@ struct AppSettings {
 
     VideoDriverPreference video_driver = VideoDriverPreference::PreferX11;
     bool vsync = true;
+    float ui_scale = 0.0F; ///< 0 = follow the display content scale; otherwise 0.75..2.5
+    std::string renderer = "auto"; ///< "auto" (Vulkan, falls back to OpenGL), "vulkan", "opengl"
+    std::string vulkan_gpu;        ///< Substring of the Vulkan device name; empty = automatic
+    /// M15: throttle redraws when idle (30 fps) or in the background (10 fps).
+    bool idle_power_saving = true;
     std::map<std::string, PanelState> panels;
+    AudioSettings audio;
+    MidiSettings midi;
+    PluginSettings plugins;
+    McpSettings mcp;
+    /// Sample folders shown in the Browser (empty = defaults: assets, ~/Music, cwd).
+    std::vector<std::string> browser_dirs;
+    /// Extra folders searched for samples when importing FL Studio projects.
+    std::vector<std::string> flp_sample_dirs;
 
     bool operator==(const AppSettings&) const = default;
 
     /// Returns the state for `panel_id`, inserting defaults if missing.
     PanelState& panel(const std::string& panel_id) { return panels[panel_id]; }
 };
+
+/// Clamps out-of-range values back into their valid domain (called after parsing).
+void sanitize(AppSettings& settings);
+
+/// Applies a JSON merge-patch (RFC 7386) to `base` and returns the validated result.
+/// Returns std::nullopt (with `error_out`) if the patch is not a JSON object.
+std::optional<AppSettings> apply_settings_patch(const AppSettings& base,
+                                                std::string_view patch_json,
+                                                std::string* error_out = nullptr);
 
 /// Serializes settings to a JSON string.
 std::string to_json(const AppSettings& settings);

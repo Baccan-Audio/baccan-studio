@@ -502,6 +502,51 @@ bool CommandBus::set_transport_loop(bool enabled, double start_beats, double end
         key);
 }
 
+std::uint32_t CommandBus::add_marker(double beat, std::string name, std::uint32_t color_rgba) {
+    std::uint32_t created = 0;
+    const bool ok = execute("Add Marker '" + name + "'", [&](ProjectModel& proj) {
+        MarkerModel m;
+        m.marker_id = proj.next_marker_id++;
+        m.beat = std::max(0.0, beat);
+        m.name = name.empty() ? "Marker " + std::to_string(m.marker_id) : name;
+        m.color_rgba = color_rgba;
+        created = m.marker_id;
+        proj.markers.push_back(std::move(m));
+        std::ranges::stable_sort(proj.markers, {}, &MarkerModel::beat);
+        return true;
+    });
+    return ok ? created : 0;
+}
+
+bool CommandBus::update_marker(std::uint32_t marker_id, double beat, std::string name,
+                               std::uint32_t color_rgba, bool coalesce) {
+    const std::uint64_t key = coalesce ? make_coalesce_key(11, marker_id) : 0;
+    return execute(
+        "Edit Marker",
+        [&](ProjectModel& proj) {
+            MarkerModel* m = proj.find_marker(marker_id);
+            if (m == nullptr) {
+                return false;
+            }
+            m->beat = std::max(0.0, beat);
+            if (!name.empty()) {
+                m->name = name;
+            }
+            m->color_rgba = color_rgba;
+            std::ranges::stable_sort(proj.markers, {}, &MarkerModel::beat);
+            return true;
+        },
+        key);
+}
+
+bool CommandBus::delete_marker(std::uint32_t marker_id) {
+    return execute("Delete Marker", [marker_id](ProjectModel& proj) {
+        return std::erase_if(proj.markers, [marker_id](const MarkerModel& m) {
+                   return m.marker_id == marker_id;
+               }) > 0;
+    });
+}
+
 std::uint32_t CommandBus::create_midi_clip(std::uint32_t track_id, std::string name,
                                            double start_beat, double length_beats,
                                            std::vector<MidiNote> initial_notes) {
@@ -533,7 +578,8 @@ std::uint32_t CommandBus::create_midi_clip(std::uint32_t track_id, std::string n
 std::uint32_t CommandBus::create_audio_clip(std::uint32_t track_id, std::string name,
                                             double start_beat, double length_beats,
                                             std::string audio_path,
-                                            std::shared_ptr<const AudioClipBuffer> audio_buffer) {
+                                            std::shared_ptr<const AudioClipBuffer> audio_buffer,
+                                            double source_offset_beats) {
     std::uint32_t created_id = 0;
     const bool ok = execute("Create Audio Clip", [&](ProjectModel& proj) {
         TrackModel* trk = proj.find_track(track_id);
@@ -548,6 +594,7 @@ std::uint32_t CommandBus::create_audio_clip(std::uint32_t track_id, std::string 
         clip.length_beats = std::max(0.25, length_beats);
         clip.audio_path = std::move(audio_path);
         clip.audio_buffer = std::move(audio_buffer);
+        clip.source_offset_beats = std::max(0.0, source_offset_beats);
         created_id = clip.clip_id;
         trk->clips.push_back(std::move(clip));
         return true;
@@ -583,6 +630,45 @@ bool CommandBus::delete_clip(std::uint32_t track_id, std::uint32_t clip_id) {
         const auto erased = std::erase_if(
             trk->clips, [clip_id](const ClipModel& c) { return c.clip_id == clip_id; });
         return erased > 0;
+    });
+}
+
+bool CommandBus::move_clips(const std::vector<ClipRef>& clips, bool coalesce) {
+    if (clips.empty()) {
+        return false;
+    }
+    const std::uint64_t key = coalesce ? make_coalesce_key(10, 0, 0) : 0;
+    return execute(
+        clips.size() > 1 ? "Move Clips" : "Move Clip",
+        [clips](ProjectModel& proj) {
+            bool changed = false;
+            for (const ClipRef& ref : clips) {
+                if (ClipModel* c = proj.find_clip(ref.track_id, ref.clip_id); c != nullptr) {
+                    c->start_beat = std::max(0.0, ref.start_beat);
+                    changed = true;
+                }
+            }
+            return changed;
+        },
+        key);
+}
+
+bool CommandBus::delete_clips(const std::vector<ClipRef>& clips) {
+    if (clips.empty()) {
+        return false;
+    }
+    return execute(clips.size() > 1 ? "Delete Clips" : "Delete Clip", [clips](ProjectModel& proj) {
+        bool changed = false;
+        for (const ClipRef& ref : clips) {
+            if (TrackModel* trk = proj.find_track(ref.track_id); trk != nullptr) {
+                const auto id = ref.clip_id;
+                if (std::erase_if(trk->clips,
+                                  [id](const ClipModel& c) { return c.clip_id == id; }) > 0) {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
     });
 }
 
@@ -642,6 +728,87 @@ bool CommandBus::delete_midi_note(std::uint32_t track_id, std::uint32_t clip_id,
         }
         const auto erased = std::erase_if(
             clip->notes, [note_id](const MidiNote& n) { return n.note_id == note_id; });
+        return erased > 0;
+    });
+}
+
+std::vector<std::uint32_t> CommandBus::add_midi_notes(std::uint32_t track_id,
+                                                      std::uint32_t clip_id,
+                                                      const std::vector<MidiNote>& notes,
+                                                      std::string description) {
+    std::vector<std::uint32_t> created;
+    if (notes.empty()) {
+        return created;
+    }
+    const bool ok = execute(std::move(description), [&](ProjectModel& proj) {
+        ClipModel* clip = proj.find_clip(track_id, clip_id);
+        if (clip == nullptr || clip->kind != ClipKind::Midi) {
+            return false;
+        }
+        created.clear();
+        for (const MidiNote& src : notes) {
+            MidiNote note = src;
+            note.note_id = proj.next_note_id++;
+            note.pitch = std::min<std::uint8_t>(note.pitch, 127);
+            note.velocity = std::clamp<std::uint8_t>(note.velocity, 1, 127);
+            note.start_beat = std::max(0.0, note.start_beat);
+            note.length_beats = std::max(0.0625, note.length_beats);
+            created.push_back(note.note_id);
+            clip->notes.push_back(note);
+        }
+        return true;
+    });
+    if (!ok) {
+        created.clear();
+    }
+    return created;
+}
+
+bool CommandBus::update_midi_notes(std::uint32_t track_id, std::uint32_t clip_id,
+                                   const std::vector<MidiNote>& notes, bool coalesce,
+                                   std::string description) {
+    if (notes.empty()) {
+        return false;
+    }
+    const std::uint64_t key = coalesce ? make_coalesce_key(9, clip_id, 0) : 0;
+    return execute(
+        std::move(description),
+        [notes, track_id, clip_id](ProjectModel& proj) {
+            ClipModel* clip = proj.find_clip(track_id, clip_id);
+            if (clip == nullptr || clip->kind != ClipKind::Midi) {
+                return false;
+            }
+            bool changed = false;
+            for (MidiNote& n : clip->notes) {
+                for (const MidiNote& upd : notes) {
+                    if (upd.note_id == n.note_id) {
+                        n.pitch = std::min<std::uint8_t>(upd.pitch, 127);
+                        n.velocity = std::clamp<std::uint8_t>(upd.velocity, 1, 127);
+                        n.start_beat = std::max(0.0, upd.start_beat);
+                        n.length_beats = std::max(0.0625, upd.length_beats);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            return changed;
+        },
+        key);
+}
+
+bool CommandBus::delete_midi_notes(std::uint32_t track_id, std::uint32_t clip_id,
+                                   const std::vector<std::uint32_t>& note_ids) {
+    if (note_ids.empty()) {
+        return false;
+    }
+    return execute("Delete MIDI Notes", [note_ids, track_id, clip_id](ProjectModel& proj) {
+        ClipModel* clip = proj.find_clip(track_id, clip_id);
+        if (clip == nullptr || clip->kind != ClipKind::Midi) {
+            return false;
+        }
+        const auto erased = std::erase_if(clip->notes, [&note_ids](const MidiNote& n) {
+            return std::ranges::find(note_ids, n.note_id) != note_ids.end();
+        });
         return erased > 0;
     });
 }

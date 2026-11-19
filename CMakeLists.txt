@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-studio
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Open-source Linux DAW"
     HOMEPAGE_URL "https://github.com/Baccan-Audio/baccan-studio"
     LANGUAGES C CXX)
@@ -46,6 +46,8 @@ add_library(baccan_core STATIC
     src/core/wav_io.cpp
     src/core/project_io.cpp
     src/core/base64.cpp
+    src/core/flp_reader.cpp
+    src/core/flp_import.cpp
 )
 target_include_directories(baccan_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -80,7 +82,9 @@ add_library(baccan_audio STATIC
     src/plugins/sandbox_host.cpp
     src/plugins/vst3_host.cpp
     src/plugins/plugin_scanner.cpp
+    src/plugins/wine_plugins.cpp
     src/ai/mcp_server.cpp
+    src/ai/mcp_http.cpp
     src/ai/ai_dsp_worker_pool.cpp
     src/extensions/extension_manager.cpp
 )
@@ -105,7 +109,14 @@ add_library(baccan_ui STATIC
     src/ui/panels/piano_roll_view.cpp
     src/ui/panels/plugin_window.cpp
     src/ui/panels/browser_panel.cpp
+    src/ui/settings_window.cpp
+    src/ui/renderer_gl.cpp
 )
+if(BACCAN_HAVE_VULKAN)
+    target_sources(baccan_ui PRIVATE src/ui/renderer_vk.cpp)
+else()
+    target_sources(baccan_ui PRIVATE src/ui/renderer_vk_stub.cpp)
+endif()
 target_link_libraries(baccan_ui
     PUBLIC  baccan_core baccan_audio
     PRIVATE baccan::imgui SDL3::SDL3 OpenGL::GL baccan::warnings)

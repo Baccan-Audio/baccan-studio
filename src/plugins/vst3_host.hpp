@@ -5,6 +5,7 @@
 #include "plugins/vst3_abi.hpp"
 
 #include <array>
+#include <vector>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +57,8 @@ public:
     bool load_state_from_buffer(const std::uint8_t* src, std::size_t size) noexcept override;
 
     [[nodiscard]] bool has_gui() const noexcept override;
+    /// Known from the plugin scan: skips the editor probe in has_gui().
+    void set_has_gui_hint(bool has_gui) noexcept { has_gui_cached_ = has_gui ? 1 : 0; }
     bool attach_gui_x11(unsigned long parent_x11_window_id, std::uint32_t& width_out,
                         std::uint32_t& height_out) noexcept override;
     void detach_gui() noexcept override;
@@ -68,6 +71,10 @@ private:
         std::array<char, 16> unit{};
         float default_norm = 0.0F;
         std::atomic<float> current_norm{0.0F};
+        // UI-thread display cache: getParamStringByValue() is a plugin call (an IPC round-trip
+        // to Wine for yabridge plugins), so it runs only when the value changes.
+        mutable float formatted_norm = -1.0F;
+        mutable std::array<char, 64> formatted{};
     };
 
     struct QueuedParamChange {
@@ -87,6 +94,8 @@ private:
     vst3::IAudioProcessor* processor_ = nullptr;
     vst3::IEditController* controller_ = nullptr;
     bool controller_is_separate_ = false;
+    vst3::IConnectionPoint* component_cp_ = nullptr;  ///< set when component ↔ controller connected
+    vst3::IConnectionPoint* controller_cp_ = nullptr;
     vst3::IPlugView* view_ = nullptr;
     bool view_attached_ = false;
 
@@ -107,8 +116,21 @@ private:
     std::array<CachedParam, kMaxParams> params_{};
     core::SpscQueue<QueuedParamChange, 256> param_queue_;
 
-    std::array<float, 4096> scratch_in_l_{};
-    std::array<float, 4096> scratch_in_r_{};
+    // ---- Audio buses (queried from the plugin; preallocated, RT-safe) ------------------------
+    static constexpr std::size_t kMaxBuses = 32;
+    static constexpr std::size_t kMaxBusChannels = 32;
+    static constexpr std::size_t kBlockFrames = 4096;
+    void setup_buses();
+
+    /// has_gui() creates a plugin editor to probe it: compute once (-1 unknown, 0/1).
+    mutable int has_gui_cached_ = -1;
+
+    std::size_t num_in_buses_ = 0;
+    std::size_t num_out_buses_ = 0;
+    std::array<vst3::AudioBusBuffers, kMaxBuses> in_buses_{};
+    std::array<vst3::AudioBusBuffers, kMaxBuses> out_buses_{};
+    std::vector<float*> channel_ptrs_;   ///< all bus channels, inputs first
+    std::vector<float> channel_scratch_; ///< kBlockFrames floats per channel
 };
 
 } // namespace baccan::plugins

@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -71,7 +72,57 @@ PanelState panel_from_json(const json& j) {
     return p;
 }
 
+void read_strings(const json& obj, const char* key, std::vector<std::string>& out) {
+    if (!obj.is_object()) {
+        return;
+    }
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_array()) {
+        return;
+    }
+    out.clear();
+    for (const auto& v : *it) {
+        if (v.is_string() && !v.get<std::string>().empty()) {
+            out.push_back(v.get<std::string>());
+        }
+    }
+}
+
+const json& section(const json& doc, const char* key) {
+    static const json kEmpty = json::object();
+    if (!doc.is_object()) {
+        return kEmpty;
+    }
+    const auto it = doc.find(key);
+    return (it != doc.end() && it->is_object()) ? *it : kEmpty;
+}
+
 } // namespace
+
+void sanitize(AppSettings& s) {
+    if (s.renderer != "auto" && s.renderer != "vulkan" && s.renderer != "opengl") {
+        s.renderer = "auto";
+    }
+    if (s.ui_scale != 0.0F) {
+        s.ui_scale = std::clamp(s.ui_scale, 0.75F, 2.5F);
+    }
+    auto& a = s.audio;
+    if (a.requested_buffer_size != 0U) {
+        // Power of two between 32 and 4096 (the engine prepares at most 4096 frames).
+        std::uint32_t p = 32;
+        while (p < a.requested_buffer_size && p < 4096U) {
+            p <<= 1U;
+        }
+        a.requested_buffer_size = p;
+    }
+    if (a.requested_sample_rate != 0U &&
+        (a.requested_sample_rate < 8000U || a.requested_sample_rate > 384000U)) {
+        a.requested_sample_rate = 0;
+    }
+    if (s.mcp.http_port < 1024U) {
+        s.mcp.http_port = McpSettings{}.http_port;
+    }
+}
 
 std::string to_json(const AppSettings& settings) {
     json panels = json::object();
@@ -82,7 +133,40 @@ std::string to_json(const AppSettings& settings) {
         {"format_version", AppSettings::kFormatVersion},
         {"video_driver", std::string(to_string(settings.video_driver))},
         {"vsync", settings.vsync},
+        {"ui_scale", settings.ui_scale},
+        {"renderer", settings.renderer},
+        {"vulkan_gpu", settings.vulkan_gpu},
+        {"idle_power_saving", settings.idle_power_saving},
         {"panels", panels},
+        {"flp_sample_dirs", settings.flp_sample_dirs},
+        {"browser_dirs", settings.browser_dirs},
+        {"audio",
+         {
+             {"requested_buffer_size", settings.audio.requested_buffer_size},
+             {"requested_sample_rate", settings.audio.requested_sample_rate},
+             {"output_ports", settings.audio.output_ports},
+             {"input_ports", settings.audio.input_ports},
+             {"auto_connect_inputs", settings.audio.auto_connect_inputs},
+         }},
+        {"midi",
+         {
+             {"connect_all_inputs", settings.midi.connect_all_inputs},
+             {"enabled_inputs", settings.midi.enabled_inputs},
+         }},
+        {"plugins",
+         {
+             {"extra_paths", settings.plugins.extra_paths},
+             {"scan_out_of_process", settings.plugins.scan_out_of_process},
+             {"scan_wine_prefixes", settings.plugins.scan_wine_prefixes},
+             {"extra_wine_prefixes", settings.plugins.extra_wine_prefixes},
+         }},
+        {"mcp",
+         {
+             {"enabled", settings.mcp.enabled},
+             {"socket_path", settings.mcp.socket_path},
+             {"http_enabled", settings.mcp.http_enabled},
+             {"http_port", settings.mcp.http_port},
+         }},
     };
     return doc.dump(2);
 }
@@ -99,12 +183,57 @@ AppSettings settings_from_json(std::string_view text) {
     settings.video_driver = parse_video_driver(driver, settings.video_driver);
     read_if(doc, "vsync", settings.vsync);
 
+    read_if(doc, "ui_scale", settings.ui_scale);
+    read_if(doc, "renderer", settings.renderer);
+    read_if(doc, "vulkan_gpu", settings.vulkan_gpu);
+    read_if(doc, "idle_power_saving", settings.idle_power_saving);
+    read_strings(doc, "flp_sample_dirs", settings.flp_sample_dirs);
+    read_strings(doc, "browser_dirs", settings.browser_dirs);
+
+    const json& audio = section(doc, "audio");
+    read_if(audio, "requested_buffer_size", settings.audio.requested_buffer_size);
+    read_if(audio, "requested_sample_rate", settings.audio.requested_sample_rate);
+    read_strings(audio, "output_ports", settings.audio.output_ports);
+    read_strings(audio, "input_ports", settings.audio.input_ports);
+    read_if(audio, "auto_connect_inputs", settings.audio.auto_connect_inputs);
+
+    const json& midi = section(doc, "midi");
+    read_if(midi, "connect_all_inputs", settings.midi.connect_all_inputs);
+    read_strings(midi, "enabled_inputs", settings.midi.enabled_inputs);
+
+    const json& plugins = section(doc, "plugins");
+    read_strings(plugins, "extra_paths", settings.plugins.extra_paths);
+    read_if(plugins, "scan_out_of_process", settings.plugins.scan_out_of_process);
+    read_if(plugins, "scan_wine_prefixes", settings.plugins.scan_wine_prefixes);
+    read_strings(plugins, "extra_wine_prefixes", settings.plugins.extra_wine_prefixes);
+
+    const json& mcp = section(doc, "mcp");
+    read_if(mcp, "enabled", settings.mcp.enabled);
+    read_if(mcp, "socket_path", settings.mcp.socket_path);
+    read_if(mcp, "http_enabled", settings.mcp.http_enabled);
+    read_if(mcp, "http_port", settings.mcp.http_port);
     if (const auto it = doc.find("panels"); it != doc.end() && it->is_object()) {
         for (const auto& [id, value] : it->items()) {
             settings.panels[id] = panel_from_json(value);
         }
     }
+    sanitize(settings);
     return settings;
+}
+
+std::optional<AppSettings> apply_settings_patch(const AppSettings& base,
+                                                std::string_view patch_json,
+                                                std::string* error_out) {
+    const json patch = json::parse(patch_json, nullptr, false);
+    if (patch.is_discarded() || !patch.is_object()) {
+        if (error_out != nullptr) {
+            *error_out = "Settings patch must be a JSON object";
+        }
+        return std::nullopt;
+    }
+    json doc = json::parse(to_json(base));
+    doc.merge_patch(patch);
+    return settings_from_json(doc.dump());
 }
 
 AppSettings load_settings(const std::filesystem::path& file) {

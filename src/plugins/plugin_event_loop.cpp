@@ -3,6 +3,7 @@
 #include <poll.h>
 
 #include <algorithm>
+#include <mutex>
 #include <utility>
 
 namespace baccan::plugins {
@@ -16,6 +17,7 @@ bool PluginEventLoop::register_fd(int fd, std::uint32_t flags, FdCallback callba
     if (fd < 0 || !callback) {
         return false;
     }
+    const std::scoped_lock lock(mutex_);
     for (const FdEntry& e : fds_) {
         if (e.fd == fd) {
             return false;
@@ -26,6 +28,7 @@ bool PluginEventLoop::register_fd(int fd, std::uint32_t flags, FdCallback callba
 }
 
 bool PluginEventLoop::modify_fd(int fd, std::uint32_t flags) noexcept {
+    const std::scoped_lock lock(mutex_);
     for (FdEntry& e : fds_) {
         if (e.fd == fd) {
             e.flags = flags;
@@ -36,6 +39,7 @@ bool PluginEventLoop::modify_fd(int fd, std::uint32_t flags) noexcept {
 }
 
 bool PluginEventLoop::unregister_fd(int fd) noexcept {
+    const std::scoped_lock lock(mutex_);
     const auto erased =
         std::erase_if(fds_, [fd](const FdEntry& e) { return e.fd == fd; });
     return erased > 0;
@@ -47,6 +51,7 @@ bool PluginEventLoop::register_timer(std::uint32_t period_ms, TimerCallback call
         return false;
     }
     const std::uint32_t clamped_ms = std::max(1U, period_ms);
+    const std::scoped_lock lock(mutex_);
     const std::uint32_t id = next_timer_id_++;
     const auto period = std::chrono::milliseconds(clamped_ms);
     timers_.push_back(TimerEntry{
@@ -60,6 +65,7 @@ bool PluginEventLoop::register_timer(std::uint32_t period_ms, TimerCallback call
 }
 
 bool PluginEventLoop::unregister_timer(std::uint32_t timer_id) noexcept {
+    const std::scoped_lock lock(mutex_);
     const auto erased =
         std::erase_if(timers_, [timer_id](const TimerEntry& t) { return t.id == timer_id; });
     return erased > 0;
@@ -68,11 +74,19 @@ bool PluginEventLoop::unregister_timer(std::uint32_t timer_id) noexcept {
 std::size_t PluginEventLoop::poll_once() {
     std::size_t fired = 0;
 
+    // Plugins may (un)register handlers from loader threads (async VST3 instantiation, M15):
+    // work on snapshots taken under the lock and invoke callbacks without holding it.
+    std::vector<FdEntry> fds;
+    {
+        const std::scoped_lock lock(mutex_);
+        fds = fds_;
+    }
+
     // 1. Poll POSIX FDs with 0 ms timeout (non-blocking).
-    if (!fds_.empty()) {
+    if (!fds.empty()) {
         std::vector<pollfd> pfds;
-        pfds.reserve(fds_.size());
-        for (const FdEntry& e : fds_) {
+        pfds.reserve(fds.size());
+        for (const FdEntry& e : fds) {
             short events = 0;
             if ((e.flags & kPosixFdRead) != 0) {
                 events = static_cast<short>(events | POLLIN);
@@ -91,7 +105,7 @@ std::size_t PluginEventLoop::poll_once() {
                 FdCallback cb;
             };
             std::vector<ReadyFd> ready;
-            for (std::size_t i = 0; i < pfds.size() && i < fds_.size(); ++i) {
+            for (std::size_t i = 0; i < pfds.size() && i < fds.size(); ++i) {
                 if (pfds[i].revents == 0) {
                     continue;
                 }
@@ -105,8 +119,8 @@ std::size_t PluginEventLoop::poll_once() {
                 if ((pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                     out_flags |= kPosixFdError;
                 }
-                if (out_flags != 0 && fds_[i].callback) {
-                    ready.push_back(ReadyFd{fds_[i].fd, out_flags, fds_[i].callback});
+                if (out_flags != 0 && fds[i].callback) {
+                    ready.push_back(ReadyFd{fds[i].fd, out_flags, fds[i].callback});
                 }
             }
             for (const ReadyFd& r : ready) {
@@ -117,18 +131,21 @@ std::size_t PluginEventLoop::poll_once() {
     }
 
     // 2. Fire expired timers.
-    if (!timers_.empty()) {
+    {
         const auto now = std::chrono::steady_clock::now();
         struct ReadyTimer {
             std::uint32_t id;
             TimerCallback cb;
         };
         std::vector<ReadyTimer> ready;
-        for (TimerEntry& t : timers_) {
-            if (now >= t.next_fire) {
-                t.next_fire = now + t.period;
-                if (t.callback) {
-                    ready.push_back(ReadyTimer{t.id, t.callback});
+        {
+            const std::scoped_lock lock(mutex_);
+            for (TimerEntry& t : timers_) {
+                if (now >= t.next_fire) {
+                    t.next_fire = now + t.period;
+                    if (t.callback) {
+                        ready.push_back(ReadyTimer{t.id, t.callback});
+                    }
                 }
             }
         }

@@ -1,0 +1,939 @@
+#include "ui/settings_window.hpp"
+
+#include "plugins/plugin_scanner.hpp"
+#include "ui/renderer.hpp"
+#include "ui/theme.hpp"
+
+#include <imgui.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <utility>
+
+namespace baccan::ui {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::array<std::uint32_t, 7> kBufferSizes{64, 128, 256, 512, 1024, 2048, 4096};
+constexpr std::array<std::uint32_t, 6> kSampleRates{44100, 48000, 88200, 96000, 176400, 192000};
+
+fs::path home_dir() {
+    const char* h = std::getenv("HOME");
+    return h != nullptr ? fs::path(h) : fs::path{};
+}
+
+const char* port_label(const audio::AudioEngine::PortInfo& p) {
+    return p.alias.empty() ? p.name.c_str() : p.alias.c_str();
+}
+
+/// Combo selecting one port name (empty = automatic).
+bool port_combo(const char* label, std::string& value,
+                const std::vector<audio::AudioEngine::PortInfo>& ports) {
+    bool changed = false;
+    const char* preview = value.empty() ? "Automatic (physical)" : value.c_str();
+    if (ImGui::BeginCombo(label, preview)) {
+        if (ImGui::Selectable("Automatic (physical)", value.empty())) {
+            value.clear();
+            changed = true;
+        }
+        for (const auto& p : ports) {
+            std::string item = p.name;
+            if (!p.alias.empty()) {
+                item += "   (" + p.alias + ")";
+            }
+            if (ImGui::Selectable(item.c_str(), value == p.name)) {
+                value = p.name;
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
+void help_marker(const char* text) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::BeginItemTooltip()) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0F);
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+std::string ports_pair(const std::vector<std::string>& v, std::size_t i) {
+    return i < v.size() ? v[i] : std::string{};
+}
+
+void set_pair(std::vector<std::string>& v, const std::string& l, const std::string& r) {
+    v.clear();
+    if (!l.empty() || !r.empty()) {
+        v.push_back(l.empty() ? r : l);
+        v.push_back(r.empty() ? l : r);
+    }
+}
+
+} // namespace
+
+SettingsWindow::SettingsWindow(SettingsHost host) : host_(std::move(host)) {}
+
+SettingsWindow::~SettingsWindow() {
+    scan_cancel_.store(true);
+    if (scan_thread_.joinable()) {
+        scan_thread_.join();
+    }
+    if (yabridge_thread_.joinable()) {
+        yabridge_thread_.join();
+    }
+}
+
+void SettingsWindow::open_section(std::string_view name) {
+    open_ = true;
+    static constexpr std::array<std::pair<std::string_view, Section>, 6> kMap{{
+        {"audio", Section::Audio},
+        {"midi", Section::Midi},
+        {"plugins", Section::Plugins},
+        {"mcp", Section::Mcp},
+        {"interface", Section::Interface},
+        {"library", Section::Library},
+    }};
+    for (const auto& [key, sec] : kMap) {
+        if (key == name) {
+            section_ = sec;
+        }
+    }
+}
+
+// ---- Folder dialog ------------------------------------------------------------------------------
+
+void SDLCALL SettingsWindow::on_folder_chosen(void* userdata, const char* const* files,
+                                              int /*filter*/) {
+    auto* self = static_cast<SettingsWindow*>(userdata);
+    const std::scoped_lock lock(self->folder_mutex_);
+    if (files != nullptr && files[0] != nullptr) {
+        self->folder_result_ = files[0];
+    } else {
+        self->folder_target_ = FolderTarget::None;
+    }
+}
+
+void SettingsWindow::request_folder(FolderTarget target) {
+    {
+        const std::scoped_lock lock(folder_mutex_);
+        folder_target_ = target;
+        folder_result_.clear();
+    }
+    SDL_ShowOpenFolderDialog(&SettingsWindow::on_folder_chosen, this, host_.window, nullptr,
+                             false);
+}
+
+void SettingsWindow::poll_folder_result() {
+    FolderTarget target = FolderTarget::None;
+    std::string path;
+    {
+        const std::scoped_lock lock(folder_mutex_);
+        if (folder_result_.empty()) {
+            return;
+        }
+        target = folder_target_;
+        path.swap(folder_result_);
+        folder_target_ = FolderTarget::None;
+    }
+    auto& s = host_.settings;
+    const auto add = [&path](std::vector<std::string>& v) {
+        if (std::ranges::find(v, path) == v.end()) {
+            v.push_back(path);
+            return true;
+        }
+        return false;
+    };
+    switch (target) {
+    case FolderTarget::PluginPath:
+        if (add(s.plugins.extra_paths)) {
+            host_.mark_dirty();
+        }
+        break;
+    case FolderTarget::WinePrefix:
+        if (add(s.plugins.extra_wine_prefixes)) {
+            host_.mark_dirty();
+            refresh_wine();
+        }
+        break;
+    case FolderTarget::BrowserDir:
+        if (add(s.browser_dirs)) {
+            host_.mark_dirty();
+            host_.library_changed();
+        }
+        break;
+    case FolderTarget::FlpSampleDir:
+        if (add(s.flp_sample_dirs)) {
+            host_.mark_dirty();
+        }
+        break;
+    case FolderTarget::None:
+        break;
+    }
+}
+
+bool SettingsWindow::draw_path_list(const char* id, std::vector<std::string>& paths,
+                                    FolderTarget target, const char* add_label) {
+    bool changed = false;
+    ImGui::PushID(id);
+    if (paths.empty()) {
+        ImGui::TextDisabled("(none)");
+    }
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        std::error_code ec;
+        const bool exists = fs::is_directory(paths[i], ec);
+        if (ImGui::SmallButton("Remove")) {
+            paths.erase(paths.begin() + static_cast<std::ptrdiff_t>(i));
+            changed = true;
+            ImGui::PopID();
+            break;
+        }
+        ImGui::SameLine();
+        if (exists) {
+            ImGui::TextUnformatted(paths[i].c_str());
+        } else {
+            ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F), "%s  (missing)",
+                               paths[i].c_str());
+        }
+        ImGui::PopID();
+    }
+    if (ImGui::Button(add_label)) {
+        request_folder(target);
+    }
+    ImGui::PopID();
+    if (changed) {
+        host_.mark_dirty();
+    }
+    return changed;
+}
+
+// ---- Main window ---------------------------------------------------------------------------------
+
+void SettingsWindow::draw() {
+    join_finished_jobs();
+    poll_folder_result();
+    if (!open_) {
+        return;
+    }
+    const float fs = ImGui::GetFontSize();
+    ImGui::SetNextWindowSize(ImVec2(fs * 58.0F, fs * 36.0F), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Settings###baccan_settings", &open_, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+
+    static constexpr std::array<const char*, static_cast<int>(Section::Count)> kNames{
+        "Audio", "MIDI", "Plugins", "MCP / AI", "Interface", "Library"};
+    ImGui::BeginChild("##settings_nav", ImVec2(fs * 9.0F, 0.0F), ImGuiChildFlags_Borders);
+    for (int i = 0; i < static_cast<int>(Section::Count); ++i) {
+        if (ImGui::Selectable(kNames[static_cast<std::size_t>(i)],
+                              section_ == static_cast<Section>(i))) {
+            section_ = static_cast<Section>(i);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("##settings_body", ImVec2(0.0F, 0.0F));
+    switch (section_) {
+    case Section::Audio:
+        draw_audio();
+        break;
+    case Section::Midi:
+        draw_midi();
+        break;
+    case Section::Plugins:
+        draw_plugins();
+        break;
+    case Section::Mcp:
+        draw_mcp();
+        break;
+    case Section::Interface:
+        draw_interface();
+        break;
+    case Section::Library:
+        draw_library();
+        break;
+    case Section::Count:
+        break;
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+void SettingsWindow::refresh_ports() {
+    playback_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::AudioPlayback);
+    capture_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::AudioCapture);
+    midi_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::MidiSource);
+    ports_loaded_ = true;
+}
+
+// ---- Audio ---------------------------------------------------------------------------------------
+
+void SettingsWindow::draw_audio() {
+    const auto& tel = host_.engine.telemetry();
+    if (!audio_edit_init_) {
+        audio_edit_ = host_.settings.audio;
+        audio_edit_init_ = true;
+    }
+    if (!ports_loaded_) {
+        refresh_ports();
+    }
+
+    ImGui::SeparatorText("Engine status");
+    const bool connected = tel.jack_connected.load();
+    ImGui::Text("Backend: %s", host_.engine.backend_name().c_str());
+    if (connected) {
+        ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "Running");
+    } else {
+        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F),
+                           "No audio server: Baccan runs on a simulated clock (no sound).");
+        ImGui::PushTextWrapPos(0.0F);
+        ImGui::TextDisabled(
+            "Start JACK, or on PipeWire install the JACK bridge (Debian/Ubuntu: "
+            "'sudo apt install pipewire-jack', then run Baccan with 'pw-jack baccan-studio' or "
+            "enable the system-wide libjack replacement), then press Restart.");
+        ImGui::PopTextWrapPos();
+    }
+    const std::uint32_t sr = tel.sample_rate.load();
+    const std::uint32_t buf = tel.buffer_size.load();
+    ImGui::Text("Sample rate: %u Hz   Buffer: %u frames   Latency: %.1f ms", sr, buf,
+                sr > 0U ? 1000.0 * buf / sr : 0.0);
+    ImGui::Text("CPU load: %.1f %%   Xruns: %u", static_cast<double>(tel.cpu_load_percent.load()),
+                tel.xrun_count.load());
+
+    ImGui::SeparatorText("Requested format");
+    {
+        char preview[48];
+        if (audio_edit_.requested_buffer_size == 0U) {
+            std::snprintf(preview, sizeof(preview), "Server default");
+        } else {
+            std::snprintf(preview, sizeof(preview), "%u frames", audio_edit_.requested_buffer_size);
+        }
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0F);
+        if (ImGui::BeginCombo("Buffer size", preview)) {
+            if (ImGui::Selectable("Server default", audio_edit_.requested_buffer_size == 0U)) {
+                audio_edit_.requested_buffer_size = 0;
+            }
+            for (std::size_t i = 0; i < kBufferSizes.size(); ++i) {
+                char item[32];
+                std::snprintf(item, sizeof(item), "%u frames", kBufferSizes[i]);
+                if (ImGui::Selectable(item, audio_edit_.requested_buffer_size == kBufferSizes[i])) {
+                    audio_edit_.requested_buffer_size = kBufferSizes[i];
+                }
+            }
+            ImGui::EndCombo();
+        }
+        help_marker("On PipeWire the request is sent as PIPEWIRE_LATENCY (per-application, the "
+                    "graph uses the smallest request). On plain JACK the server buffer is changed "
+                    "with jack_set_buffer_size().");
+
+        if (audio_edit_.requested_sample_rate == 0U) {
+            std::snprintf(preview, sizeof(preview), "Server default");
+        } else {
+            std::snprintf(preview, sizeof(preview), "%u Hz", audio_edit_.requested_sample_rate);
+        }
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0F);
+        if (ImGui::BeginCombo("Sample rate", preview)) {
+            if (ImGui::Selectable("Server default", audio_edit_.requested_sample_rate == 0U)) {
+                audio_edit_.requested_sample_rate = 0;
+            }
+            for (const std::uint32_t r : kSampleRates) {
+                char item[32];
+                std::snprintf(item, sizeof(item), "%u Hz", r);
+                if (ImGui::Selectable(item, audio_edit_.requested_sample_rate == r)) {
+                    audio_edit_.requested_sample_rate = r;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        help_marker("PipeWire switches rate only if it is listed in default.clock.allowed-rates "
+                    "and no other stream is running; plain JACK uses the server rate.");
+    }
+
+    ImGui::SeparatorText("Connections");
+    if (ImGui::SmallButton("Refresh ports")) {
+        refresh_ports();
+    }
+    std::string out_l = ports_pair(audio_edit_.output_ports, 0);
+    std::string out_r = ports_pair(audio_edit_.output_ports, 1);
+    ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
+    bool out_changed = port_combo("Master out L", out_l, playback_ports_);
+    ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
+    out_changed |= port_combo("Master out R", out_r, playback_ports_);
+    if (out_changed) {
+        set_pair(audio_edit_.output_ports, out_l, out_r);
+    }
+    ImGui::Checkbox("Connect recording inputs", &audio_edit_.auto_connect_inputs);
+    if (audio_edit_.auto_connect_inputs) {
+        std::string in_l = ports_pair(audio_edit_.input_ports, 0);
+        std::string in_r = ports_pair(audio_edit_.input_ports, 1);
+        ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
+        bool in_changed = port_combo("Input L", in_l, capture_ports_);
+        ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
+        in_changed |= port_combo("Input R", in_r, capture_ports_);
+        if (in_changed) {
+            set_pair(audio_edit_.input_ports, in_l, in_r);
+        }
+    }
+
+    ImGui::Spacing();
+    const bool pending = !(audio_edit_ == host_.settings.audio);
+    if (pending) {
+        ImGui::TextColored(ImVec4(0.95F, 0.8F, 0.35F, 1.0F), "Unapplied changes");
+    }
+    if (ImGui::Button(pending ? "Apply && restart audio engine" : "Restart audio engine")) {
+        host_.settings.audio = audio_edit_;
+        host_.mark_dirty();
+        host_.restart_audio();
+        ports_loaded_ = false;
+    }
+    if (pending) {
+        ImGui::SameLine();
+        if (ImGui::Button("Revert")) {
+            audio_edit_ = host_.settings.audio;
+        }
+    }
+}
+
+// ---- MIDI ----------------------------------------------------------------------------------------
+
+void SettingsWindow::draw_midi() {
+    auto& m = host_.settings.midi;
+    if (!ports_loaded_) {
+        refresh_ports();
+    }
+    ImGui::SeparatorText("MIDI inputs");
+    if (!host_.engine.telemetry().jack_connected.load()) {
+        ImGui::TextDisabled("MIDI devices are available when the audio server is running.");
+    }
+    if (ImGui::Checkbox("Connect all MIDI devices automatically", &m.connect_all_inputs)) {
+        host_.mark_dirty();
+        host_.apply_midi();
+        refresh_ports();
+    }
+    help_marker("New devices are connected when plugged in (hot-plug). Disable to choose the "
+                "devices below.");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Refresh")) {
+        refresh_ports();
+    }
+
+    if (ImGui::BeginTable("##midi_ports", 3,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Use", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Device");
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableHeadersRow();
+        for (const auto& p : midi_ports_) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::PushID(p.name.c_str());
+            bool enabled = m.connect_all_inputs
+                               ? p.physical
+                               : std::ranges::find(m.enabled_inputs, p.name) !=
+                                     m.enabled_inputs.end();
+            ImGui::BeginDisabled(m.connect_all_inputs);
+            if (ImGui::Checkbox("##use", &enabled)) {
+                if (enabled) {
+                    m.enabled_inputs.push_back(p.name);
+                } else {
+                    std::erase(m.enabled_inputs, p.name);
+                }
+                host_.mark_dirty();
+                host_.apply_midi();
+                refresh_ports();
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(port_label(p));
+            if (!p.alias.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", p.name.c_str());
+            }
+            ImGui::TableNextColumn();
+            if (p.connected) {
+                ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "connected");
+            } else {
+                ImGui::TextDisabled(p.physical ? "idle" : "software");
+            }
+        }
+        ImGui::EndTable();
+    }
+    if (midi_ports_.empty()) {
+        ImGui::TextDisabled("No MIDI sources found.");
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("Live MIDI plays the selected instrument track (click a track name in the "
+                        "Mixer).");
+}
+
+// ---- Plugins -------------------------------------------------------------------------------------
+
+void SettingsWindow::start_plugin_scan() {
+    if (scan_running_.load()) {
+        return;
+    }
+    if (scan_thread_.joinable()) {
+        scan_thread_.join();
+    }
+    std::vector<fs::path> extra;
+    for (const std::string& p : host_.settings.plugins.extra_paths) {
+        extra.emplace_back(p);
+    }
+    for (const fs::path& p : plugins::wine::yabridge_output_dirs(home_dir())) {
+        extra.push_back(p);
+    }
+    const bool oop = host_.settings.plugins.scan_out_of_process;
+    const fs::path cache = host_.config_dir / "plugins_cache.json";
+    scan_cancel_.store(false);
+    scan_done_.store(0);
+    scan_total_.store(0);
+    scan_running_.store(true);
+    scan_thread_ = std::thread([this, extra = std::move(extra), oop, cache]() {
+        auto& scanner = plugins::PluginScanner::global();
+        const std::size_t n = scanner.scan_directories(
+            plugins::PluginScanner::search_paths(extra), oop,
+            [this](std::size_t done, std::size_t total, const fs::path& current) {
+                scan_done_.store(done);
+                scan_total_.store(total);
+                const std::scoped_lock lock(scan_mutex_);
+                scan_current_ = current.filename().string();
+                return !scan_cancel_.load();
+            });
+        (void)scanner.save_cache(cache);
+        {
+            const std::scoped_lock lock(scan_mutex_);
+            scan_summary_ = std::to_string(n) + " plugin(s) found" +
+                            (scan_cancel_.load() ? " (cancelled)" : "");
+            scan_current_.clear();
+        }
+        scan_running_.store(false);
+    });
+}
+
+void SettingsWindow::join_finished_jobs() {
+    if (!scan_running_.load() && scan_thread_.joinable()) {
+        scan_thread_.join();
+    }
+    if (yabridge_finished_.exchange(false)) {
+        if (yabridge_thread_.joinable()) {
+            yabridge_thread_.join();
+        }
+        refresh_wine();
+        start_plugin_scan(); // pick up the freshly bridged plugins
+    }
+}
+
+void SettingsWindow::draw_plugins() {
+    auto& p = host_.settings.plugins;
+    ImGui::SeparatorText("Search paths");
+    ImGui::TextDisabled("Default:");
+    for (const fs::path& dp : plugins::PluginScanner::default_search_paths()) {
+        std::error_code ec;
+        const bool exists = fs::is_directory(dp, ec);
+        ImGui::BulletText("%s%s", dp.c_str(), exists ? "" : "  (not present)");
+    }
+    ImGui::TextDisabled("Custom (CLAP / VST3 folders):");
+    draw_path_list("plugin_paths", p.extra_paths, FolderTarget::PluginPath, "Add folder...");
+
+    ImGui::SeparatorText("Scan");
+    if (ImGui::Checkbox("Scan each plugin in a separate process (crash-safe)",
+                        &p.scan_out_of_process)) {
+        host_.mark_dirty();
+    }
+    if (scan_running_.load()) {
+        const std::size_t total = scan_total_.load();
+        const float frac = total > 0U ? static_cast<float>(scan_done_.load()) /
+                                            static_cast<float>(total)
+                                      : 0.0F;
+        std::string current;
+        {
+            const std::scoped_lock lock(scan_mutex_);
+            current = scan_current_;
+        }
+        ImGui::ProgressBar(frac, ImVec2(-ImGui::GetFontSize() * 6.0F, 0.0F), current.c_str());
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            scan_cancel_.store(true);
+        }
+    } else if (ImGui::Button("Rescan plugins")) {
+        start_plugin_scan();
+    }
+    {
+        const std::scoped_lock lock(scan_mutex_);
+        if (!scan_summary_.empty() && !scan_running_.load()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", scan_summary_.c_str());
+        }
+    }
+
+    const auto descs = plugins::PluginScanner::global().descriptors();
+    std::size_t clap = 0;
+    std::size_t vst3 = 0;
+    std::size_t bridged = 0;
+    std::vector<const plugins::PluginDescriptor*> bad;
+    for (const auto& d : descs) {
+        if (d.format == plugins::PluginFormat::Builtin) {
+            continue;
+        }
+        if (d.status != plugins::ScanStatus::Ok) {
+            bad.push_back(&d);
+            continue;
+        }
+        (d.format == plugins::PluginFormat::Clap ? clap : vst3)++;
+        bridged += d.is_yabridge ? 1U : 0U;
+    }
+    ImGui::Text("Installed: %zu CLAP, %zu VST3 (%zu via yabridge)", clap, vst3, bridged);
+    ImGui::TextDisabled("Cache: %s", (host_.config_dir / "plugins_cache.json").c_str());
+    if (!bad.empty() && ImGui::TreeNode("##bad", "%zu plugin(s) crashed or failed to load",
+                                        bad.size())) {
+        for (const auto* d : bad) {
+            ImGui::BulletText("[%s] %s", d->status == plugins::ScanStatus::Crashed ? "crash" : "fail",
+                              d->binary_path.c_str());
+        }
+        ImGui::TreePop();
+    }
+
+    draw_wine();
+}
+
+void SettingsWindow::refresh_wine() {
+    std::vector<fs::path> extra;
+    for (const std::string& s : host_.settings.plugins.extra_wine_prefixes) {
+        extra.emplace_back(s);
+    }
+    const fs::path home = home_dir();
+    yabridge_ = plugins::wine::detect_yabridge(home);
+    // Prefixes already used by yabridge (any name/location) are always shown.
+    for (const fs::path& dir : yabridge_.plugin_dirs) {
+        if (fs::path prefix = plugins::wine::prefix_of(dir); !prefix.empty()) {
+            extra.push_back(std::move(prefix));
+        }
+    }
+    wine_prefixes_ = plugins::wine::detect_wine_prefixes(home, extra);
+    wine_dirs_ = plugins::wine::find_wine_plugin_dirs(wine_prefixes_, yabridge_);
+    wine_loaded_ = true;
+}
+
+void SettingsWindow::draw_wine() {
+    auto& p = host_.settings.plugins;
+    ImGui::SeparatorText("Windows plugins (Wine + yabridge)");
+    if (ImGui::Checkbox("Detect plugins installed in Wine prefixes", &p.scan_wine_prefixes)) {
+        host_.mark_dirty();
+        wine_loaded_ = false;
+    }
+    if (!p.scan_wine_prefixes) {
+        return;
+    }
+    if (!wine_loaded_) {
+        refresh_wine();
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Refresh##wine")) {
+        refresh_wine();
+    }
+
+    if (yabridge_.installed()) {
+        ImGui::Text("yabridge: %s", yabridge_.yabridgectl.c_str());
+    } else {
+        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F), "yabridge not found.");
+        ImGui::PushTextWrapPos(0.0F);
+        ImGui::TextDisabled("Windows plugins need yabridge (https://github.com/robbert-vdh/yabridge)"
+                            " to run on Linux. Install it, then press Refresh.");
+        ImGui::PopTextWrapPos();
+    }
+
+    ImGui::Text("Wine prefixes: %zu", wine_prefixes_.size());
+    for (const fs::path& prefix : wine_prefixes_) {
+        ImGui::BulletText("%s", prefix.c_str());
+    }
+    ImGui::TextDisabled("Extra prefixes:");
+    if (draw_path_list("wine_prefixes", p.extra_wine_prefixes, FolderTarget::WinePrefix,
+                       "Add Wine prefix...")) {
+        refresh_wine();
+    }
+
+    if (wine_dirs_.empty()) {
+        ImGui::TextDisabled("No Windows VST3 / CLAP / VST2 plugins found in these prefixes.");
+        return;
+    }
+    std::vector<fs::path> to_bridge;
+    if (ImGui::BeginTable("##wine_dirs", 4,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Format", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Folder");
+        ImGui::TableSetupColumn("Plugins", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableHeadersRow();
+        for (const auto& d : wine_dirs_) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(plugins::wine::wine_format_label(d.format));
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(d.dir.c_str());
+            if (!d.plugin_names.empty() && ImGui::BeginItemTooltip()) {
+                for (const std::string& n : d.plugin_names) {
+                    ImGui::BulletText("%s", n.c_str());
+                }
+                ImGui::EndTooltip();
+            }
+            ImGui::TableNextColumn();
+            ImGui::Text("%zu", d.plugin_count);
+            ImGui::TableNextColumn();
+            if (!d.supported) {
+                ImGui::TextDisabled("VST2: not supported");
+            } else if (d.bridged) {
+                ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "bridged");
+            } else {
+                ImGui::TextColored(ImVec4(0.95F, 0.8F, 0.35F, 1.0F), "not bridged");
+                to_bridge.push_back(d.dir);
+            }
+        }
+        ImGui::EndTable();
+    }
+
+    if (!to_bridge.empty() && yabridge_.installed()) {
+        ImGui::BeginDisabled(yabridge_running_.load());
+        if (ImGui::Button("Add to yabridge && sync")) {
+            if (yabridge_thread_.joinable()) {
+                yabridge_thread_.join();
+            }
+            yabridge_running_.store(true);
+            yabridge_thread_ = std::thread([this, info = yabridge_, dirs = to_bridge]() {
+                const auto res = plugins::wine::yabridge_add_and_sync(info, dirs);
+                {
+                    const std::scoped_lock lock(yabridge_mutex_);
+                    yabridge_log_ = res.output + (res.exit_code == 0 ? "\nDone." : "\nFailed.");
+                }
+                yabridge_running_.store(false);
+                yabridge_finished_.store(true);
+            });
+        }
+        ImGui::EndDisabled();
+        help_marker("Runs 'yabridgectl add <folder>' for every unbridged folder and then "
+                    "'yabridgectl sync'. The bridged plugins appear in ~/.vst3/yabridge and "
+                    "~/.clap/yabridge and are scanned automatically.");
+    }
+    if (yabridge_running_.load()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Running yabridgectl...");
+    }
+    const std::scoped_lock lock(yabridge_mutex_);
+    if (!yabridge_log_.empty() && ImGui::TreeNode("yabridgectl output")) {
+        ImGui::TextUnformatted(yabridge_log_.c_str());
+        ImGui::TreePop();
+    }
+}
+
+// ---- MCP -----------------------------------------------------------------------------------------
+
+void SettingsWindow::draw_mcp() {
+    auto& m = host_.settings.mcp;
+    if (!mcp_edit_init_) {
+        socket_edit_ = m.socket_path;
+        http_port_edit_ = m.http_port;
+        mcp_edit_init_ = true;
+    }
+    ImGui::SeparatorText("Model Context Protocol server");
+    if (ImGui::Checkbox("Enable MCP server", &m.enabled)) {
+        host_.mark_dirty();
+        host_.apply_mcp();
+    }
+    help_marker("Lets AI agents (Claude, Codex, custom scripts, tools/baccan_ctl.py) read and edit "
+                "the project. Every change is undoable.");
+
+    ImGui::BeginDisabled(!m.enabled);
+    ImGui::SeparatorText("Unix socket");
+    const std::string effective = host_.effective_socket_path().string();
+    if (host_.mcp.is_running()) {
+        ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "Listening on %s",
+                           host_.mcp.socket_path().c_str());
+    } else {
+        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F), "Not listening (%s)",
+                           effective.c_str());
+    }
+    std::array<char, 512> buf{};
+    std::snprintf(buf.data(), buf.size(), "%s", socket_edit_.c_str());
+    ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 9.0F);
+    if (ImGui::InputTextWithHint("Socket path", effective.c_str(), buf.data(), buf.size())) {
+        socket_edit_ = buf.data();
+    }
+    if (socket_edit_ != m.socket_path) {
+        ImGui::SameLine();
+        if (ImGui::Button("Apply##sock")) {
+            m.socket_path = socket_edit_;
+            host_.mark_dirty();
+            host_.apply_mcp();
+        }
+    }
+
+    ImGui::SeparatorText("HTTP (loopback)");
+    if (ImGui::Checkbox("Enable HTTP transport on 127.0.0.1", &m.http_enabled)) {
+        host_.mark_dirty();
+        host_.apply_mcp();
+    }
+    help_marker("Streamable HTTP endpoint POST /mcp and legacy SSE endpoint GET /sse. Only "
+                "loopback connections with a loopback Host/Origin are accepted.");
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0F);
+    if (ImGui::InputInt("Port", &http_port_edit_, 0)) {
+        http_port_edit_ = std::clamp(http_port_edit_, 1024, 65535);
+    }
+    if (http_port_edit_ != m.http_port) {
+        ImGui::SameLine();
+        if (ImGui::Button("Apply##port")) {
+            m.http_port = static_cast<std::uint16_t>(http_port_edit_);
+            host_.mark_dirty();
+            host_.apply_mcp();
+        }
+    }
+    if (host_.mcp.is_http_running()) {
+        ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F),
+                           "Listening on http://127.0.0.1:%u/mcp  (SSE: /sse)",
+                           static_cast<unsigned>(host_.mcp.http_port()));
+        char snippet[256];
+        std::snprintf(snippet, sizeof(snippet),
+                      "{ \"mcpServers\": { \"baccan\": { \"url\": \"http://127.0.0.1:%u/mcp\" } } }",
+                      static_cast<unsigned>(host_.mcp.http_port()));
+        ImGui::TextDisabled("Client config:");
+        ImGui::TextUnformatted(snippet);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Copy")) {
+            ImGui::SetClipboardText(snippet);
+        }
+    } else if (m.http_enabled) {
+        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F),
+                           "Not listening (port %u busy?)", static_cast<unsigned>(m.http_port));
+    }
+    ImGui::EndDisabled();
+}
+
+// ---- Interface -----------------------------------------------------------------------------------
+
+void SettingsWindow::draw_interface() {
+    auto& s = host_.settings;
+    ImGui::SeparatorText("Video");
+    static constexpr std::array<const char*, 3> kDrivers{"X11 / XWayland (recommended)",
+                                                         "Automatic", "Native Wayland"};
+    int driver = static_cast<int>(s.video_driver);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0F);
+    if (ImGui::Combo("Video driver", &driver, kDrivers.data(), static_cast<int>(kDrivers.size()))) {
+        s.video_driver = static_cast<core::VideoDriverPreference>(driver);
+        host_.mark_dirty();
+    }
+    help_marker("Applied at the next start. Plugin windows need X11, which is why XWayland is "
+                "the default on Wayland sessions.");
+    ImGui::SeparatorText("Renderer");
+    if (host_.renderer_description) {
+        ImGui::Text("Active: %s", host_.renderer_description().c_str());
+    }
+    static constexpr std::array<const char*, 3> kRendererKeys{"auto", "vulkan", "opengl"};
+    static constexpr std::array<const char*, 3> kRendererNames{
+        "Automatic (Vulkan, fallback OpenGL)", "Vulkan", "OpenGL"};
+    int renderer = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (s.renderer == kRendererKeys[static_cast<std::size_t>(i)]) {
+            renderer = i;
+        }
+    }
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0F);
+    if (ImGui::Combo("Renderer", &renderer, kRendererNames.data(),
+                     static_cast<int>(kRendererNames.size()))) {
+        s.renderer = kRendererKeys[static_cast<std::size_t>(renderer)];
+        host_.mark_dirty();
+    }
+    help_marker("Applied at the next start. BACCAN_RENDERER / --renderer override it.");
+    if (s.renderer != "opengl") {
+        if (!gpus_loaded_) {
+            for (const auto& g : list_vulkan_gpus()) {
+                gpus_.emplace_back(g.name, g.type);
+            }
+            gpus_loaded_ = true;
+        }
+        const std::string preview = s.vulkan_gpu.empty() ? "Automatic (integrated first)"
+                                                         : s.vulkan_gpu;
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0F);
+        if (ImGui::BeginCombo("Vulkan GPU", preview.c_str())) {
+            if (ImGui::Selectable("Automatic (integrated first)", s.vulkan_gpu.empty())) {
+                s.vulkan_gpu.clear();
+                host_.mark_dirty();
+            }
+            for (const auto& [name, type] : gpus_) {
+                const std::string item = name + "  (" + type + ")";
+                if (ImGui::Selectable(item.c_str(), s.vulkan_gpu == name)) {
+                    s.vulkan_gpu = name;
+                    host_.mark_dirty();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        help_marker("The integrated GPU usually drives the display and saves power; the UI "
+                    "does not need a dedicated GPU. Applied at the next start.");
+        if (gpus_.empty()) {
+            ImGui::TextDisabled("No Vulkan devices found: OpenGL will be used.");
+        }
+    }
+    if (ImGui::Checkbox("VSync", &s.vsync)) {
+        host_.mark_dirty();
+        host_.apply_interface();
+    }
+    if (ImGui::Checkbox("Power saving when idle", &s.idle_power_saving)) {
+        host_.mark_dirty();
+    }
+    help_marker("Redraw at 30 fps when nothing happens and at 10 fps in the background instead of "
+                "the monitor refresh rate. Input, playback and plugin loading restore full speed "
+                "immediately.");
+
+    ImGui::SeparatorText("Scale");
+    bool auto_scale = s.ui_scale == 0.0F;
+    if (ImGui::Checkbox("Follow display scale", &auto_scale)) {
+        s.ui_scale = auto_scale ? 0.0F : 1.0F;
+        host_.mark_dirty();
+        host_.apply_interface();
+    }
+    if (!auto_scale) {
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0F);
+        if (ImGui::SliderFloat("UI scale", &s.ui_scale, 0.75F, 2.5F, "%.2fx")) {
+            host_.mark_dirty();
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            host_.apply_interface();
+        }
+    }
+
+    ImGui::SeparatorText("Layout");
+    if (ImGui::Button("Reset panel layout")) {
+        host_.reset_layout();
+    }
+}
+
+// ---- Library -------------------------------------------------------------------------------------
+
+void SettingsWindow::draw_library() {
+    auto& s = host_.settings;
+    ImGui::SeparatorText("Browser sample folders");
+    ImGui::TextDisabled("Empty = defaults (assets, ~/Music, current folder).");
+    if (draw_path_list("browser_dirs", s.browser_dirs, FolderTarget::BrowserDir,
+                       "Add folder...##browser")) {
+        host_.library_changed();
+    }
+    ImGui::SeparatorText("FL Studio import sample folders");
+    ImGui::TextDisabled("Searched (recursively, by file name) when importing .flp projects.");
+    (void)draw_path_list("flp_dirs", s.flp_sample_dirs, FolderTarget::FlpSampleDir,
+                         "Add folder...##flp");
+}
+
+} // namespace baccan::ui

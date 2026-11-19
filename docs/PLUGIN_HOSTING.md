@@ -25,9 +25,23 @@ Built-in devices (`builtin.*`) use the same slot abstraction.
 - Indexed paths:
   - CLAP: `~/.clap`, `/usr/lib/clap`, `/usr/local/lib/clap`, `$CLAP_PATH`
   - VST3: `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`
-  - including yabridge wrappers living in those paths
-- Output: on-disk cache (`~/.cache/baccan-studio/plugins.json`) with id, name, vendor, format, categories, scan result.
+  - including yabridge wrappers living in those paths (`~/.vst3/yabridge`, `~/.clap/yabridge`)
+  - plus custom folders from **Settings → Plugins** (`settings.json` → `plugins.extra_paths`)
+- Rescans run in the background with progress and cancel (Settings → Plugins, Device Rack *Scan Plugins*).
+- **Windows plugins:** Settings → Plugins detects plugins installed in Wine prefixes and can register them with yabridge (`yabridgectl add` + `sync`) — see [SETTINGS.md](SETTINGS.md#windows-plugins-wine--yabridge).
+- Output: on-disk cache (`~/.config/baccan-studio/plugins_cache.json`) with id, name, vendor, format, categories, scan result.
 - Plugins that crash or time out are flagged and skipped on subsequent scans.
+
+## Asynchronous loading (M15)
+
+In the GUI, VST3 plugins (including yabridge-bridged Windows plugins, whose Wine host takes about
+a second to start) are created and activated on a loader thread (`AudioGraph::sync_slot`). The
+slot shows *Loading...* and `AudioEngine::poll_async_loads()` (called every UI frame) installs the
+device and re-applies the current parameters; results superseded by a newer change are retired.
+`has_gui` comes from the scan cache so no editor is created just to probe it, and
+`Vst3Host::activate()` is a no-op when the configuration does not change. CLAP plugins stay
+synchronous (the CLAP spec requires creation on the main thread). Offline render, headless mode
+and tests load synchronously.
 
 ## ClapHost / Vst3Host
 

@@ -4,7 +4,12 @@
 #include "core/command_bus.hpp"
 
 #include <atomic>
+#include <deque>
 #include <filesystem>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
 #include <istream>
 #include <mutex>
 #include <ostream>
@@ -36,13 +41,50 @@ public:
     [[nodiscard]] std::string handle_jsonrpc_message(std::string_view request_json);
 
     /// Starts the background service thread listening on a local Unix domain socket (`AI-1`, `AI-2`).
+    /// Fails (returns false) without touching the path when another live instance already
+    /// listens on it; stale socket files left by crashed instances are replaced.
     bool start_unix_socket_server(const std::filesystem::path& socket_path);
 
-    /// Stops the background service thread and unlinks the Unix domain socket.
+    /// Stops the background service thread and unlinks the Unix domain socket (only if the
+    /// socket file on disk is still the one created by this server).
     void stop();
+
+    /// When enabled, requests received on the Unix socket are not executed on the service
+    /// thread; they are queued and executed by `pump_main_thread_requests()`, which the owner
+    /// must call from the thread that owns `ProjectModel` (the UI thread). This prevents data
+    /// races between MCP mutations and UI rendering.
+    void set_main_thread_dispatch(bool enabled) noexcept {
+        main_thread_dispatch_.store(enabled, std::memory_order_release);
+    }
+
+    /// Called (from transport threads) whenever a request is queued for the main thread, so an
+    /// idle UI loop can wake up immediately (e.g. push an SDL event). Must be thread-safe.
+    void set_wake_callback(std::function<void()> wake) { wake_ = std::move(wake); }
+
+    /// Executes up to `max_requests` queued socket requests on the calling thread.
+    /// Returns the number of requests processed.
+    std::size_t pump_main_thread_requests(std::size_t max_requests = 64);
 
     /// Runs a blocking line-delimited JSON-RPC 2.0 loop over `in`/`out` (`--mcp-stdio`).
     void run_stdio_loop(std::istream& in, std::ostream& out);
+
+    /// Starts the local HTTP transport on 127.0.0.1:`port` (SPEC AI-2):
+    ///  - Streamable HTTP: `POST /mcp` with a JSON-RPC body → JSON response (202 for notifications)
+    ///  - Legacy SSE: `GET /sse` event stream + `POST /messages?session_id=…`
+    /// Requests whose Host/Origin is not loopback are rejected (DNS-rebinding protection).
+    bool start_http_server(std::uint16_t port);
+    void stop_http_server();
+    [[nodiscard]] bool is_http_running() const noexcept {
+        return http_running_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint16_t http_port() const noexcept { return http_port_; }
+
+    /// Settings bridge used by the `baccan://settings` resource and the `settings_set` tool.
+    /// `getter` returns the settings JSON; `setter` validates and schedules a JSON merge-patch
+    /// (it must not stop the MCP server synchronously), returning false with an error message.
+    using SettingsGetter = std::function<std::string()>;
+    using SettingsSetter = std::function<bool(const std::string& patch_json, std::string& error)>;
+    void set_settings_handlers(SettingsGetter getter, SettingsSetter setter);
 
     [[nodiscard]] bool is_running() const noexcept {
         return running_.load(std::memory_order_acquire);
@@ -53,6 +95,14 @@ public:
 
 private:
     void service_thread_loop();
+    void http_thread_loop();
+    std::string dispatch_socket_request(std::string request_json,
+                                        const std::atomic<bool>& transport_alive);
+
+    struct PendingRequest {
+        std::string                request;
+        std::promise<std::string>  response;
+    };
 
     core::CommandBus&     bus_;
     audio::AudioEngine&   engine_;
@@ -62,6 +112,21 @@ private:
     int                   listen_fd_{-1};
     std::atomic<bool>     running_{false};
     std::thread           service_thread_;
+    std::uint64_t         socket_dev_{0};
+    std::uint64_t         socket_ino_{0};
+
+    int                   http_fd_{-1};
+    std::uint16_t         http_port_{0};
+    std::atomic<bool>     http_running_{false};
+    std::thread           http_thread_;
+
+    std::function<void()> wake_;
+    SettingsGetter settings_getter_;
+    SettingsSetter settings_setter_;
+
+    std::atomic<bool>                            main_thread_dispatch_{false};
+    std::mutex                                   pending_mutex_;
+    std::deque<std::shared_ptr<PendingRequest>>  pending_;
 };
 
 } // namespace baccan::ai

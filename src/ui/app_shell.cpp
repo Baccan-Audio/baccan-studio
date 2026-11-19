@@ -5,6 +5,7 @@
 #include "baccan/version.hpp"
 #include "core/app_settings.hpp"
 #include "core/command_bus.hpp"
+#include "core/flp_import.hpp"
 #include "core/paths.hpp"
 #include "core/project_io.hpp"
 #include "core/project_model.hpp"
@@ -20,12 +21,12 @@
 #include "ui/panels/plugin_window.hpp"
 #include "ui/panels/timeline_view.hpp"
 #include "ui/panels/transport_bar.hpp"
+#include "ui/renderer.hpp"
+#include "ui/settings_window.hpp"
 #include "ui/theme.hpp"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
 #include <imgui.h>
-#include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_internal.h>
 
@@ -34,6 +35,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,7 +46,6 @@ namespace baccan::ui {
 namespace {
 
 constexpr float kBaseFontSize = 15.0F;
-constexpr const char* kGlslVersion = "#version 330 core";
 constexpr std::chrono::milliseconds kSettingsSaveThrottle{1000};
 
 /// Maps a QWERTY keycode to a semitone offset [0..24] above the current base octave, or -1.
@@ -116,11 +118,6 @@ std::string_view env_or_empty(const char* name) {
     const char* value = std::getenv(name);
     return value != nullptr ? std::string_view(value) : std::string_view{};
 }
-
-struct GlVersion {
-    int major;
-    int minor;
-};
 
 void sanitize_monitors(SDL_Window* window) {
     ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
@@ -207,10 +204,19 @@ struct AppShell::Impl {
     panels::PluginWindowManager plugin_windows;
     DevicePanel* device_panel = nullptr;
     PianoRollView* piano_roll = nullptr;
+    BrowserPanel* browser_panel = nullptr;
+    TimelineView* timeline = nullptr;
+    std::unique_ptr<SettingsWindow> settings_window;
+    /// Settings changed through MCP `settings_set`: applied (diffed) on the next frame.
+    std::optional<core::AppSettings> settings_before_external_change;
+    std::chrono::steady_clock::time_point last_midi_hotplug;
+    std::chrono::steady_clock::time_point last_activity;   ///< M15 idle throttling
+    std::chrono::steady_clock::time_point last_frame_start;
+    /// Milliseconds to wait before the next frame (0 = render now). See throttle_wait_ms().
+    [[nodiscard]] int throttle_wait_ms();
 
     SDL_Window* window = nullptr;
-    SDL_GLContext gl_context = nullptr;
-    GlVersion gl_version{0, 0};
+    std::unique_ptr<Renderer> renderer;
     bool imgui_ready = false;
 
     bool quit_requested = false;
@@ -232,6 +238,37 @@ struct AppShell::Impl {
     void save_project_to_disk(const std::filesystem::path& path);
     void load_project_from_disk(const std::filesystem::path& path);
     void export_wav_to_disk(const std::filesystem::path& path);
+
+    // ---- Settings (Edit → Settings…) -----------------------------------------------------------
+    [[nodiscard]] audio::AudioEngine::BackendConfig backend_config() const;
+    [[nodiscard]] std::filesystem::path effective_socket_path() const;
+    void restart_audio_engine();
+    void apply_midi_settings();
+    void apply_mcp_settings();
+    void apply_interface_settings();
+    void apply_library_settings();
+    void apply_settings_diff(const core::AppSettings& before);
+    void install_mcp_settings_bridge();
+    void create_settings_window();
+    void poll_engine_events();
+
+    // ---- FL Studio import (File → Import FL Studio Project) ----------------------------------
+    /// Imports `path` as a single undoable CommandBus step and opens the report popup.
+    bool import_flp(const std::filesystem::path& path, bool undoable);
+    void open_flp_dialog();
+    void open_sample_folder_dialog();
+    void poll_dialog_results();
+    void draw_flp_report_popup();
+    static void SDLCALL on_flp_file_chosen(void* userdata, const char* const* files, int filter);
+    static void SDLCALL on_sample_folder_chosen(void* userdata, const char* const* files,
+                                                int filter);
+
+    std::mutex dialog_mutex;                   ///< SDL dialog callbacks may run on any thread
+    std::string dialog_flp_path;               ///< guarded by dialog_mutex
+    std::string dialog_sample_folder;          ///< guarded by dialog_mutex
+    std::filesystem::path last_flp_path;
+    std::string flp_report_text;
+    bool show_flp_report = false;
 
     void handle_key_event(const SDL_KeyboardEvent& key_ev, bool pressed);
     void draw_frame();
@@ -284,38 +321,52 @@ bool AppShell::Impl::init_window() {
         height = std::min(height, static_cast<int>(static_cast<float>(usable.h) * 0.9F));
     }
 
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-
-    const std::string title = std::string(kAppName) + " " + kVersionString;
-    window = SDL_CreateWindow(title.c_str(), width, height,
-                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN |
-                                  SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    if (window == nullptr) {
-        std::fprintf(stderr, "baccan: SDL_CreateWindow failed: %s\n", SDL_GetError());
-        return false;
+    // M13: Vulkan first ("auto"), OpenGL as fallback (SPEC ST-6, D-002).
+    std::string pref_text = options.renderer;
+    if (pref_text.empty()) {
+        pref_text = std::string(env_or_empty("BACCAN_RENDERER"));
     }
-
-    // D-002: request OpenGL 4.6 core, fall back to 3.3 core.
-    for (const GlVersion v : {GlVersion{4, 6}, GlVersion{3, 3}}) {
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, v.major);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, v.minor);
-        gl_context = SDL_GL_CreateContext(window);
-        if (gl_context != nullptr) {
-            gl_version = v;
-            break;
+    if (pref_text.empty()) {
+        pref_text = settings.renderer;
+    }
+    const RendererPreference pref = parse_renderer_preference(pref_text);
+    std::vector<std::unique_ptr<Renderer>> candidates;
+    if (pref != RendererPreference::OpenGL) {
+        if (auto vk = create_vulkan_renderer(settings.vulkan_gpu); vk != nullptr) {
+            candidates.push_back(std::move(vk));
+        } else if (pref == RendererPreference::Vulkan) {
+            std::fprintf(stderr, "baccan: built without Vulkan support, using OpenGL\n");
         }
     }
-    if (gl_context == nullptr) {
-        std::fprintf(stderr, "baccan: OpenGL context creation failed: %s\n", SDL_GetError());
+    candidates.push_back(create_opengl_renderer());
+
+    // Smoke runs measure raw throughput and must not stall on throttled/invisible outputs.
+    const bool vsync = settings.vsync && options.max_frames == 0;
+    const std::string title = std::string(kAppName) + " " + kVersionString;
+    for (auto& candidate : candidates) {
+        candidate->configure_before_window();
+        window = SDL_CreateWindow(title.c_str(), width, height,
+                                  candidate->window_flags() | SDL_WINDOW_RESIZABLE |
+                                      SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (window == nullptr) {
+            std::fprintf(stderr, "baccan: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            continue;
+        }
+        std::string err;
+        if (candidate->init(window, vsync, &err)) {
+            renderer = std::move(candidate);
+            break;
+        }
+        std::fprintf(stderr, "baccan: %s renderer unavailable: %s\n",
+                     candidate->backend() == RendererBackend::Vulkan ? "Vulkan" : "OpenGL",
+                     err.c_str());
+        candidate.reset();
+        SDL_DestroyWindow(window);
+        window = nullptr;
+    }
+    if (renderer == nullptr) {
         return false;
     }
-    SDL_GL_MakeCurrent(window, gl_context);
-    // Smoke runs measure raw throughput and must not stall on throttled/invisible outputs.
-    SDL_GL_SetSwapInterval(settings.vsync && options.max_frames == 0 ? 1 : 0);
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     SDL_ShowWindow(window);
     return true;
@@ -340,9 +391,7 @@ void AppShell::Impl::init_imgui() {
     apply_theme(scale);
     load_fonts(kBaseFontSize);
 
-    ImGui_ImplSDL3_InitForOpenGL(window, gl_context);
-    ImGui_ImplOpenGL3_Init(kGlslVersion);
-    imgui_ready = true;
+    imgui_ready = renderer->init_imgui();
 
     if (options.reset_layout) {
         ImGui::LoadIniSettingsFromMemory("");
@@ -351,21 +400,19 @@ void AppShell::Impl::init_imgui() {
 }
 
 void AppShell::Impl::shutdown() {
+    settings_window.reset(); // joins background scan / yabridge jobs
+    mcp_server.stop_http_server();
     mcp_server.stop();
     extension_manager.unload_all();
     plugin_windows.close_all();
     audio_engine.stop();
     maybe_save_settings(true);
     if (imgui_ready) {
-        ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplSDL3_Shutdown();
+        renderer->shutdown_imgui();
         ImGui::DestroyContext();
         imgui_ready = false;
     }
-    if (gl_context != nullptr) {
-        SDL_GL_DestroyContext(gl_context);
-        gl_context = nullptr;
-    }
+    renderer.reset();
     if (window != nullptr) {
         SDL_DestroyWindow(window);
         window = nullptr;
@@ -399,6 +446,320 @@ void AppShell::Impl::export_wav_to_disk(const std::filesystem::path& path) {
         status_banner = "Exported WAV: " + path.filename().string();
     } else {
         status_banner = "WAV export failed";
+    }
+}
+
+audio::AudioEngine::BackendConfig AppShell::Impl::backend_config() const {
+    audio::AudioEngine::BackendConfig cfg;
+    cfg.requested_buffer_size = settings.audio.requested_buffer_size;
+    cfg.requested_sample_rate = settings.audio.requested_sample_rate;
+    cfg.output_ports = settings.audio.output_ports;
+    cfg.input_ports = settings.audio.input_ports;
+    cfg.auto_connect_inputs = settings.audio.auto_connect_inputs;
+    cfg.midi_connect_all = settings.midi.connect_all_inputs;
+    cfg.midi_inputs = settings.midi.enabled_inputs;
+    return cfg;
+}
+
+std::filesystem::path AppShell::Impl::effective_socket_path() const {
+    if (!options.mcp_socket_path.empty()) {
+        return options.mcp_socket_path; // command line wins
+    }
+    return settings.mcp.socket_path.empty() ? config_dir / "mcp.sock"
+                                            : std::filesystem::path(settings.mcp.socket_path);
+}
+
+void AppShell::Impl::restart_audio_engine() {
+    audio_engine.set_backend_config(backend_config());
+    audio_engine.stop();
+    audio_engine.start(true);
+    audio_engine.sync_from_project(command_bus.model());
+    status_banner = "Audio engine: " + audio_engine.backend_name() + " (" +
+                    std::to_string(audio_engine.telemetry().sample_rate.load()) + " Hz / " +
+                    std::to_string(audio_engine.telemetry().buffer_size.load()) + " frames)";
+}
+
+void AppShell::Impl::apply_midi_settings() {
+    audio_engine.set_backend_config(backend_config());
+    audio_engine.apply_connections(false, true);
+}
+
+void AppShell::Impl::apply_mcp_settings() {
+    const auto& m = settings.mcp;
+    const std::filesystem::path sock = effective_socket_path();
+    if (!m.enabled) {
+        mcp_server.stop();
+        mcp_server.stop_http_server();
+        return;
+    }
+    if (!mcp_server.is_running() || mcp_server.socket_path() != sock) {
+        if (!mcp_server.start_unix_socket_server(sock)) {
+            std::fprintf(stderr,
+                         "baccan: MCP socket '%s' unavailable (another instance is listening?); "
+                         "use --mcp-socket=PATH or Settings → MCP to choose a different one\n",
+                         sock.string().c_str());
+        }
+    }
+    if (m.http_enabled) {
+        if (!mcp_server.is_http_running() || mcp_server.http_port() != m.http_port) {
+            if (!mcp_server.start_http_server(m.http_port)) {
+                std::fprintf(stderr, "baccan: MCP HTTP port %u unavailable\n",
+                             static_cast<unsigned>(m.http_port));
+            }
+        }
+    } else {
+        mcp_server.stop_http_server();
+    }
+}
+
+void AppShell::Impl::apply_interface_settings() {
+    if (renderer != nullptr) {
+        renderer->set_vsync(settings.vsync);
+    }
+    if (!imgui_ready) {
+        return;
+    }
+    const float display = [] {
+        const float s = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+        return s > 0.0F ? s : 1.0F;
+    }();
+    const float user = settings.ui_scale > 0.0F ? settings.ui_scale : 1.0F;
+    apply_theme(display * user);
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.FontScaleDpi = display;
+    style.FontScaleMain = user;
+}
+
+void AppShell::Impl::apply_library_settings() {
+    if (browser_panel != nullptr) {
+        std::vector<std::filesystem::path> roots;
+        for (const std::string& d : settings.browser_dirs) {
+            roots.emplace_back(d);
+        }
+        browser_panel->set_sample_roots(std::move(roots));
+    }
+}
+
+void AppShell::Impl::apply_settings_diff(const core::AppSettings& before) {
+    if (!(before.audio == settings.audio)) {
+        restart_audio_engine();
+    } else if (!(before.midi == settings.midi)) {
+        apply_midi_settings();
+    }
+    if (!(before.mcp == settings.mcp)) {
+        apply_mcp_settings();
+    }
+    if (before.vsync != settings.vsync || before.ui_scale != settings.ui_scale) {
+        apply_interface_settings();
+    }
+    if (before.browser_dirs != settings.browser_dirs) {
+        apply_library_settings();
+    }
+    if (!(before.plugins == settings.plugins) && settings_window != nullptr &&
+        before.plugins.extra_paths != settings.plugins.extra_paths) {
+        settings_window->start_plugin_scan();
+    }
+    settings_dirty = true;
+}
+
+void AppShell::Impl::install_mcp_settings_bridge() {
+    mcp_server.set_settings_handlers(
+        [this]() { return core::to_json(settings); },
+        [this](const std::string& patch, std::string& error) {
+            auto next = core::apply_settings_patch(settings, patch, &error);
+            if (!next.has_value()) {
+                return false;
+            }
+            // Runs on the UI thread (main-thread dispatch). Side effects such as restarting the
+            // MCP transports must not happen while this request is being answered → next frame.
+            if (!settings_before_external_change.has_value()) {
+                settings_before_external_change = settings;
+            }
+            // PanelHost keeps references into settings.panels: keep those map nodes alive
+            // (std::map::swap never relocates nodes) and only replace the other fields.
+            std::map<std::string, core::PanelState> live_panels;
+            live_panels.swap(settings.panels);
+            settings = std::move(*next);
+            settings.panels.swap(live_panels);
+            return true;
+        });
+}
+
+void AppShell::Impl::create_settings_window() {
+    SettingsHost host{settings, audio_engine, mcp_server};
+    host.window = window;
+    host.config_dir = config_dir;
+    host.mark_dirty = [this]() { settings_dirty = true; };
+    host.restart_audio = [this]() { restart_audio_engine(); };
+    host.apply_midi = [this]() { apply_midi_settings(); };
+    host.apply_mcp = [this]() { apply_mcp_settings(); };
+    host.apply_interface = [this]() { apply_interface_settings(); };
+    host.reset_layout = [this]() { reset_layout_requested = true; };
+    host.library_changed = [this]() { apply_library_settings(); };
+    host.effective_socket_path = [this]() { return effective_socket_path(); };
+    host.renderer_description = [this]() {
+        return renderer != nullptr ? renderer->description() : std::string{};
+    };
+    settings_window = std::make_unique<SettingsWindow>(std::move(host));
+}
+
+int AppShell::Impl::throttle_wait_ms() {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (options.max_frames > 0 || !settings.idle_power_saving) {
+        return 0;
+    }
+    const bool playing = audio_engine.transport().is_playing() || audio_engine.is_capturing_audio();
+    const bool busy = audio_engine.graph().loading_count() > 0 ||
+                      (imgui_ready && (ImGui::IsAnyItemActive() || ImGui::IsMouseDown(0) ||
+                                       ImGui::IsMouseDown(1)));
+    if (busy || now - last_activity < milliseconds(750)) {
+        return 0;
+    }
+    const bool focused = SDL_GetKeyboardFocus() != nullptr;
+    // Playing: smooth playhead/meters; stopped: still responsive; background: minimal.
+    const int fps = focused ? (playing ? 60 : 30) : (playing ? 30 : 10);
+    const auto frame = milliseconds(1000 / fps);
+    const auto elapsed = duration_cast<milliseconds>(now - last_frame_start);
+    return elapsed >= frame ? 0 : static_cast<int>((frame - elapsed).count());
+}
+
+void AppShell::Impl::poll_engine_events() {
+    if (settings_before_external_change.has_value()) {
+        const core::AppSettings before = std::move(*settings_before_external_change);
+        settings_before_external_change.reset();
+        apply_settings_diff(before);
+    }
+    if (audio_engine.consume_server_lost()) {
+        status_banner = "Audio server lost - Edit > Settings > Audio > Restart audio engine";
+    }
+    // MIDI hot-plug: JACK reports port (un)registrations in bursts; debounce a little.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_midi_hotplug > std::chrono::milliseconds(500) &&
+        audio_engine.consume_ports_changed()) {
+        last_midi_hotplug = now;
+        audio_engine.apply_connections(false, true);
+    }
+}
+
+bool AppShell::Impl::import_flp(const std::filesystem::path& path, bool undoable) {
+    core::FlpImportOptions opts;
+    for (const auto& dir : options.flp_sample_dirs) {
+        opts.sample_search_dirs.push_back(dir);
+    }
+    for (const std::string& dir : settings.flp_sample_dirs) {
+        opts.sample_search_dirs.emplace_back(dir);
+    }
+    core::FlpImportReport report;
+    std::string err;
+    auto imported = core::import_flp_file(path, opts, &report, &err);
+    if (!imported.has_value()) {
+        status_banner = "FLP import error: " + err;
+        std::fprintf(stderr, "baccan: FLP import of '%s' failed: %s\n", path.string().c_str(),
+                     err.c_str());
+        return false;
+    }
+    if (undoable) {
+        (void)command_bus.execute("Import FL Studio Project '" + path.filename().string() + "'",
+                                  [&imported](core::ProjectModel& proj) {
+                                      proj = std::move(*imported);
+                                      return true;
+                                  });
+    } else {
+        command_bus.reset_model(std::move(*imported));
+    }
+    last_flp_path = path;
+    flp_report_text = core::format_flp_import_report(report);
+    show_flp_report = true;
+    status_banner = "Imported FL Studio project: " + path.filename().string();
+    return true;
+}
+
+void SDLCALL AppShell::Impl::on_flp_file_chosen(void* userdata, const char* const* files,
+                                                int /*filter*/) {
+    auto* self = static_cast<Impl*>(userdata);
+    if (files != nullptr && files[0] != nullptr) {
+        const std::scoped_lock lock(self->dialog_mutex);
+        self->dialog_flp_path = files[0];
+    }
+}
+
+void SDLCALL AppShell::Impl::on_sample_folder_chosen(void* userdata, const char* const* files,
+                                                     int /*filter*/) {
+    auto* self = static_cast<Impl*>(userdata);
+    if (files != nullptr && files[0] != nullptr) {
+        const std::scoped_lock lock(self->dialog_mutex);
+        self->dialog_sample_folder = files[0];
+    }
+}
+
+void AppShell::Impl::open_flp_dialog() {
+    static constexpr SDL_DialogFileFilter kFilters[] = {
+        {"FL Studio project (*.flp)", "flp"},
+    };
+    const std::string start =
+        last_flp_path.empty() ? std::string{} : last_flp_path.parent_path().string();
+    SDL_ShowOpenFileDialog(&Impl::on_flp_file_chosen, this, window, kFilters, 1,
+                           start.empty() ? nullptr : start.c_str(), false);
+}
+
+void AppShell::Impl::open_sample_folder_dialog() {
+    const std::string start =
+        last_flp_path.empty() ? std::string{} : last_flp_path.parent_path().string();
+    SDL_ShowOpenFolderDialog(&Impl::on_sample_folder_chosen, this, window,
+                             start.empty() ? nullptr : start.c_str(), false);
+}
+
+void AppShell::Impl::poll_dialog_results() {
+    std::string flp_path;
+    std::string folder;
+    {
+        const std::scoped_lock lock(dialog_mutex);
+        flp_path.swap(dialog_flp_path);
+        folder.swap(dialog_sample_folder);
+    }
+    if (!folder.empty()) {
+        if (std::ranges::find(settings.flp_sample_dirs, folder) == settings.flp_sample_dirs.end()) {
+            settings.flp_sample_dirs.push_back(folder);
+            settings_dirty = true;
+        }
+        if (!last_flp_path.empty()) {
+            (void)import_flp(last_flp_path, true); // re-import with the new folder
+        }
+    }
+    if (!flp_path.empty()) {
+        (void)import_flp(flp_path, true);
+    }
+}
+
+void AppShell::Impl::draw_flp_report_popup() {
+    if (show_flp_report) {
+        ImGui::OpenPopup("FL Studio Import");
+        show_flp_report = false;
+    }
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
+    const float fs = ImGui::GetFontSize();
+    ImGui::SetNextWindowSize(ImVec2(fs * 46.0F, fs * 30.0F), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("FL Studio Import", nullptr)) {
+        ImGui::TextDisabled("%s", last_flp_path.string().c_str());
+        ImGui::Separator();
+        const float footer = ImGui::GetFrameHeightWithSpacing() * 2.2F;
+        ImGui::BeginChild("##flp_report", ImVec2(0.0F, -footer), ImGuiChildFlags_Borders);
+        ImGui::TextUnformatted(flp_report_text.c_str());
+        ImGui::EndChild();
+        if (!settings.flp_sample_dirs.empty()) {
+            ImGui::TextDisabled("Sample folders: %zu saved", settings.flp_sample_dirs.size());
+        }
+        if (ImGui::Button("Add sample folder && re-import...")) {
+            open_sample_folder_dialog();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(fs * 6.0F, 0.0F))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
 }
 
@@ -522,6 +883,9 @@ void AppShell::Impl::draw_main_menu() {
         if (ImGui::MenuItem("Open Project (.baccan.json)", "Ctrl+O")) {
             load_project_from_disk(active_project_path);
         }
+        if (ImGui::MenuItem("Import FL Studio Project (.flp)...")) {
+            open_flp_dialog();
+        }
         if (ImGui::MenuItem("Save Project (.baccan.json)", "Ctrl+S")) {
             save_project_to_disk(active_project_path);
         }
@@ -554,6 +918,10 @@ void AppShell::Impl::draw_main_menu() {
         if (ImGui::MenuItem(redo_lbl, "Ctrl+Y", false, command_bus.can_redo())) {
             command_bus.redo();
         }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Settings...", "Ctrl+,") && settings_window != nullptr) {
+            settings_window->open();
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View")) {
@@ -563,7 +931,7 @@ void AppShell::Impl::draw_main_menu() {
             reset_layout_requested = true;
         }
         if (ImGui::MenuItem("VSync", nullptr, &settings.vsync)) {
-            SDL_GL_SetSwapInterval(settings.vsync ? 1 : 0);
+            apply_interface_settings();
             maybe_save_settings(true);
         }
         ImGui::Separator();
@@ -591,10 +959,13 @@ void AppShell::Impl::draw_main_menu() {
                            status_banner.c_str());
     }
 
-    const char* info_fmt = "%s  |  OpenGL %d.%d  |  %s  ";
-    char info[160];
-    std::snprintf(info, sizeof(info), info_fmt, command_bus.model().title.c_str(), gl_version.major,
-                  gl_version.minor, SDL_GetCurrentVideoDriver());
+    std::string gpu = renderer != nullptr ? renderer->description() : std::string("?");
+    if (const std::size_t paren = gpu.find(" ("); paren != std::string::npos) {
+        gpu.resize(paren); // drop driver details: "Vulkan 1.4 · AMD Radeon 890M"
+    }
+    char info[256];
+    std::snprintf(info, sizeof(info), "%s  |  %s  |  %s  ", command_bus.model().title.c_str(),
+                  gpu.c_str(), SDL_GetCurrentVideoDriver());
     const float w = ImGui::CalcTextSize(info).x;
     ImGui::SameLine(ImGui::GetWindowWidth() - w - ImGui::GetStyle().ItemSpacing.x);
     ImGui::TextDisabled("%s", info);
@@ -627,6 +998,7 @@ void AppShell::Impl::draw_about_popup() {
 
 void AppShell::Impl::draw_frame() {
     command_bus.drain_async_queue();
+    (void)audio_engine.poll_async_loads(command_bus.model()); // M15 async plugin loading
     (void)plugins::PluginEventLoop::instance().poll_once();
 
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Q, ImGuiInputFlags_RouteGlobal)) {
@@ -648,6 +1020,26 @@ void AppShell::Impl::draw_frame() {
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_E, ImGuiInputFlags_RouteGlobal)) {
         export_wav_to_disk(active_wav_path);
     }
+    // Loop & markers (M14)
+    if (timeline != nullptr) {
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_L, ImGuiInputFlags_RouteGlobal)) {
+            timeline->toggle_loop();
+        }
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_M, ImGuiInputFlags_RouteGlobal)) {
+            timeline->add_marker_at_playhead();
+        }
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_LeftArrow, ImGuiInputFlags_RouteGlobal)) {
+            timeline->jump_to_marker(-1);
+        }
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_RightArrow, ImGuiInputFlags_RouteGlobal)) {
+            timeline->jump_to_marker(+1);
+        }
+    }
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Comma, ImGuiInputFlags_RouteGlobal) &&
+        settings_window != nullptr) {
+        settings_window->open();
+    }
+    poll_engine_events();
 
     draw_main_menu();
     const ImGuiID dockspace_id = draw_dockspace();
@@ -658,6 +1050,11 @@ void AppShell::Impl::draw_frame() {
     }
 
     draw_about_popup();
+    if (settings_window != nullptr) {
+        settings_window->draw();
+    }
+    poll_dialog_results();
+    draw_flp_report_popup();
     if (show_imgui_demo) {
         ImGui::ShowDemoWindow(&show_imgui_demo);
     }
@@ -666,18 +1063,9 @@ void AppShell::Impl::draw_frame() {
 void AppShell::Impl::render() {
     ImGui::Render();
     const ImGuiIO& io = ImGui::GetIO();
-    glViewport(0, 0, static_cast<int>(io.DisplaySize.x * io.DisplayFramebufferScale.x),
-               static_cast<int>(io.DisplaySize.y * io.DisplayFramebufferScale.y));
-    glClearColor(0.055F, 0.059F, 0.071F, 1.0F);
-    glClear(GL_COLOR_BUFFER_BIT);
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-
+    renderer->render_main(ImGui::GetDrawData(), ImVec4(0.055F, 0.059F, 0.071F, 1.0F));
     if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
-        SDL_Window* backup_window = SDL_GL_GetCurrentWindow();
-        SDL_GLContext backup_context = SDL_GL_GetCurrentContext();
-        ImGui::UpdatePlatformWindows();
-        ImGui::RenderPlatformWindowsDefault();
-        SDL_GL_MakeCurrent(backup_window, backup_context);
+        renderer->render_platform_windows();
     }
 }
 
@@ -698,21 +1086,11 @@ void AppShell::Impl::maybe_save_settings(bool force) {
 bool AppShell::Impl::save_screenshot(const std::filesystem::path& path) const {
     int w = 0;
     int h = 0;
-    SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (w <= 0 || h <= 0) {
+    std::vector<unsigned char> flipped;
+    if (renderer == nullptr || !renderer->capture_rgba(flipped, w, h)) {
         return false;
     }
-    std::vector<unsigned char> pixels(static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadBuffer(GL_BACK);
-    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-
-    const size_t row = static_cast<size_t>(w) * 4U;
-    std::vector<unsigned char> flipped(pixels.size());
-    for (int y = 0; y < h; ++y) {
-        std::copy_n(pixels.data() + static_cast<size_t>(h - 1 - y) * row, row,
-                    flipped.data() + static_cast<size_t>(y) * row);
-    }
+    const std::size_t row = static_cast<std::size_t>(w) * 4U;
     SDL_Surface* surface =
         SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, flipped.data(), static_cast<int>(row));
     if (surface == nullptr) {
@@ -762,10 +1140,19 @@ int AppShell::run() {
                          s.options.project_path.string().c_str(), err.c_str());
             return 1;
         }
-    } else {
+    } else if (s.options.import_flp_path.empty()) {
         s.audio_engine.sync_from_project(s.command_bus.model());
     }
 
+    if (!s.options.import_flp_path.empty()) {
+        if (!s.import_flp(s.options.import_flp_path, false)) {
+            return 1;
+        }
+        // Keep stdout clean for the JSON-RPC stream in --mcp-stdio mode.
+        std::fprintf(s.options.mcp_stdio ? stderr : stdout, "%s", s.flp_report_text.c_str());
+    }
+
+    s.audio_engine.set_backend_config(s.backend_config());
     if (s.options.mcp_stdio) {
         s.audio_engine.start(false);
         s.audio_engine.sync_from_project(s.command_bus.model());
@@ -798,12 +1185,22 @@ int AppShell::run() {
         }
     }
 
+    s.audio_engine.set_async_plugin_loading(true); // GUI: never block the UI on Wine/yabridge
     s.audio_engine.start(true);
     s.audio_engine.sync_from_project(s.command_bus.model());
 
-    const std::filesystem::path mcp_sock =
-        s.options.mcp_socket_path.empty() ? (s.config_dir / "mcp.sock") : s.options.mcp_socket_path;
-    (void)s.mcp_server.start_unix_socket_server(mcp_sock);
+    // Socket / HTTP requests run on this (UI) thread via pump_main_thread_requests(), so MCP
+    // mutations never race with ImGui panels reading the ProjectModel.
+    s.mcp_server.set_main_thread_dispatch(true);
+    s.mcp_server.set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake); // thread-safe; wakes an idle UI loop
+        }
+    });
+    s.install_mcp_settings_bridge();
+    s.apply_mcp_settings();
 
     (void)s.extension_manager.load_extensions_from_directory(s.config_dir / "extensions");
     if (!s.options.extensions_dir.empty()) {
@@ -811,14 +1208,21 @@ int AppShell::run() {
     }
 
     auto pr_panel = std::make_unique<PianoRollView>(s.audio_engine, s.command_bus);
+    PianoRollView* const piano_roll_ptr = pr_panel.get();
     s.piano_roll = pr_panel.get();
     auto dev_panel = std::make_unique<DevicePanel>(s.audio_engine, s.command_bus);
     dev_panel->set_plugin_window_manager(&s.plugin_windows);
     s.device_panel = dev_panel.get();
 
     s.panels.add(std::make_unique<TransportBar>(s.audio_engine, s.command_bus));
-    s.panels.add(std::make_unique<BrowserPanel>(s.audio_engine, s.command_bus));
-    s.panels.add(std::make_unique<TimelineView>(s.audio_engine, s.command_bus, *s.piano_roll));
+    auto browser = std::make_unique<BrowserPanel>(s.audio_engine, s.command_bus);
+    s.browser_panel = browser.get();
+    s.panels.add(std::move(browser));
+    s.apply_library_settings();
+    auto timeline_panel =
+        std::make_unique<TimelineView>(s.audio_engine, s.command_bus, *piano_roll_ptr);
+    s.timeline = timeline_panel.get();
+    s.panels.add(std::move(timeline_panel));
     s.panels.add(std::move(pr_panel));
     s.panels.add(std::make_unique<MixerView>(s.audio_engine, s.command_bus, *s.device_panel));
     s.panels.add(std::move(dev_panel));
@@ -833,8 +1237,18 @@ int AppShell::run() {
         return 1;
     }
     s.init_imgui();
-    std::printf("%s %s - video driver: %s, OpenGL %d.%d, JACK: %s (%u Hz / %u frames)\n", kAppName,
-                kVersionString, SDL_GetCurrentVideoDriver(), s.gl_version.major, s.gl_version.minor,
+    s.apply_interface_settings();
+    s.create_settings_window();
+    s.device_panel->set_scan_handler([&s]() {
+        s.settings_window->start_plugin_scan();
+        s.settings_window->open_section("plugins");
+    });
+    if (s.options.open_settings) {
+        s.settings_window->open_section(s.options.open_settings_section);
+    }
+    std::printf("%s %s - video driver: %s, renderer: %s, JACK: %s (%u Hz / %u frames)\n",
+                kAppName, kVersionString, SDL_GetCurrentVideoDriver(),
+                s.renderer->description().c_str(),
                 s.audio_engine.telemetry().jack_connected.load() ? "connected" : "fallback",
                 s.audio_engine.telemetry().sample_rate.load(),
                 s.audio_engine.telemetry().buffer_size.load());
@@ -846,9 +1260,21 @@ int AppShell::run() {
 
     const auto start = std::chrono::steady_clock::now();
     int frames = 0;
+    s.last_activity = std::chrono::steady_clock::now();
     while (!s.quit_requested) {
+        // M15: sleep until the next throttled frame, waking up immediately on any event
+        // (input, window, MCP request via SDL_EVENT_USER).
+        if (const int wait_ms = s.throttle_wait_ms(); wait_ms > 0) {
+            if (SDL_WaitEventTimeout(nullptr, wait_ms)) {
+                s.last_activity = std::chrono::steady_clock::now();
+            }
+        }
+        s.last_frame_start = std::chrono::steady_clock::now();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if (event.type != SDL_EVENT_USER) {
+                s.last_activity = s.last_frame_start;
+            }
             if (s.plugin_windows.handle_sdl_event(event)) {
                 continue;
             }
@@ -866,12 +1292,13 @@ int AppShell::run() {
                 s.handle_key_event(event.key, false);
             }
         }
+        (void)s.mcp_server.pump_main_thread_requests();
         if ((SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) != 0) {
             SDL_Delay(10);
             continue;
         }
 
-        ImGui_ImplOpenGL3_NewFrame();
+        s.renderer->new_frame();
         ImGui_ImplSDL3_NewFrame();
         sanitize_monitors(s.window);
         ImGui::NewFrame();
@@ -885,7 +1312,7 @@ int AppShell::run() {
                 std::fprintf(stderr, "baccan: screenshot failed: %s\n", SDL_GetError());
             }
         }
-        SDL_GL_SwapWindow(s.window);
+        s.renderer->present();
         s.maybe_save_settings(false);
         if (last_frame) {
             s.quit_requested = true;

@@ -81,6 +81,12 @@ AudioGraph::AudioGraph()
 }
 
 AudioGraph::~AudioGraph() {
+    for (std::thread& t : loader_threads_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    load_done_.clear(); // devices that finished loading after the graph stopped
     const GraphPlan* pending = pending_plan_.exchange(nullptr, std::memory_order_acq_rel);
     delete pending;
     delete active_plan_;
@@ -119,14 +125,6 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         }
     }
 
-    const auto retire_device = [this](std::unique_ptr<AudioDevice> old_dev) {
-        if (old_dev != nullptr) {
-            GarbageItem item;
-            item.ptr = static_cast<void*>(old_dev.release());
-            item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
-            pending_retire_.push_back(item);
-        }
-    };
 
     // 2. Create or update strips in exact project order.
     std::vector<std::unique_ptr<ChannelStrip>> ordered_strips;
@@ -160,17 +158,9 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         if (s.kind() == TrackKind::Instrument) {
             if (const auto& inst_opt = tm.instrument;
                 inst_opt.has_value() && !inst_opt->plugin_id.empty()) {
-                const auto& inst_model = *inst_opt;
-                bool created = false;
-                if (s.instrument() == nullptr ||
-                    std::string_view(s.instrument()->id()) != inst_model.plugin_id) {
-                    retire_device(
-                        s.set_instrument(create_device_from_model(inst_model, false)));
-                    created = true;
-                }
-                restore_device_state_and_params(s.instrument(), inst_model, created);
-            } else if (s.instrument() != nullptr) {
-                retire_device(s.set_instrument(nullptr));
+                sync_slot(s, -1, *inst_opt, false);
+            } else {
+                clear_slot(s, -1);
             }
         }
 
@@ -179,17 +169,9 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
             const auto& ins_opt = tm.inserts[idx];
             if (ins_opt.has_value() && !ins_opt->plugin_id.empty()) {
-                const auto& ins_model = *ins_opt;
-                bool created = false;
-                if (s.insert(idx) == nullptr ||
-                    std::string_view(s.insert(idx)->id()) != ins_model.plugin_id) {
-                    retire_device(
-                        s.set_insert(idx, create_device_from_model(ins_model, is_aux)));
-                    created = true;
-                }
-                restore_device_state_and_params(s.insert(idx), ins_model, created);
-            } else if (s.insert(idx) != nullptr) {
-                retire_device(s.set_insert(idx, nullptr));
+                sync_slot(s, static_cast<int>(idx), *ins_opt, is_aux);
+            } else {
+                clear_slot(s, static_cast<int>(idx));
             }
         }
 
@@ -222,17 +204,9 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
     for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
         const auto& ins_opt = project.master.inserts[idx];
         if (ins_opt.has_value() && !ins_opt->plugin_id.empty()) {
-            const auto& ins_model = *ins_opt;
-            bool created = false;
-            if (master_->insert(idx) == nullptr ||
-                std::string_view(master_->insert(idx)->id()) != ins_model.plugin_id) {
-                retire_device(
-                    master_->set_insert(idx, create_device_from_model(ins_model, false)));
-                created = true;
-            }
-            restore_device_state_and_params(master_->insert(idx), ins_model, created);
-        } else if (master_->insert(idx) != nullptr) {
-            retire_device(master_->set_insert(idx, nullptr));
+            sync_slot(*master_, static_cast<int>(idx), *ins_opt, false);
+        } else {
+            clear_slot(*master_, static_cast<int>(idx));
         }
     }
 
@@ -277,7 +251,8 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
             } else if (clip.kind == core::ClipKind::Audio &&
                        tm.kind == core::TrackCategory::Audio && clip.audio_buffer != nullptr) {
                 sched.audio_clips.push_back(
-                    ScheduledAudioClip{clip_start, clip.length_beats, clip.audio_buffer});
+                    ScheduledAudioClip{clip_start, clip.length_beats, clip.audio_buffer,
+                                       std::max(0.0, clip.source_offset_beats)});
             }
         }
 
@@ -779,7 +754,8 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
                 if (b < ac.start_beat || b >= clip_end) {
                     continue;
                 }
-                const double src_pos = (b - ac.start_beat) * sec_per_beat * clip_sr;
+                const double src_pos =
+                    (b - ac.start_beat + ac.source_offset_beats) * sec_per_beat * clip_sr;
                 if (src_pos < 0.0) {
                     continue;
                 }
@@ -1013,6 +989,129 @@ void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, d
         std::fill_n(out_l + count, nframes - count, 0.0F);
         std::fill_n(out_r + count, nframes - count, 0.0F);
     }
+}
+
+// ---- Async plugin loading (M15) ----------------------------------------------------------------
+
+void AudioGraph::retire_device(std::unique_ptr<AudioDevice> dev) {
+    if (dev != nullptr) {
+        GarbageItem item;
+        item.ptr = static_cast<void*>(dev.release());
+        item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
+        pending_retire_.push_back(item);
+    }
+}
+
+bool AudioGraph::should_load_async(std::string_view plugin_id) {
+    const auto desc = plugins::PluginScanner::global().find_descriptor(plugin_id);
+    return desc.has_value() && desc->format == plugins::PluginFormat::Vst3;
+}
+
+namespace {
+
+AudioDevice* slot_device(const ChannelStrip& s, int slot) {
+    return slot < 0 ? s.instrument() : s.insert(static_cast<std::size_t>(slot));
+}
+
+std::unique_ptr<AudioDevice> set_slot_device(ChannelStrip& s, int slot,
+                                             std::unique_ptr<AudioDevice> dev) {
+    return slot < 0 ? s.set_instrument(std::move(dev))
+                    : s.set_insert(static_cast<std::size_t>(slot), std::move(dev));
+}
+
+} // namespace
+
+void AudioGraph::clear_slot(ChannelStrip& s, int slot) {
+    loading_.erase({s.track_id(), slot}); // a finished load for it becomes stale
+    if (slot_device(s, slot) != nullptr) {
+        retire_device(set_slot_device(s, slot, nullptr));
+    }
+}
+
+void AudioGraph::sync_slot(ChannelStrip& s, int slot, const core::DeviceInstanceModel& model,
+                           bool is_aux) {
+    const AudioDevice* current = slot_device(s, slot);
+    if (current != nullptr && std::string_view(current->id()) == model.plugin_id) {
+        restore_device_state_and_params(slot_device(s, slot), model, false);
+        return;
+    }
+    const std::pair<std::uint32_t, int> key{s.track_id(), slot};
+    if (async_loading_ && should_load_async(model.plugin_id)) {
+        if (current != nullptr) {
+            retire_device(set_slot_device(s, slot, nullptr)); // old plugin stops right away
+        }
+        if (const auto it = loading_.find(key); it != loading_.end() &&
+                                                 it->second.first == model.plugin_id) {
+            return; // already loading this plugin
+        }
+        const std::uint64_t ticket = next_ticket_++;
+        loading_[key] = {model.plugin_id, ticket};
+        const double sr = sample_rate_;
+        const std::uint32_t mf = max_frames_;
+        loader_threads_.emplace_back([this, ticket, key, model, is_aux, sr, mf]() {
+            LoadResult r;
+            r.ticket = ticket;
+            r.track_id = key.first;
+            r.slot = key.second;
+            r.model = model;
+            r.device = create_device_from_model(model, is_aux);
+            if (r.device != nullptr) {
+                // Pre-activate here; ChannelStrip::set_*() re-activates with the same
+                // settings, which hosts treat as a no-op (no plugin round-trip on the UI thread).
+                r.device->activate(sr, mf);
+            }
+            r.worker = std::this_thread::get_id();
+            const std::scoped_lock lock(load_mutex_);
+            load_done_.push_back(std::move(r));
+        });
+        return;
+    }
+    loading_.erase(key);
+    retire_device(set_slot_device(s, slot, create_device_from_model(model, is_aux)));
+    restore_device_state_and_params(slot_device(s, slot), model, true);
+}
+
+bool AudioGraph::is_slot_loading(std::uint32_t track_id, int slot_index) const {
+    return loading_.contains({track_id, slot_index});
+}
+
+bool AudioGraph::poll_async_loads() {
+    std::deque<LoadResult> done;
+    {
+        const std::scoped_lock lock(load_mutex_);
+        done.swap(load_done_);
+    }
+    if (done.empty()) {
+        return false;
+    }
+    std::vector<std::thread::id> finished;
+    for (LoadResult& r : done) {
+        finished.push_back(r.worker);
+        const auto it = loading_.find({r.track_id, r.slot});
+        ChannelStrip* strip = r.track_id == 0 ? master_.get() : find_strip(r.track_id);
+        const bool current = it != loading_.end() && it->second.second == r.ticket &&
+                             strip != nullptr && r.device != nullptr;
+        if (!current) {
+            retire_device(std::move(r.device)); // superseded / slot removed / failed
+            if (it != loading_.end() && it->second.second == r.ticket) {
+                loading_.erase(it);
+            }
+            continue;
+        }
+        loading_.erase(it);
+        retire_device(set_slot_device(*strip, r.slot, std::move(r.device)));
+        restore_device_state_and_params(slot_device(*strip, r.slot), r.model, true);
+    }
+    // Join the loader threads whose result was just delivered (their last action was the push).
+    std::erase_if(loader_threads_, [&finished](std::thread& t) {
+        if (std::ranges::find(finished, t.get_id()) == finished.end()) {
+            return false;
+        }
+        t.join();
+        return true;
+    });
+    publish_plan();
+    return true;
 }
 
 } // namespace baccan::audio

@@ -40,10 +40,10 @@ from typing import Any
 
 
 def default_socket_path() -> str:
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        return str(Path(xdg) / "baccan-studio" / "mcp.sock")
-    return "/tmp/baccan-studio-mcp.sock"
+    # Must match core::config_dir() / "mcp.sock" used by AppShell.
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return str(base / "baccan-studio" / "mcp.sock")
 
 
 class McpClient:
@@ -232,6 +232,39 @@ def main() -> int:
         "--no-eq",
         action="store_true",
         help="Disable automatic baccan.eq3 spectral shaping",
+    )
+
+    p_loop = sub.add_parser("loop", help="Show or set the loop region: loop [on|off] [START END]")
+    p_loop.add_argument("state", nargs="?", choices=["on", "off"], help="Enable / disable looping")
+    p_loop.add_argument("start", nargs="?", type=float, help="Loop start (beats)")
+    p_loop.add_argument("end", nargs="?", type=float, help="Loop end (beats)")
+
+    p_markers = sub.add_parser(
+        "markers", help="List / add / rename / move / delete Timeline markers"
+    )
+    p_markers.add_argument("action", nargs="?", default="list",
+                           choices=["list", "add", "rename", "move", "rm"])
+    p_markers.add_argument("args", nargs="*",
+                           help="add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID")
+
+    p_settings = sub.add_parser(
+        "settings",
+        help="Show or change application settings (audio, midi, plugins, mcp, UI, library)",
+    )
+    p_settings.add_argument("action", nargs="?", choices=["get", "set"], default="get")
+    p_settings.add_argument("path", nargs="?", help="Dotted key, e.g. audio.requested_buffer_size")
+    p_settings.add_argument("value", nargs="?", help="New value (JSON: 256, true, \"text\", [..])")
+
+    p_flp = sub.add_parser(
+        "import-flp",
+        help="Import an FL Studio project (.flp) replacing the current project (undoable)",
+    )
+    p_flp.add_argument("path", help="Path to the .flp file")
+    p_flp.add_argument(
+        "--samples",
+        action="append",
+        default=[],
+        help="Extra folder searched for samples (repeatable)",
     )
 
     sub.add_parser("undo", help="Undo the last CommandBus action")
@@ -477,6 +510,94 @@ def main() -> int:
                     f"LUFS={adj.get('measured_lufs', -70.0):.2f} | "
                     f"gain {old_db:+.2f} dB -> {new_db:+.2f} dB ({delta:+.2f} dB){eq_str}"
                 )
+            return 0
+
+        if args.cmd == "loop":
+            if args.state is None and args.start is None:
+                summ = client.read_resource("baccan://project/summary")
+                state = "on" if summ.get("loop_enabled") else "off"
+                print(f"Loop {state}: {summ.get('loop_start_beats', 0):g} - "
+                      f"{summ.get('loop_end_beats', 0):g} beats")
+                return 0
+            payload: dict[str, Any] = {}
+            if args.state is not None:
+                payload["enabled"] = args.state == "on"
+            if args.start is not None:
+                payload["start_beat"] = args.start
+            if args.end is not None:
+                payload["end_beat"] = args.end
+            res = client.call_tool("transport_set_loop", payload)
+            print(f"Loop {'on' if res.get('enabled') else 'off'}: "
+                  f"{res.get('start_beat', 0):g} - {res.get('end_beat', 0):g} beats")
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "markers":
+            a = args.args
+            if args.action == "list":
+                for m in client.read_resource("baccan://project/summary").get("markers", []):
+                    print(f"  #{m['marker_id']:<4} beat {m['beat']:>8g}  {m['name']}")
+                return 0
+            if args.action == "add" and len(a) >= 1:
+                res = client.call_tool("marker_add", {"beat": float(a[0]),
+                                                      "name": " ".join(a[1:])})
+            elif args.action == "rename" and len(a) >= 2:
+                res = client.call_tool("marker_update", {"marker_id": int(a[0]),
+                                                         "name": " ".join(a[1:])})
+            elif args.action == "move" and len(a) == 2:
+                res = client.call_tool("marker_update", {"marker_id": int(a[0]),
+                                                         "beat": float(a[1])})
+            elif args.action == "rm" and len(a) == 1:
+                res = client.call_tool("marker_delete", {"marker_id": int(a[0])})
+            else:
+                print("Usage: markers add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID",
+                      file=sys.stderr)
+                return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "settings":
+            if args.action == "set":
+                if not args.path or args.value is None:
+                    print("Usage: settings set <path> <value>", file=sys.stderr)
+                    return 2
+                try:
+                    value = json.loads(args.value)
+                except json.JSONDecodeError:
+                    value = args.value
+                res = client.call_tool("settings_set", {"path": args.path, "value": value})
+                if not res.get("ok"):
+                    print(f"Error: {res.get('error', 'settings_set failed')}", file=sys.stderr)
+                    return 1
+                data = res.get("settings", {})
+            else:
+                data = client.read_resource("baccan://settings")
+            if args.path:
+                for key in args.path.split("."):
+                    if not isinstance(data, dict) or key not in data:
+                        print(f"Unknown setting: {args.path}", file=sys.stderr)
+                        return 1
+                    data = data[key]
+            data_out = dict(data) if isinstance(data, dict) else data
+            if isinstance(data_out, dict):
+                data_out.pop("panels", None)  # window layout noise
+            print(json.dumps(data_out, indent=2))
+            return 0
+
+        if args.cmd == "import-flp":
+            res = client.call_tool(
+                "project_import_flp",
+                {
+                    "path": os.path.abspath(args.path),
+                    "sample_dirs": [os.path.abspath(d) for d in args.samples],
+                },
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'project_import_flp failed')}", file=sys.stderr)
+                return 1
+            print(res.get("report", ""))
             return 0
 
         if args.cmd == "undo":

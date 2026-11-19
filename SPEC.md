@@ -86,7 +86,7 @@ Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Brows
 | `ST-3` | RT code | No exceptions and no RTTI in the real-time DSP module |
 | `ST-4` | Build | CMake ≥ 3.25 + Ninja; dependencies via `FetchContent` or clean git submodules |
 | `ST-5` | Windowing | SDL3 |
-| `ST-6` | Rendering | Vulkan with OpenGL 4.6 fallback ([D-002](docs/DECISIONS.md#d-002) for M1 order) |
+| `ST-6` | Rendering | Vulkan with OpenGL 4.6 fallback ([D-002](docs/DECISIONS.md#d-002) for M1 order, [D-010](docs/DECISIONS.md#d-010) since M13) |
 | `ST-7` | UI toolkit | Dear ImGui *docking branch* with `ImGuiConfigFlags_DockingEnable` and `ImGuiConfigFlags_ViewportsEnable`; custom theme; custom `ImDrawList` rendering for timeline, waveforms, meters (60/120 FPS) and knobs |
 | `ST-8` | Audio / MIDI | libjack as primary backend (PipeWire via `pipewire-jack`); ALSA (`libasound`) as direct hardware fallback (post-0.1) |
 | `ST-9` | Plugins | CLAP via official C headers (priority 1); VST3 via official Steinberg vst3sdk (x86_64-linux) |

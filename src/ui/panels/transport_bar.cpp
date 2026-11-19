@@ -140,6 +140,20 @@ void TransportBar::draw_toolbar() {
         ImGui::SetTooltip("Metronome Click (accented on bar downbeats)");
     }
 
+    ImGui::SameLine();
+    const auto& loop = bus_.model().transport;
+    if (toggle_button("Loop", loop.loop_enabled, palette::kAccentDim)) {
+        (void)bus_.set_transport_loop(!loop.loop_enabled, loop.loop_start_beats,
+                                      loop.loop_end_beats);
+        engine_.submit_command(audio::EngineCommand::make_loop(
+            loop.loop_enabled, static_cast<float>(loop.loop_start_beats),
+            static_cast<float>(loop.loop_end_beats)));
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Loop %.2f - %.2f beats (Ctrl+L). Drag on the Timeline loop strip to set it.",
+                          loop.loop_start_beats, loop.loop_end_beats);
+    }
+
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 3.0F);
     ImGui::BeginDisabled(!bus_.can_undo());
     if (ImGui::Button("Undo")) {

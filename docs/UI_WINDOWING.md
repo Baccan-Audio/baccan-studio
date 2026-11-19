@@ -5,7 +5,7 @@
 ## Stack
 
 - **SDL3** for windows, input and events.
-- **Vulkan** as primary rendering backend, **OpenGL 4.6** as fallback (see [D-002](DECISIONS.md#d-002)).
+- **Vulkan** as primary rendering backend, **OpenGL 4.6** as fallback, behind `ui::Renderer` (`src/ui/renderer.hpp`, `renderer_vk.cpp`, `renderer_gl.cpp`; see [D-010](DECISIONS.md#d-010)). Selectable in Settings → Interface, `--renderer=auto|vulkan|opengl`, `$BACCAN_RENDERER`.
 - **Dear ImGui** *docking branch* with `ImGuiConfigFlags_DockingEnable` and `ImGuiConfigFlags_ViewportsEnable`.
 - Custom drawing with `ImDrawList` for timeline, waveforms, meters and knobs at 60/120 FPS.
 
@@ -57,3 +57,15 @@ Native Wayland support is in the post-0.1 backlog.
 ## Theme
 
 `theme.*`: dark high-contrast style, crisp fonts (oversampling / FreeType), track colour palette shared between Timeline and Mixer.
+
+## Timeline ruler: markers & loop (M14)
+
+The ruler has three strips:
+
+| Strip | Mouse | Keyboard |
+|-------|-------|----------|
+| **Markers** (top) | Double-click: add · click: jump · drag: move (Alt: no snap) · right-click: rename / colour / loop to next marker / delete | `Ctrl+M` add at playhead · `Ctrl+←` / `Ctrl+→` previous / next marker |
+| **Loop** (middle) | Drag on empty space: new loop region · drag edges: resize · drag body: move · double-click: on/off · right-click: loop selected clips / whole song / this bar | `Ctrl+L` loop on/off (also the *Loop* button in the transport bar) |
+| **Time** (bottom) | Click / drag: move the playhead (Shift: snap) | `Space` play/stop |
+
+Note: plain `M` is a note key of the computer-keyboard piano, hence `Ctrl+M` for markers.

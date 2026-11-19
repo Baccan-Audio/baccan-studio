@@ -5,17 +5,17 @@
 - Linux x86_64
 - C++20 compiler: GCC ≥ 13 or Clang ≥ 17 (CI builds with both)
 - CMake ≥ 3.25, Ninja
-- OpenGL 3.3+ driver (4.6 preferred, see [D-002](DECISIONS.md#d-002))
+- Vulkan 1.1+ driver and loader headers (`libvulkan-dev`) for the Vulkan renderer — optional, OpenGL 3.3+ (4.6 preferred) is the fallback (see [D-010](DECISIONS.md#d-010))
 - From M2: PipeWire with `pipewire-jack` (or JACK2) and JACK development headers
 
 ### System packages
 
 | Distro | Command |
 |--------|---------|
-| Ubuntu ≥ 25.04 / Debian testing | `sudo apt install build-essential cmake ninja-build libsdl3-dev libgl-dev libjack-jackd2-dev pipewire-jack libasound2-dev` |
-| Ubuntu 24.04 (no SDL3 package) | `sudo apt install build-essential cmake ninja-build libgl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libjack-jackd2-dev pipewire-jack libasound2-dev` |
-| Arch / Manjaro | `sudo pacman -S base-devel cmake ninja sdl3 mesa pipewire-jack alsa-lib` |
-| Fedora | `sudo dnf install gcc-c++ cmake ninja-build SDL3-devel mesa-libGL-devel pipewire-jack-audio-connection-kit-devel alsa-lib-devel` |
+| Ubuntu ≥ 25.04 / Debian testing | `sudo apt install build-essential cmake ninja-build libsdl3-dev libgl-dev libvulkan-dev libjack-jackd2-dev pipewire-jack libasound2-dev` |
+| Ubuntu 24.04 (no SDL3 package) | `sudo apt install build-essential cmake ninja-build libgl-dev libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libjack-jackd2-dev pipewire-jack libasound2-dev` |
+| Arch / Manjaro | `sudo pacman -S base-devel cmake ninja sdl3 mesa vulkan-headers vulkan-icd-loader pipewire-jack alsa-lib` |
+| Fedora | `sudo dnf install gcc-c++ cmake ninja-build SDL3-devel mesa-libGL-devel vulkan-loader-devel pipewire-jack-audio-connection-kit-devel alsa-lib-devel` |
 
 ### Dependencies
 
@@ -66,7 +66,7 @@ cmake --build build
 |--------|---------|
 | `baccan_core` | Platform-independent code (settings, paths, video-driver policy, `SpscQueue<T>`); no SDL/ImGui, unit-tested |
 | `baccan_audio` | Real-time PipeWire/JACK audio engine, 3-stage `AudioGraph`, `Transport`, `ChannelStrip`, `Graveyard` and built-in devices (`-fno-exceptions -fno-rtti`) |
-| `baccan_ui` | SDL3 + OpenGL + ImGui shell, theme, panels (Transport, Timeline, Mixer, Device Rack) |
+| `baccan_ui` | SDL3 + Vulkan/OpenGL renderer + ImGui shell, theme, panels (Transport, Timeline, Mixer, Device Rack) |
 | `baccan-studio` | The application |
 | `baccan_tests` | Catch2 tests, registered with CTest |
 
@@ -94,7 +94,7 @@ Stored in `$XDG_CONFIG_HOME/baccan-studio/` (default `~/.config/baccan-studio/`)
 
 | File | Content |
 |------|---------|
-| `settings.json` | Video driver, VSync, per-panel visibility / detached state / detached geometry / last dock node |
+| `settings.json` | Video driver, VSync, UI scale, panel state, audio / MIDI / plugin / MCP / library preferences — see [SETTINGS.md](SETTINGS.md) |
 | `imgui.ini` | Dock layout and window geometry managed by Dear ImGui |
 
 ## Tests

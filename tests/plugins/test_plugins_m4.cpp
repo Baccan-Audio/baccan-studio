@@ -7,6 +7,7 @@
 #include "plugins/plugin_scanner.hpp"
 #include "plugins/sandbox_host.hpp"
 #include "plugins/sandbox_ipc.hpp"
+#include "plugins/vst3_abi.hpp"
 #include "plugins/vst3_host.hpp"
 
 #include <catch2/catch_approx.hpp>
@@ -57,6 +58,20 @@ TEST_CASE("Base64 encode and decode round-trip for plugin state blobs", "[plugin
     REQUIRE(!encoded.empty());
     const std::vector<std::uint8_t> decoded = baccan::core::base64_decode(encoded);
     REQUIRE(decoded == payload);
+}
+
+TEST_CASE("VST3 Linux GUI interface IDs match the Steinberg SDK", "[plugins][m4]") {
+    // Values from pluginterfaces/gui/iplugview.h (DECLARE_CLASS_IID), non-COM byte order.
+    CHECK(baccan::plugins::vst3::kIPlugViewIid ==
+          baccan::plugins::vst3::make_tuid(0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29));
+    CHECK(baccan::plugins::vst3::kIPlugFrameIid ==
+          baccan::plugins::vst3::make_tuid(0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3));
+    CHECK(baccan::plugins::vst3::kIEventHandlerIid ==
+          baccan::plugins::vst3::make_tuid(0x561E65C9, 0x13A0496F, 0x813A2C35, 0x654D7983));
+    CHECK(baccan::plugins::vst3::kITimerHandlerIid ==
+          baccan::plugins::vst3::make_tuid(0x10BDD94F, 0x41424774, 0x821FAD8F, 0xECA72CA9));
+    CHECK(baccan::plugins::vst3::kIRunLoopIid ==
+          baccan::plugins::vst3::make_tuid(0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389));
 }
 
 TEST_CASE("PluginEventLoop dispatches POSIX FDs and repeating timers", "[plugins][m4]") {

@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
+#include <string>
 #include <cmath>
 #include <numbers>
 #include <vector>
@@ -70,6 +72,7 @@ bool AudioEngine::start(bool allow_fallback) {
     jack_set_error_function(&silence_jack_error);
     jack_set_info_function(&silence_jack_error);
 
+    apply_pipewire_requests();
     auto status = static_cast<jack_status_t>(0);
     jack_client_t* client = jack_client_open("Baccan Studio", JackNoStartServer, &status);
     jack_client_ = client;
@@ -98,55 +101,24 @@ bool AudioEngine::start(bool allow_fallback) {
         jack_set_sample_rate_callback(client, &AudioEngine::jack_sample_rate_cb, this);
         jack_set_buffer_size_callback(client, &AudioEngine::jack_buffer_size_cb, this);
 
+        jack_set_port_registration_callback(client, &AudioEngine::jack_port_registration_cb,
+                                            this);
+        jack_on_shutdown(client, &AudioEngine::jack_shutdown_cb, this);
+
         if (out_port_l_ != nullptr && out_port_r_ != nullptr && jack_activate(client) == 0) {
-            const auto* port_l = static_cast<const jack_port_t*>(out_port_l_);
-            const auto* port_r = static_cast<const jack_port_t*>(out_port_r_);
-            if (const char** playback_ports = jack_get_ports(
-                    client, nullptr, JACK_DEFAULT_AUDIO_TYPE, JackPortIsPhysical | JackPortIsInput);
-                playback_ports != nullptr) {
-                if (playback_ports[0] != nullptr) {
-                    jack_connect(client, jack_port_name(port_l), playback_ports[0]);
-                }
-                if (playback_ports[1] != nullptr) {
-                    jack_connect(client, jack_port_name(port_r), playback_ports[1]);
-                } else if (playback_ports[0] != nullptr) {
-                    jack_connect(client, jack_port_name(port_r), playback_ports[0]);
-                }
-                jack_free(static_cast<void*>(playback_ports));
+            const std::string version = jack_get_version_string();
+            backend_name_ = version.find("PipeWire") != std::string::npos
+                                ? "PipeWire (JACK API)"
+                                : "JACK " + version;
+            // Plain jackd honours jack_set_buffer_size(); under PipeWire the per-client
+            // PIPEWIRE_LATENCY request (set before opening) is used instead, because
+            // jack_set_buffer_size() would force the quantum of the whole system graph.
+            if (backend_config_.requested_buffer_size != 0U &&
+                version.find("PipeWire") == std::string::npos &&
+                jack_get_buffer_size(client) != backend_config_.requested_buffer_size) {
+                (void)jack_set_buffer_size(client, backend_config_.requested_buffer_size);
             }
-
-            if (in_port_l_ != nullptr && in_port_r_ != nullptr) {
-                const auto* in_l_port = static_cast<const jack_port_t*>(in_port_l_);
-                const auto* in_r_port = static_cast<const jack_port_t*>(in_port_r_);
-                if (const char** capture_ports = jack_get_ports(
-                        client, nullptr, JACK_DEFAULT_AUDIO_TYPE,
-                        JackPortIsPhysical | JackPortIsOutput);
-                    capture_ports != nullptr) {
-                    if (capture_ports[0] != nullptr) {
-                        jack_connect(client, capture_ports[0], jack_port_name(in_l_port));
-                    }
-                    if (capture_ports[1] != nullptr) {
-                        jack_connect(client, capture_ports[1], jack_port_name(in_r_port));
-                    } else if (capture_ports[0] != nullptr) {
-                        jack_connect(client, capture_ports[0], jack_port_name(in_r_port));
-                    }
-                    jack_free(static_cast<void*>(capture_ports));
-                }
-            }
-
-            if (midi_in_port_ != nullptr) {
-                const auto* port_midi = static_cast<const jack_port_t*>(midi_in_port_);
-                if (const char** midi_ports =
-                        jack_get_ports(client, nullptr, JACK_DEFAULT_MIDI_TYPE,
-                                       JackPortIsPhysical | JackPortIsOutput);
-                    midi_ports != nullptr) {
-                    for (std::size_t i = 0; midi_ports[i] != nullptr; ++i) {
-                        jack_connect(client, midi_ports[i], jack_port_name(port_midi));
-                    }
-                    jack_free(static_cast<void*>(midi_ports));
-                }
-            }
-
+            apply_connections();
             telemetry_.jack_connected.store(true, std::memory_order_release);
             telemetry_.backend_running.store(true, std::memory_order_release);
             return true;
@@ -163,8 +135,10 @@ bool AudioEngine::start(bool allow_fallback) {
 
     if (!allow_fallback) {
         graveyard_.stop_maintenance_thread();
+        backend_name_ = "Not running";
         return false;
     }
+    backend_name_ = "Simulated clock (no JACK / PipeWire server)";
 
     constexpr std::uint32_t kFallbackSr = 48000;
     constexpr std::uint32_t kFallbackFrames = 512;
@@ -243,6 +217,180 @@ int AudioEngine::jack_process_cb(std::uint32_t nframes, void* arg) noexcept {
     self->process_block(out_l, out_r, nframes, in_l, in_r);
     self->telemetry_.cpu_load_percent.store(jack_cpu_load(client), std::memory_order_relaxed);
     return 0;
+}
+
+void AudioEngine::set_backend_config(BackendConfig config) {
+    backend_config_ = std::move(config);
+}
+
+void AudioEngine::apply_pipewire_requests() const {
+    // Remember the user's own environment so that "server default" restores it.
+    static const std::string original_latency = [] {
+        const char* v = std::getenv("PIPEWIRE_LATENCY");
+        return v != nullptr ? std::string(v) : std::string{};
+    }();
+    static const std::string original_rate = [] {
+        const char* v = std::getenv("PIPEWIRE_RATE");
+        return v != nullptr ? std::string(v) : std::string{};
+    }();
+    const std::uint32_t rate =
+        backend_config_.requested_sample_rate != 0U ? backend_config_.requested_sample_rate : 48000U;
+    if (backend_config_.requested_buffer_size != 0U) {
+        const std::string v = std::to_string(backend_config_.requested_buffer_size) + "/" +
+                              std::to_string(rate);
+        (void)setenv("PIPEWIRE_LATENCY", v.c_str(), 1);
+    } else if (!original_latency.empty()) {
+        (void)setenv("PIPEWIRE_LATENCY", original_latency.c_str(), 1);
+    } else {
+        (void)unsetenv("PIPEWIRE_LATENCY");
+    }
+    if (backend_config_.requested_sample_rate != 0U) {
+        const std::string v = "1/" + std::to_string(backend_config_.requested_sample_rate);
+        (void)setenv("PIPEWIRE_RATE", v.c_str(), 1);
+    } else if (!original_rate.empty()) {
+        (void)setenv("PIPEWIRE_RATE", original_rate.c_str(), 1);
+    } else {
+        (void)unsetenv("PIPEWIRE_RATE");
+    }
+}
+
+std::vector<AudioEngine::PortInfo> AudioEngine::list_ports(PortKind kind) const {
+    std::vector<PortInfo> out;
+    auto* client = static_cast<jack_client_t*>(jack_client_);
+    if (client == nullptr) {
+        return out;
+    }
+    const char* type =
+        kind == PortKind::MidiSource ? JACK_DEFAULT_MIDI_TYPE : JACK_DEFAULT_AUDIO_TYPE;
+    // Playback ports are inputs of the device; capture / MIDI sources are outputs.
+    const unsigned long flags = kind == PortKind::AudioPlayback ? JackPortIsInput : JackPortIsOutput;
+    const char** names = jack_get_ports(client, nullptr, type, flags);
+    if (names == nullptr) {
+        return out;
+    }
+    const std::string self_prefix = std::string(jack_get_client_name(client)) + ":";
+    std::vector<const jack_port_t*> own_ports;
+    if (kind == PortKind::AudioPlayback) {
+        own_ports = {static_cast<const jack_port_t*>(out_port_l_),
+                     static_cast<const jack_port_t*>(out_port_r_)};
+    } else if (kind == PortKind::AudioCapture) {
+        own_ports = {static_cast<const jack_port_t*>(in_port_l_),
+                     static_cast<const jack_port_t*>(in_port_r_)};
+    } else {
+        own_ports = {static_cast<const jack_port_t*>(midi_in_port_)};
+    }
+    for (std::size_t i = 0; names[i] != nullptr; ++i) {
+        const std::string name = names[i];
+        if (name.starts_with(self_prefix)) {
+            continue;
+        }
+        PortInfo info;
+        info.name = name;
+        if (jack_port_t* port = jack_port_by_name(client, names[i]); port != nullptr) {
+            info.physical = (jack_port_flags(port) & JackPortIsPhysical) != 0;
+            std::array<char, 320> a1{};
+            std::array<char, 320> a2{};
+            std::array<char*, 2> aliases{a1.data(), a2.data()};
+            if (jack_port_get_aliases(port, aliases.data()) > 0) {
+                info.alias = a1.data();
+            }
+            for (const jack_port_t* own : own_ports) {
+                if (own != nullptr && jack_port_connected_to(own, names[i]) != 0) {
+                    info.connected = true;
+                }
+            }
+        }
+        out.push_back(std::move(info));
+    }
+    jack_free(static_cast<void*>(names));
+    return out;
+}
+
+void AudioEngine::apply_connections(bool audio, bool midi) {
+    auto* client = static_cast<jack_client_t*>(jack_client_);
+    if (client == nullptr) {
+        return;
+    }
+    const auto physical = [client](const char* type, unsigned long flags) {
+        std::vector<std::string> v;
+        if (const char** p = jack_get_ports(client, nullptr, type, flags | JackPortIsPhysical);
+            p != nullptr) {
+            for (std::size_t i = 0; p[i] != nullptr; ++i) {
+                v.emplace_back(p[i]);
+            }
+            jack_free(static_cast<void*>(p));
+        }
+        return v;
+    };
+    const auto pick_pair = [](const std::vector<std::string>& wanted,
+                              const std::vector<std::string>& fallback) {
+        std::vector<std::string> v = wanted.empty() ? fallback : wanted;
+        if (v.size() > 2U) {
+            v.resize(2);
+        }
+        if (v.size() == 1U) {
+            v.push_back(v[0]); // mono device: feed both channels
+        }
+        return v;
+    };
+
+    // Master out → playback
+    if (audio && out_port_l_ != nullptr && out_port_r_ != nullptr) {
+        auto* pl = static_cast<jack_port_t*>(out_port_l_);
+        auto* pr = static_cast<jack_port_t*>(out_port_r_);
+        (void)jack_port_disconnect(client, pl);
+        (void)jack_port_disconnect(client, pr);
+        const auto dst = pick_pair(backend_config_.output_ports,
+                                   physical(JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput));
+        if (dst.size() == 2U) {
+            (void)jack_connect(client, jack_port_name(pl), dst[0].c_str());
+            (void)jack_connect(client, jack_port_name(pr), dst[1].c_str());
+        }
+    }
+
+    // Capture → in L/R
+    if (audio && in_port_l_ != nullptr && in_port_r_ != nullptr) {
+        auto* il = static_cast<jack_port_t*>(in_port_l_);
+        auto* ir = static_cast<jack_port_t*>(in_port_r_);
+        (void)jack_port_disconnect(client, il);
+        (void)jack_port_disconnect(client, ir);
+        if (backend_config_.auto_connect_inputs || !backend_config_.input_ports.empty()) {
+            const auto src = pick_pair(backend_config_.input_ports,
+                                       physical(JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput));
+            if (src.size() == 2U) {
+                (void)jack_connect(client, src[0].c_str(), jack_port_name(il));
+                (void)jack_connect(client, src[1].c_str(), jack_port_name(ir));
+            }
+        }
+    }
+
+    // MIDI sources → midi_in
+    if (midi && midi_in_port_ != nullptr) {
+        auto* mp = static_cast<jack_port_t*>(midi_in_port_);
+        (void)jack_port_disconnect(client, mp);
+        const std::vector<std::string> sources =
+            backend_config_.midi_connect_all
+                ? physical(JACK_DEFAULT_MIDI_TYPE, JackPortIsOutput)
+                : backend_config_.midi_inputs;
+        for (const std::string& src : sources) {
+            (void)jack_connect(client, src.c_str(), jack_port_name(mp));
+        }
+    }
+}
+
+void AudioEngine::jack_shutdown_cb(void* arg) noexcept {
+    if (auto* self = static_cast<AudioEngine*>(arg); self != nullptr) {
+        self->telemetry_.jack_connected.store(false, std::memory_order_release);
+        self->telemetry_.backend_running.store(false, std::memory_order_release);
+        self->server_lost_.store(true, std::memory_order_release);
+    }
+}
+
+void AudioEngine::jack_port_registration_cb(std::uint32_t /*port_id*/, int /*registered*/,
+                                            void* arg) noexcept {
+    if (auto* self = static_cast<AudioEngine*>(arg); self != nullptr) {
+        self->ports_changed_.store(true, std::memory_order_release);
+    }
 }
 
 int AudioEngine::jack_xrun_cb(void* arg) noexcept {

@@ -21,6 +21,7 @@ bool ClipModel::operator==(const ClipModel& other) const noexcept {
     if (clip_id != other.clip_id || kind != other.kind || name != other.name ||
         !doubles_close(start_beat, other.start_beat) ||
         !doubles_close(length_beats, other.length_beats) || audio_path != other.audio_path ||
+        !doubles_close(source_offset_beats, other.source_offset_beats) ||
         notes.size() != other.notes.size()) {
         return false;
     }
@@ -134,6 +135,24 @@ const AutomationLane* ProjectModel::find_automation_lane(std::uint32_t track_id,
     return nullptr;
 }
 
+MarkerModel* ProjectModel::find_marker(std::uint32_t marker_id) noexcept {
+    for (MarkerModel& m : markers) {
+        if (m.marker_id == marker_id) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+const MarkerModel* ProjectModel::find_marker(std::uint32_t marker_id) const noexcept {
+    for (const MarkerModel& m : markers) {
+        if (m.marker_id == marker_id) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
 bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
     if (format_version != other.format_version || title != other.title ||
         !doubles_close(transport.bpm, other.transport.bpm) ||
@@ -144,8 +163,17 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
         !doubles_close(transport.loop_end_beats, other.transport.loop_end_beats) ||
         !floats_close(master.strip.gain_db, other.master.strip.gain_db) ||
         !floats_close(master.strip.pan, other.master.strip.pan) ||
-        master.strip.mute != other.master.strip.mute || tracks.size() != other.tracks.size()) {
+        master.strip.mute != other.master.strip.mute || tracks.size() != other.tracks.size() ||
+        markers.size() != other.markers.size()) {
         return false;
+    }
+    for (std::size_t i = 0; i < markers.size(); ++i) {
+        const MarkerModel& a = markers[i];
+        const MarkerModel& b = other.markers[i];
+        if (a.marker_id != b.marker_id || !doubles_close(a.beat, b.beat) || a.name != b.name ||
+            a.color_rgba != b.color_rgba) {
+            return false;
+        }
     }
 
     for (std::size_t i = 0; i < tracks.size(); ++i) {

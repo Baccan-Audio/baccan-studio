@@ -3,6 +3,7 @@
 #include "ai/ai_dsp_worker_pool.hpp"
 #include "audio/channel_strip.hpp"
 #include "audio/engine_command.hpp"
+#include "core/flp_import.hpp"
 #include "core/paths.hpp"
 #include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -10,12 +11,14 @@
 #include <nlohmann/json.hpp>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -345,11 +348,28 @@ json build_resource_project_summary(
         {"loop_start_beats", project.transport.loop_start_beats},
         {"loop_end_beats", project.transport.loop_end_beats},
         {"length_beats", max_beat},
+        {"markers", [&project]() {
+             json arr = json::array();
+             for (const core::MarkerModel& m : project.markers) {
+                 arr.push_back({{"marker_id", m.marker_id}, {"beat", m.beat}, {"name", m.name},
+                                {"color", m.color_rgba}});
+             }
+             return arr;
+         }()},
         {"playing", tp.is_playing()},
         {"metronome_enabled", tp.metronome_enabled()},
         {"position_samples", tp.sample_position()},
         {"position_beats", tp.beat_position()},
         {"tracks", std::move(tracks_arr)},
+        {"engine", {
+            {"backend", engine.backend_name()},
+            {"running", engine.telemetry().backend_running.load()},
+            {"jack_connected", engine.telemetry().jack_connected.load()},
+            {"sample_rate", engine.telemetry().sample_rate.load()},
+            {"buffer_size", engine.telemetry().buffer_size.load()},
+            {"cpu_load_percent", engine.telemetry().cpu_load_percent.load()},
+            {"xruns", engine.telemetry().xrun_count.load()},
+        }},
     };
 }
 
@@ -380,6 +400,8 @@ std::optional<json> build_resource_track_detail(
             {"start_beat", clip.start_beat},
             {"length_beats", clip.length_beats},
             {"notes", std::move(notes_arr)},
+            {"audio_path", clip.audio_path},
+            {"source_offset_beats", clip.source_offset_beats},
         });
     }
 
@@ -744,6 +766,139 @@ json build_tools_list() {
                 }},
             },
             {
+                {"name", "clip_create_audio"},
+                {"description",
+                 "Imports a WAV file as an Audio Clip on an Audio track. length_beats defaults to the "
+                 "file duration at the current tempo; source_offset_beats skips into the file."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "audio_path", "start_beat"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"audio_path", {{"type", "string"}}},
+                        {"name", {{"type", "string"}}},
+                        {"start_beat", {{"type", "number"}}},
+                        {"length_beats", {{"type", "number"}}},
+                        {"source_offset_beats", {{"type", "number"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "transport_set_loop"},
+                {"description", "Sets the loop region (beats) and/or enables/disables looping."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"enabled", {{"type", "boolean"}}},
+                        {"start_beat", {{"type", "number"}}},
+                        {"end_beat", {{"type", "number"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "marker_add"},
+                {"description", "Adds a named Timeline section marker at a beat position (undoable)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"beat"})},
+                    {"properties", {
+                        {"beat", {{"type", "number"}}},
+                        {"name", {{"type", "string"}}},
+                        {"color", {{"type", "integer"}, {"description", "0xRRGGBBAA"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "marker_update"},
+                {"description", "Moves, renames or recolours a marker (omitted fields are kept)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"marker_id"})},
+                    {"properties", {
+                        {"marker_id", {{"type", "integer"}}},
+                        {"beat", {{"type", "number"}}},
+                        {"name", {{"type", "string"}}},
+                        {"color", {{"type", "integer"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "marker_delete"},
+                {"description", "Deletes a marker."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"marker_id"})},
+                    {"properties", {{"marker_id", {{"type", "integer"}}}}},
+                }},
+            },
+            {
+                {"name", "settings_set"},
+                {"description",
+                 "Changes application settings (persisted in settings.json). Pass either `patch` "
+                 "(JSON merge-patch object, e.g. {\"audio\":{\"requested_buffer_size\":256}}) or "
+                 "`path` + `value` (e.g. path \"mcp.http_enabled\", value true). Read the current "
+                 "values from the baccan://settings resource. Changes are applied on the next UI "
+                 "frame (audio engine / MCP transports restart when needed)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"patch", {{"type", "object"}}},
+                        {"path", {{"type", "string"}}},
+                        {"value", json::object()},
+                    }},
+                }},
+            },
+            {
+                {"name", "project_import_flp"},
+                {"description",
+                 "Imports an FL Studio project (.flp, FL 12-26) replacing the current project in a "
+                 "single undoable step: tempo, channels (mapped to Baccan instruments), patterns, "
+                 "playlist, audio clips and mixer levels/effects. Returns a conversion report."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"path"})},
+                    {"properties", {
+                        {"path", {{"type", "string"}}},
+                        {"sample_dirs", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "clip_delete"},
+                {"description", "Deletes a clip from a track."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "clip_id"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"clip_id", {{"type", "integer"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "track_rename"},
+                {"description", "Renames a track."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "name"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"name", {{"type", "string"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "track_remove"},
+                {"description", "Removes a track (its channel strip, clips and sends targeting it)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                    }},
+                }},
+            },
+            {
                 {"name", "plugin_load"},
                 {"description", "Loads a built-in, CLAP, or VST3 plugin into a track's instrument or FX insert slot."},
                 {"inputSchema", {
@@ -927,7 +1082,14 @@ McpServer::McpServer(core::CommandBus& command_bus, audio::AudioEngine& audio_en
 }
 
 McpServer::~McpServer() {
+    stop_http_server();
     stop();
+}
+
+void McpServer::set_settings_handlers(SettingsGetter getter, SettingsSetter setter) {
+    const std::scoped_lock lock(dispatch_mutex_);
+    settings_getter_ = std::move(getter);
+    settings_setter_ = std::move(setter);
 }
 
 std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
@@ -989,6 +1151,11 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     {"mimeType", "application/json"},
                 },
                 {
+                    {"uri", "baccan://settings"},
+                    {"name", "Application Settings (audio, MIDI, plugins, MCP, UI, library)"},
+                    {"mimeType", "application/json"},
+                },
+                {
                     {"uri", "baccan://mixer/analysis"},
                     {"name", "Mixer Loudness (LUFS / True Peak) & 3-Band Spectral Analysis"},
                     {"mimeType", "application/json"},
@@ -1007,6 +1174,13 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             payload = build_resource_mixer_routing(bus_.model(), engine_.graph());
         } else if (uri == "baccan://mixer/analysis") {
             payload = build_resource_mixer_analysis(bus_.model(), engine_.graph());
+        } else if (uri == "baccan://settings") {
+            if (settings_getter_) {
+                json parsed = json::parse(settings_getter_(), nullptr, false);
+                if (!parsed.is_discarded()) {
+                    payload = std::move(parsed);
+                }
+            }
         } else if (uri == "baccan://plugins/catalog") {
             payload = build_resource_plugins_catalog();
         } else if (uri.starts_with("baccan://tracks/")) {
@@ -1118,6 +1292,173 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"clip_id", clip_id},
                 {"track_id", track_id},
             }, clip_id == 0U)).dump();
+        }
+
+        if (tool_name == "clip_create_audio") {
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::string audio_path = args.value("audio_path", std::string{});
+            const double start_beat      = std::max(0.0, args.value("start_beat", 0.0));
+            const double offset_beats    = std::max(0.0, args.value("source_offset_beats", 0.0));
+            std::shared_ptr<core::AudioClipBuffer> buf =
+                audio_path.empty() ? nullptr : core::load_wav_file(audio_path);
+            if (buf == nullptr || buf->frame_count() == 0) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"error", "Cannot read WAV file: " + audio_path}}, true)).dump();
+            }
+            const double bpm = std::max(1.0, bus_.model().transport.bpm);
+            const double file_beats = static_cast<double>(buf->frame_count()) /
+                                      static_cast<double>(buf->sample_rate) * (bpm / 60.0);
+            const double length_beats =
+                args.contains("length_beats") && args["length_beats"].is_number()
+                    ? args["length_beats"].get<double>()
+                    : std::max(0.25, file_beats - offset_beats);
+            const std::string name = args.value(
+                "name", std::filesystem::path(audio_path).stem().string());
+            const std::uint32_t clip_id = bus_.create_audio_clip(
+                track_id, name, start_beat, length_beats, audio_path, std::move(buf), offset_beats);
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", clip_id != 0U},
+                {"clip_id", clip_id},
+                {"track_id", track_id},
+                {"length_beats", length_beats},
+                {"file_length_beats", file_beats},
+            }, clip_id == 0U)).dump();
+        }
+
+        if (tool_name == "transport_set_loop") {
+            const auto& tp = bus_.model().transport;
+            const bool en = args.value("enabled", tp.loop_enabled);
+            const double s = std::max(0.0, args.value("start_beat", tp.loop_start_beats));
+            const double e = std::max(s + 0.25, args.value("end_beat", tp.loop_end_beats));
+            const bool ok = bus_.set_transport_loop(en, s, e);
+            engine_.submit_command(audio::EngineCommand::make_loop(en, static_cast<float>(s),
+                                                                   static_cast<float>(e)));
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", ok}, {"enabled", en}, {"start_beat", s}, {"end_beat", e},
+            }, !ok)).dump();
+        }
+
+        if (tool_name == "marker_add") {
+            const std::uint32_t mid = bus_.add_marker(
+                args.value("beat", 0.0), args.value("name", std::string{}),
+                args.value("color", 0xE0A030FFU));
+            return make_jsonrpc_result(id, make_tool_response(
+                {{"ok", mid != 0U}, {"marker_id", mid}}, mid == 0U)).dump();
+        }
+
+        if (tool_name == "marker_update") {
+            const std::uint32_t mid = args.value("marker_id", 0U);
+            const core::MarkerModel* m = bus_.model().find_marker(mid);
+            if (m == nullptr) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"error", "Unknown marker_id"}}, true)).dump();
+            }
+            const bool ok = bus_.update_marker(mid, args.value("beat", m->beat),
+                                               args.value("name", m->name),
+                                               args.value("color", m->color_rgba));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "marker_delete") {
+            const bool ok = bus_.delete_marker(args.value("marker_id", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "settings_set") {
+            if (!settings_setter_) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"error", "Settings are not available in this mode (headless)"}}, true)).dump();
+            }
+            json patch = json::object();
+            if (args.contains("patch") && args["patch"].is_object()) {
+                patch = args["patch"];
+            } else if (args.contains("path") && args["path"].is_string() &&
+                       args.contains("value")) {
+                // "a.b.c" → {"a":{"b":{"c":value}}}
+                const std::string path = args["path"].get<std::string>();
+                json* node = &patch;
+                std::size_t start = 0;
+                while (true) {
+                    const std::size_t dot = path.find('.', start);
+                    const std::string key = path.substr(start, dot - start);
+                    if (dot == std::string::npos) {
+                        (*node)[key] = args["value"];
+                        break;
+                    }
+                    node = &(*node)[key];
+                    start = dot + 1;
+                }
+            } else {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"error", "Provide `patch` or `path` + `value`"}}, true)).dump();
+            }
+            std::string err;
+            const bool ok = settings_setter_(patch.dump(), err);
+            json out{{"ok", ok}};
+            if (!ok) {
+                out["error"] = err;
+            } else if (settings_getter_) {
+                json cur = json::parse(settings_getter_(), nullptr, false);
+                if (!cur.is_discarded()) {
+                    out["settings"] = std::move(cur);
+                }
+            }
+            return make_jsonrpc_result(id, make_tool_response(out, !ok)).dump();
+        }
+
+        if (tool_name == "project_import_flp") {
+            const std::string path = args.value("path", std::string{});
+            core::FlpImportOptions opts;
+            if (args.contains("sample_dirs") && args["sample_dirs"].is_array()) {
+                for (const auto& d : args["sample_dirs"]) {
+                    if (d.is_string()) {
+                        opts.sample_search_dirs.emplace_back(d.get<std::string>());
+                    }
+                }
+            }
+            core::FlpImportReport report;
+            std::string err;
+            auto imported = core::import_flp_file(path, opts, &report, &err);
+            if (!imported.has_value()) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", err}}, true)).dump();
+            }
+            const bool ok = bus_.execute(
+                "Import FL Studio Project '" + std::filesystem::path(path).filename().string() + "'",
+                [&imported](core::ProjectModel& proj) {
+                    proj = std::move(*imported);
+                    return true;
+                });
+            engine_.transport().set_bpm(bus_.model().transport.bpm);
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", ok},
+                {"fl_version", report.fl_version},
+                {"bpm", report.bpm},
+                {"instrument_tracks", report.instrument_tracks},
+                {"audio_tracks", report.audio_tracks},
+                {"midi_clips", report.midi_clips},
+                {"audio_clips", report.audio_clips},
+                {"notes", report.notes},
+                {"mappings", report.mappings},
+                {"missing_samples", report.missing_samples},
+                {"warnings", report.warnings},
+                {"report", core::format_flp_import_report(report)},
+            }, !ok)).dump();
+        }
+
+        if (tool_name == "clip_delete") {
+            const bool ok = bus_.delete_clip(args.value("track_id", 0U), args.value("clip_id", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "track_rename") {
+            const bool ok = bus_.rename_track(args.value("track_id", 0U),
+                                              args.value("name", std::string{}));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "track_remove") {
+            const bool ok = bus_.remove_track(args.value("track_id", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
         }
 
         if (tool_name == "plugin_load") {
@@ -1771,19 +2112,12 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
 bool McpServer::start_unix_socket_server(const std::filesystem::path& socket_path) {
     stop();
 
-    socket_path_ = socket_path;
     std::error_code ec;
-    if (socket_path_.has_parent_path()) {
-        std::filesystem::create_directories(socket_path_.parent_path(), ec);
+    if (socket_path.has_parent_path()) {
+        std::filesystem::create_directories(socket_path.parent_path(), ec);
     }
-    const std::string path_str = socket_path_.string();
+    const std::string path_str = socket_path.string();
     if (path_str.empty() || path_str.size() >= sizeof(sockaddr_un::sun_path)) {
-        return false;
-    }
-
-    (void)::unlink(path_str.c_str());
-    listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) {
         return false;
     }
 
@@ -1791,13 +2125,43 @@ bool McpServer::start_unix_socket_server(const std::filesystem::path& socket_pat
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
 
+    // Never steal the socket of another live instance: probe it first and only remove the
+    // file when nobody is listening (stale socket left by a crashed process).
+    struct stat existing {};
+    if (::lstat(path_str.c_str(), &existing) == 0) {
+        if (!S_ISSOCK(existing.st_mode)) {
+            return false;
+        }
+        const int probe = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (probe >= 0) {
+            const bool alive =
+                ::connect(probe, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0;
+            ::close(probe);
+            if (alive) {
+                return false;
+            }
+        }
+        (void)::unlink(path_str.c_str());
+    }
+
+    listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) {
+        return false;
+    }
+
     if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
         ::listen(listen_fd_, 4) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
-        (void)::unlink(path_str.c_str());
         return false;
     }
+
+    struct stat own {};
+    if (::lstat(path_str.c_str(), &own) == 0) {
+        socket_dev_ = static_cast<std::uint64_t>(own.st_dev);
+        socket_ino_ = static_cast<std::uint64_t>(own.st_ino);
+    }
+    socket_path_ = socket_path;
 
     running_.store(true, std::memory_order_release);
     service_thread_ = std::thread(&McpServer::service_thread_loop, this);
@@ -1814,10 +2178,73 @@ void McpServer::stop() {
     if (service_thread_.joinable()) {
         service_thread_.join();
     }
-    if (!socket_path_.empty()) {
-        (void)::unlink(socket_path_.string().c_str());
-        socket_path_.clear();
+    {
+        const std::scoped_lock lock(pending_mutex_);
+        for (auto& req : pending_) {
+            req->response.set_value(
+                make_jsonrpc_error(nullptr, -32000, "MCP server stopped").dump());
+        }
+        pending_.clear();
     }
+    if (!socket_path_.empty()) {
+        // Only remove the socket file if it is still ours (another instance may own it now).
+        struct stat st {};
+        if (::lstat(socket_path_.c_str(), &st) == 0 &&
+            static_cast<std::uint64_t>(st.st_dev) == socket_dev_ &&
+            static_cast<std::uint64_t>(st.st_ino) == socket_ino_) {
+            (void)::unlink(socket_path_.c_str());
+        }
+        socket_path_.clear();
+        socket_dev_ = 0;
+        socket_ino_ = 0;
+    }
+}
+
+std::size_t McpServer::pump_main_thread_requests(std::size_t max_requests) {
+    std::size_t processed = 0;
+    while (processed < max_requests) {
+        std::shared_ptr<PendingRequest> req;
+        {
+            const std::scoped_lock lock(pending_mutex_);
+            if (pending_.empty()) {
+                break;
+            }
+            req = std::move(pending_.front());
+            pending_.pop_front();
+        }
+        req->response.set_value(handle_jsonrpc_message(req->request));
+        ++processed;
+    }
+    return processed;
+}
+
+std::string McpServer::dispatch_socket_request(std::string request_json,
+                                               const std::atomic<bool>& transport_alive) {
+    if (!main_thread_dispatch_.load(std::memory_order_acquire)) {
+        return handle_jsonrpc_message(request_json);
+    }
+    auto req = std::make_shared<PendingRequest>();
+    req->request = std::move(request_json);
+    std::future<std::string> fut = req->response.get_future();
+    {
+        const std::scoped_lock lock(pending_mutex_);
+        pending_.push_back(req);
+    }
+    if (wake_) {
+        wake_();
+    }
+    while (fut.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if (!transport_alive.load(std::memory_order_acquire)) {
+            const std::scoped_lock lock(pending_mutex_);
+            const auto it = std::ranges::find(pending_, req);
+            if (it != pending_.end()) {
+                pending_.erase(it);
+                return make_jsonrpc_error(nullptr, -32000, "MCP server stopped").dump();
+            }
+            // Already taken by the main thread: wait for its answer.
+        }
+    }
+    return fut.get();
 }
 
 void McpServer::run_stdio_loop(std::istream& in, std::ostream& out) {
@@ -1877,7 +2304,7 @@ void McpServer::service_thread_loop() {
                 if (req_line.empty()) {
                     continue;
                 }
-                std::string resp = handle_jsonrpc_message(req_line);
+                std::string resp = dispatch_socket_request(std::move(req_line), running_);
                 resp.push_back('\n');
                 (void)::send(client_fd, resp.data(), resp.size(), MSG_NOSIGNAL);
             }

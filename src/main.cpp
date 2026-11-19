@@ -14,6 +14,9 @@ void print_help() {
                 "  --project=FILE       load a .baccan.json project on startup\n"
                 "  --save-project=FILE  save the active project to FILE (.baccan.json)\n"
                 "  --export-wav=FILE    offline-render the project to a stereo WAV file\n"
+                "  --renderer=NAME      auto | vulkan | opengl (overrides settings)\n"
+                "  --import-flp=FILE    import an FL Studio project (.flp) on startup\n"
+                "  --flp-samples=DIR    extra sample folder for --import-flp (repeatable)\n"
                 "  --mcp-stdio          run the embedded MCP JSON-RPC 2.0 server over stdio\n"
                 "  --mcp-socket=PATH    listen for MCP JSON-RPC 2.0 connections on Unix socket PATH\n"
                 "  --extensions-dir=DIR load .so extensions from DIR\n"
@@ -21,11 +24,13 @@ void print_help() {
                 "  --screenshot=FILE    with --frames, save a BMP of the main window\n"
                 "  --config-dir=DIR     use DIR instead of ~/.config/baccan-studio\n"
                 "  --reset-layout       discard the saved layout\n"
+                "  --settings[=SECTION] open Settings (audio|midi|plugins|mcp|interface|library)\n"
                 "  --version            print the version and exit\n"
                 "  --help               show this help\n"
                 "\n"
                 "Environment:\n"
-                "  BACCAN_VIDEO_DRIVER  x11 | auto | wayland (overrides the setting)\n");
+                "  BACCAN_VIDEO_DRIVER  x11 | auto | wayland (overrides the setting)\n"
+                "  BACCAN_RENDERER      auto | vulkan | opengl (overrides the setting)\n");
 }
 
 bool starts_with(std::string_view s, std::string_view prefix) {
@@ -47,7 +52,12 @@ int main(int argc, char** argv) {
             std::printf("%s %s\n", baccan::kAppName, baccan::kVersionString);
             return 0;
         }
-        if (arg == "--reset-layout") {
+        if (arg == "--settings" || starts_with(arg, "--settings=")) {
+            options.open_settings = true;
+            if (arg.size() > 11) {
+                options.open_settings_section = arg.substr(11);
+            }
+        } else if (arg == "--reset-layout") {
             options.reset_layout = true;
         } else if (arg == "--mcp-stdio") {
             options.mcp_stdio = true;
@@ -65,6 +75,12 @@ int main(int argc, char** argv) {
             options.project_path = arg.substr(10);
         } else if (starts_with(arg, "--save-project=")) {
             options.save_project_path = arg.substr(15);
+        } else if (starts_with(arg, "--renderer=")) {
+            options.renderer = arg.substr(11);
+        } else if (starts_with(arg, "--import-flp=")) {
+            options.import_flp_path = arg.substr(13);
+        } else if (starts_with(arg, "--flp-samples=")) {
+            options.flp_sample_dirs.emplace_back(arg.substr(14));
         } else if (starts_with(arg, "--export-wav=")) {
             options.export_wav_path = arg.substr(13);
         } else {

@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-19 · **Current milestone:** **`v0.2.0-alpha` released!** (M0–M11 complete)
+**Last updated:** 2026-11-19 · **Current milestone:** **M16 — FL Studio import, part 2** (`v0.3.0-alpha.5`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20)
 
 ## Legend
 
@@ -34,6 +34,16 @@ flowchart LR
     M9 --> M10["M10 · Sandboxing & Multi-core"]
     M10 --> M11["M11 · AI Layer 2 & Smart Mixing"]
     M11 --> R2["🚀 v0.2.0-alpha"]
+    R2 --> M12["M12 · Settings & Preferences"]
+    M12 --> M13["M13 · Vulkan renderer"]
+    M13 --> M14["M14 · Loop & markers"]
+    M14 --> M15["M15 · Performance"]
+    M15 --> M16["M16 · FLP import 2"]
+    M16 --> M17["M17 · Multi-source recording"]
+    M17 --> M18["M18 · ALSA backend"]
+    M18 --> M19["M19 · Native Wayland"]
+    M19 --> M20["M20 · Release readiness"]
+    M20 --> R3["🚀 v0.3.0"]
 ```
 
 | Milestone | Pre-release tag | Status |
@@ -53,6 +63,15 @@ flowchart LR
 | M10 — Real Out-of-Process Plugin Sandboxing & Multi-core Stage 1 | `v0.2.0-alpha.5` | 🟢 done |
 | M11 — AI Layer 2 (`AiDspWorkerPool`: LUFS/FFT Smart Mix, Audio-to-MIDI, Stems) | `v0.2.0-alpha.6` | 🟢 done |
 | **v0.2.0-alpha release** | `v0.2.0-alpha` | 🟢 released |
+| M12 — Settings & Preferences (Audio, MIDI, Plugins + Wine/yabridge, MCP + HTTP, UI, Library) | `v0.3.0-alpha.1` | 🟢 done |
+| M13 — Vulkan renderer (OpenGL fallback) | `v0.3.0-alpha.2` | 🟢 done |
+| M14 — Loop region & timeline markers | `v0.3.0-alpha.3` | 🟢 done |
+| M15 — Performance: async plugin loading & UI/RT optimizations | `v0.3.0-alpha.4` | 🟢 done |
+| M16 — FL Studio import, part 2 | `v0.3.0-alpha.5` | 🟡 in progress |
+| M17 — Multi-source recording (microphones, per-track inputs) | `v0.3.0-alpha.6` | ⚪ planned |
+| M18 — Direct ALSA backend | `v0.3.0-alpha.7` | ⚪ planned |
+| M19 — Native Wayland | `v0.3.0-alpha.8` | ⚪ planned |
+| M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | ⚪ planned |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -329,13 +348,117 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
+## M12 — Settings & Preferences (`v0.3.0-alpha.1`)
+
+**Goal:** one **Settings** window (Edit → Settings…, `Ctrl+,`) to manage every per-user preference, persisted in `settings.json` and controllable via MCP and CLI.
+
+- [x] **Audio:** backend status (JACK/PipeWire or simulated), requested buffer size and sample rate (`jack_set_buffer_size`, `PIPEWIRE_LATENCY` / `PIPEWIRE_RATE`), output/input port selection (auto = physical ports), xrun counter & CPU load, *Apply & restart engine*
+- [x] **MIDI:** list of MIDI input ports with per-device enable (or "connect all"), persisted and re-applied on start/hot-plug restart
+- [x] **Plugins:** extra CLAP/VST3 search paths, out-of-process scan toggle, background rescan with progress, cache info and crashed/failed list
+- [x] **Plugins / Wine:** automatic detection of Windows plugins installed in Wine prefixes (`~/.wine`, `$WINEPREFIX`, `~/.local/share/wineprefixes/*`, Bottles, Lutris), status of the yabridge bridge (`yabridgectl` config) and one-click *Add to yabridge & sync*; bridged output folders are scanned automatically
+- [x] **MCP / AI:** enable/disable the server (SPEC AI-4), custom socket path, **local HTTP transport** on `127.0.0.1` (Streamable HTTP `POST /mcp` + legacy SSE `GET /sse`, SPEC AI-2), live status
+- [x] **Interface & video:** video driver (X11/auto/Wayland), VSync, UI scale, reset layout; renderer selector placeholder for M13
+- [x] **Library:** Browser folders and FLP sample folders
+- [x] MCP resource `baccan://settings` + tool `settings_set`; CLI `baccan_ctl.py settings [get|set]`
+
+### Acceptance — M12
+
+- [x] Every setting survives restart (round-trip tested) and invalid values fall back to defaults
+- [x] Changing buffer size / MIDI inputs / MCP transports takes effect without restarting the app
+- [x] Wine plugin detection unit-tested against a synthetic prefix; yabridge config parsed
+- [x] HTTP transport answers `initialize` / `tools/list` on loopback only; disabled by default
+- [x] Clean build + green tests; docs updated (`docs/SETTINGS.md`, AI_LAYER, PLUGIN_HOSTING)
+
+---
+
+## M13 — Vulkan renderer (`v0.3.0-alpha.2`)
+
+**Goal:** Vulkan rendering backend with OpenGL fallback (SPEC ST-6, [D-010](docs/DECISIONS.md#d-010)), selectable in Settings.
+
+- [x] `ui::Renderer` abstraction behind `AppShell` (OpenGL and Vulkan implementations)
+- [x] Vulkan instance/device/swapchain via SDL3, ImGui Vulkan backend with multi-viewport (detached panels)
+- [x] Device selection (integrated GPU first, user choice in Settings → Interface), VSync via present mode, swapchain rebuild on resize / VSync change
+- [x] Automatic fallback to OpenGL when Vulkan is unavailable; `renderer` setting, `--renderer=`, `$BACCAN_RENDERER`
+- [x] Swapchain readback so `--screenshot` works with Vulkan
+- [x] Plugin window embedding unaffected (X11)
+
+### Acceptance — M13
+
+- [x] Vulkan renders the full UI (screenshot identical in layout to OpenGL), detached panels work, 0 Khronos validation errors
+- [x] Missing Vulkan driver falls back to OpenGL without user action
+- [x] Clean build + green tests; docs updated (D-010, UI_WINDOWING, DEVELOPMENT, SETTINGS)
+
+---
+
+## v0.3.0 — first publishable release (M14–M20)
+
+**Goal:** a DAW a musician can download, install and use end-to-end: create/open/save projects
+through normal dialogs, record from microphones and instruments, edit with loops and markers,
+use Linux and Windows (yabridge) plugins, import FL Studio projects, export audio.
+Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md).
+
+## M14 — Loop region & timeline markers (`v0.3.0-alpha.3`)
+
+- [x] Loop region editable on the Timeline ruler: drag to create, drag edges / body to move, Ctrl+L toggle, "Loop selection" (selected clips) and "Loop to end of song"
+- [x] Section markers (name, colour, position) in `ProjectModel`, persisted in `.baccan.json`, undoable via `CommandBus`
+- [x] Marker lane on the ruler: add (Ctrl+M / double-click), rename, recolour, move, delete; jump to previous/next marker (Ctrl+←/→), click to seek
+- [x] Engine honours loop changes live; transport bar shows loop on/off
+- [x] MCP: `transport_set_loop`, `marker_add|update|delete`, markers in `baccan://project/summary`; CLI `baccan_ctl.py loop|markers`
+- [x] FLP import: playlist time markers → Baccan markers (when present)
+
+### Acceptance — M14
+- [x] Unit tests for marker/loop commands, undo/redo, persistence round-trip; clean build + green tests; docs updated
+
+## M15 — Performance (`v0.3.0-alpha.4`)
+
+- [x] Asynchronous plugin instantiation (VST3 / yabridge: Wine start no longer freezes the UI); slot shows "Loading..." — CLAP stays synchronous (spec)
+- [x] Profile the UI frame (imported FLP projects up to ~300 clips / ~4200 notes: ~0.4 ms CPU per frame, no hotspot) and remove per-frame plugin calls on the UI thread (has_gui / parameter strings, M12 fixes)
+- [x] Idle frame-rate cap ("Power saving when idle": 60/30/10 fps), woken immediately by input and MCP requests
+- [x] Engine telemetry (CPU, xruns, UI fps) visible in the transport bar (already present)
+
+### Acceptance — M15
+- [x] Loading Nexus (yabridge): `plugin_load` 1230 ms → 4 ms, worst UI round-trip during load 4 ms, 0 xruns
+- [x] Idle CPU −56 % with power saving; tests for async loading (install, superseded result, sync default)
+
+## M16 — FL Studio import, part 2 (`v0.3.0-alpha.5`)
+
+- [ ] Automation clips → Automation Lanes (volume, pan, plugin params where mappable)
+- [ ] MP3 / OGG / FLAC sample decoding (single-header decoders, no new system deps)
+- [ ] Audio clips time-stretched or resampled to the project tempo where FL did so; pitch for Sampler notes
+- [ ] Playlist track names/mute and pattern colours
+
+## M17 — Multi-source recording (`v0.3.0-alpha.6`)
+
+- [ ] Multiple capture ports (all physical inputs, mono or stereo pairs) exposed by the engine
+- [ ] Per-track input selection (mono/stereo, which device/channels) on Audio tracks; input monitoring toggle
+- [ ] Record several armed tracks simultaneously, each from its own source; punch in/out with the loop region; count-in
+- [ ] Input level meters per armed track; recordings saved as WAV next to the project
+- [ ] MCP/CLI: arm/disarm, set track input, start/stop recording
+
+## M18 — Direct ALSA backend (`v0.3.0-alpha.7`)
+
+- [ ] ALSA PCM playback/capture + ALSA sequencer MIDI when no JACK/PipeWire server is available
+- [ ] Backend selection in Settings → Audio (Auto / JACK-PipeWire / ALSA); device, rate and period selection
+
+## M19 — Native Wayland (`v0.3.0-alpha.8`)
+
+- [ ] Run on native Wayland (`video_driver = wayland`) with detached panels; plugin editors keep working through XWayland windows
+- [ ] Document limitations; keep X11/XWayland the default until stable
+
+## M20 — Release readiness (`v0.3.0`)
+
+- [ ] Project workflow: New (empty template / demo), Open… / Save / Save As… dialogs, recent projects, unsaved-changes prompt, autosave & crash recovery, Export WAV… dialog (range, sample rate, bit depth)
+- [ ] Window title with project name and modified flag; Help menu: user guide, shortcuts, about
+- [ ] Packaging: AppImage and Flatpak (bundling the built-in plugins and the worker), `.desktop` file, icon, MIME type for `.baccan.json`
+- [ ] User documentation (getting started, recording, plugins/yabridge, FLP import, MCP/AI)
+- [ ] CI builds + tests (issue #12); release notes; tag `v0.3.0`
+
+---
+
 ## Post-0.2 backlog
 
-- [ ] Direct **ALSA** backend as hardware fallback
-- [ ] Advanced loop points & timeline section markers
-- [ ] Vulkan rendering backend ([D-002](docs/DECISIONS.md#d-002))
-- [ ] Native Wayland support (no XWayland)
-- [ ] Packaging (Flatpak / AppImage / AUR)
+- [x] **FL Studio project import** (`.flp`, FL 12 → 26): File → Import, `--import-flp`, MCP `project_import_flp`, CLI `import-flp` — see [docs/FLP_IMPORT.md](docs/FLP_IMPORT.md)
+- [ ] AUR package, distro packaging
 
 ---
 

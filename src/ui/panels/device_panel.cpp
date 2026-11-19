@@ -91,9 +91,13 @@ void DevicePanel::draw_toolbar() {
 
     ImGui::SameLine();
     if (ImGui::SmallButton("Scan Plugins")) {
-        auto& scanner = plugins::PluginScanner::global();
-        (void)scanner.scan_default_paths(true);
-        (void)scanner.save_cache(core::config_dir() / "plugins_cache.json");
+        if (scan_handler_) {
+            scan_handler_(); // background scan incl. custom + yabridge folders
+        } else {
+            auto& scanner = plugins::PluginScanner::global();
+            (void)scanner.scan_default_paths(true);
+            (void)scanner.save_cache(core::config_dir() / "plugins_cache.json");
+        }
     }
 }
 
@@ -116,7 +120,10 @@ void DevicePanel::draw() {
 
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.0F);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 15.0F);
-    const char* current_dev_name = dev != nullptr ? dev->name() : "(Empty Slot)";
+    const bool loading =
+        dev == nullptr && engine_.graph().is_slot_loading(strip->track_id(), selected_slot_index_);
+    const char* current_dev_name =
+        dev != nullptr ? dev->name() : (loading ? "Loading plugin..." : "(Empty Slot)");
     if (ImGui::BeginCombo("##device_loader", current_dev_name)) {
         const auto all_plugins = plugins::PluginScanner::global().descriptors();
         const bool want_instrument = (selected_slot_index_ == -1);

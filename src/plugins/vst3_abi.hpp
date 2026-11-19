@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -86,8 +87,12 @@ inline constexpr auto kIPlugFrameIid =
     make_tuid(0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3);
 inline constexpr auto kIHostApplicationIid =
     make_tuid(0x58E595CC, 0xDB2D4969, 0x8B6AAF8C, 0x36A664E5);
+inline constexpr auto kIConnectionPointIid =
+    make_tuid(0x70A4156F, 0x6E6E4026, 0x989148BF, 0xAA60D8D1);
+// Steinberg::Linux::IRunLoop (pluginterfaces/gui/iplugview.h). A wrong IID here makes
+// yabridge fall back to "naive GUI function execution" (black / unresponsive editors).
 inline constexpr auto kIRunLoopIid =
-    make_tuid(0x36C3827F, 0xB4DB4958, 0xB2F0B424, 0xF837EB9F);
+    make_tuid(0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389);
 inline constexpr auto kIEventHandlerIid =
     make_tuid(0x561E65C9, 0x13A0496F, 0x813A2C35, 0x654D7983);
 inline constexpr auto kITimerHandlerIid =
@@ -273,9 +278,13 @@ struct Event {
     union {
         NoteOnEvent note_on;
         NoteOffEvent note_off;
-        std::uint8_t raw_padding[32];
+        // The SDK union holds pointer-carrying events (DataEvent, NoteExpressionTextEvent...):
+        // 24 bytes, 8-byte aligned → sizeof(Event) == 48 on 64-bit.
+        alignas(8) std::uint8_t raw_padding[24];
     };
 };
+static_assert(sizeof(Event) == 48, "vst3::Event must match Steinberg::Vst::Event");
+static_assert(offsetof(Event, note_on) == 24, "vst3::Event union offset mismatch");
 
 class IEventList : public FUnknown {
 public:
@@ -297,11 +306,17 @@ struct VstProcessContext {
     double tempo;
     int32 time_sig_numerator;
     int32 time_sig_denominator;
-    int32 chord;
+    int32 chord; ///< Steinberg::Vst::Chord {uint8 keyNote, uint8 rootNote, int16 chordMask}
     int32 smpte_offset_subframes;
-    uint32 frame_rate;
+    uint32 frame_rate_fps;   ///< Steinberg::Vst::FrameRate::framesPerSecond
+    uint32 frame_rate_flags; ///< Steinberg::Vst::FrameRate::flags
     int32 samples_to_next_clock;
 };
+static_assert(sizeof(VstProcessContext) == 112,
+              "vst3::VstProcessContext must match Steinberg::Vst::ProcessContext");
+
+static_assert(sizeof(AudioBusBuffers) == 24, "AudioBusBuffers layout");
+static_assert(sizeof(ProcessSetup) == 24, "ProcessSetup layout");
 
 struct ProcessData {
     int32 process_mode;
@@ -317,6 +332,8 @@ struct ProcessData {
     IEventList* output_events;
     VstProcessContext* process_context;
 };
+
+static_assert(sizeof(ProcessData) == 80, "ProcessData layout");
 
 class IAudioProcessor : public FUnknown {
 public:
@@ -340,6 +357,23 @@ struct ParameterInfo {
     ParamValue default_normalized_value;
     int32 unit_id;
     int32 flags;
+};
+
+/// Host application interface handed to IPluginBase::initialize() (getName / createInstance).
+class IHostApplication : public FUnknown {
+public:
+    virtual tresult getName(char16 name[128]) = 0;
+    virtual tresult createInstance(TUID cid, TUID iid, void** obj) = 0;
+};
+
+class IMessage;
+
+/// Component ↔ controller messaging (Steinberg::Vst::IConnectionPoint).
+class IConnectionPoint : public FUnknown {
+public:
+    virtual tresult connect(IConnectionPoint* other) = 0;
+    virtual tresult disconnect(IConnectionPoint* other) = 0;
+    virtual tresult notify(IMessage* message) = 0;
 };
 
 class IComponentHandler : public FUnknown {

@@ -10,6 +10,9 @@
 | [AI_LAYER.md](AI_LAYER.md) | Two-layer AI architecture, MCP server, Resources and Tools |
 | [EXTENSION_SDK.md](EXTENSION_SDK.md) | C ABI for third-party extensions |
 | [PROJECT_FORMAT.md](PROJECT_FORMAT.md) | `.baccan.json` file format |
+| [SETTINGS.md](SETTINGS.md) | Settings window: audio/MIDI backend, plugins + Wine/yabridge, MCP transports (HTTP), UI, library |
+| [FLP_IMPORT.md](FLP_IMPORT.md) | FL Studio `.flp` import: mapping, limits, file-format notes |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | System dependencies, build, tests, tooling, CI |
+| [PROGRESS.md](PROGRESS.md) | Hand-off log: current state, how to verify, next steps |
 | [DECISIONS.md](DECISIONS.md) | Architecture decision log and open questions |
 | [reference/](reference/) | Original Italian v0.1 draft (archive, read-only) |
