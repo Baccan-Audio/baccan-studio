@@ -69,7 +69,18 @@ add_library(baccan::clap_headers ALIAS baccan_clap_headers)
 target_include_directories(baccan_clap_headers SYSTEM INTERFACE ${clap_SOURCE_DIR}/include)
 
 find_package(OpenGL REQUIRED)
+find_package(ZLIB REQUIRED) # project container (ZIP) deflate / inflate / CRC
 find_package(PkgConfig REQUIRED)
+
+# M21: FFmpeg (decode almost any audio file, encode FLAC / Ogg / Opus / MP3 / AAC). On by default;
+# -DBACCAN_WITH_FFMPEG=OFF builds with only the built-in WAV / MP3 / FLAC / Ogg decoders.
+option(BACCAN_WITH_FFMPEG "Link FFmpeg for wide audio input and extra export formats" ON)
+if(BACCAN_WITH_FFMPEG)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
+    # Third-party headers: never subject to our -Werror.
+    set_target_properties(PkgConfig::FFMPEG PROPERTIES
+        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIRS}")
+endif()
 pkg_check_modules(JACK REQUIRED IMPORTED_TARGET jack)
 pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa) # M18 direct ALSA backend
 

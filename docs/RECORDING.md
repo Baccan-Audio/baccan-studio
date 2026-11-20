@@ -39,9 +39,9 @@ Saved in the project (`tracks[].input` = `first_channel`, `stereo`, `monitor`; `
 
 | MCP tool | CLI |
 |----------|-----|
-| `track_arm {track_id, armed}` | `baccan_ctl.py arm TRACK on|off` |
-| `track_set_input {track_id, first_input (1-8), stereo, monitor}` | `baccan_ctl.py input TRACK N [--mono] [--monitor on|off]` |
-| `transport_record {action: start|stop, count_in, punch}` | `baccan_ctl.py record start [--count-in] [--punch]` / `record stop` |
+| `track_arm {track_id, armed}` | `baccan_ctl.py arm TRACK on\|off` |
+| `track_set_input {track_id, first_input (1-8), stereo, monitor}` | `baccan_ctl.py input TRACK N [--mono] [--monitor on\|off]` |
+| `transport_record {action: start\|stop, count_in, punch}` | `baccan_ctl.py record start [--count-in] [--punch]` / `record stop` |
 
 ## Implementation notes
 

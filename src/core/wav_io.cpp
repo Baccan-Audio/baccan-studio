@@ -1,5 +1,7 @@
 #include "core/wav_io.hpp"
 
+#include "core/audio_codecs.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -155,7 +157,7 @@ std::shared_ptr<AudioClipBuffer> load_wav_file(const std::filesystem::path& path
 }
 
 bool write_wav_file(const std::filesystem::path& path, const float* left, const float* right,
-                    std::size_t frame_count, std::uint32_t sample_rate) {
+                    std::size_t frame_count, std::uint32_t sample_rate, WavBitDepth depth) {
     if (left == nullptr || right == nullptr || sample_rate == 0) {
         return false;
     }
@@ -169,10 +171,11 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
     }
 
     constexpr std::uint16_t kChannels = 2;
-    constexpr std::uint16_t kBitsPerSample = 16;
-    constexpr std::uint16_t kBlockAlign = kChannels * (kBitsPerSample / 8);
-    const std::uint32_t byte_rate = sample_rate * kBlockAlign;
-    const auto data_bytes = static_cast<std::uint32_t>(frame_count * kBlockAlign);
+    const std::uint16_t bits_per_sample = depth == WavBitDepth::Pcm16 ? 16 : depth == WavBitDepth::Pcm24 ? 24 : 32;
+    const std::uint16_t format_tag      = depth == WavBitDepth::Float32 ? 3U : 1U; // IEEE float / PCM
+    const auto block_align = static_cast<std::uint16_t>(kChannels * (bits_per_sample / 8));
+    const std::uint32_t byte_rate = sample_rate * block_align;
+    const auto data_bytes = static_cast<std::uint32_t>(frame_count * block_align);
     const std::uint32_t riff_size = 36U + data_bytes;
 
     out.write("RIFF", 4);
@@ -181,23 +184,38 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
 
     out.write("fmt ", 4);
     write_u32_le(out, 16U);
-    write_u16_le(out, 1U); // PCM
+    write_u16_le(out, format_tag);
     write_u16_le(out, kChannels);
     write_u32_le(out, sample_rate);
     write_u32_le(out, byte_rate);
-    write_u16_le(out, kBlockAlign);
-    write_u16_le(out, kBitsPerSample);
+    write_u16_le(out, block_align);
+    write_u16_le(out, bits_per_sample);
 
     out.write("data", 4);
     write_u32_le(out, data_bytes);
 
+    const auto write_sample = [&](float v) {
+        switch (depth) {
+        case WavBitDepth::Pcm16: {
+            const auto s16 = static_cast<std::int16_t>(std::lround(std::clamp(v, -1.0F, 1.0F) * 32767.0F));
+            write_u16_le(out, static_cast<std::uint16_t>(s16));
+            break;
+        }
+        case WavBitDepth::Pcm24: {
+            const auto s24 = static_cast<std::int32_t>(std::lround(std::clamp(v, -1.0F, 1.0F) * 8388607.0F));
+            const char bytes[3] = {static_cast<char>(s24 & 0xFF), static_cast<char>((s24 >> 8) & 0xFF),
+                                   static_cast<char>((s24 >> 16) & 0xFF)};
+            out.write(bytes, 3);
+            break;
+        }
+        case WavBitDepth::Float32:
+            out.write(reinterpret_cast<const char*>(&v), sizeof(float)); // NOLINT
+            break;
+        }
+    };
     for (std::size_t i = 0; i < frame_count; ++i) {
-        const float cl = std::clamp(left[i], -1.0F, 1.0F);
-        const float cr = std::clamp(right[i], -1.0F, 1.0F);
-        const auto sl = static_cast<std::int16_t>(std::lround(cl * 32767.0F));
-        const auto sr = static_cast<std::int16_t>(std::lround(cr * 32767.0F));
-        write_u16_le(out, static_cast<std::uint16_t>(sl));
-        write_u16_le(out, static_cast<std::uint16_t>(sr));
+        write_sample(left[i]);
+        write_sample(right[i]);
     }
 
     return out.good();
@@ -237,10 +255,21 @@ std::shared_ptr<AudioClipBuffer> from_interleaved(const Sample* data, std::uint6
 
 bool is_supported_audio_file(const std::filesystem::path& path) {
     const std::string ext = lower_extension(path);
-    return ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".ogg" || ext == ".oga";
+    if (ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".ogg" || ext == ".oga") {
+        return true;
+    }
+    if (!ffmpeg_available()) {
+        return false;
+    }
+    const auto& more = ffmpeg_input_extensions();
+    return std::ranges::find(more, ext) != more.end();
 }
 
-std::shared_ptr<AudioClipBuffer> load_audio_file(const std::filesystem::path& path) {
+namespace {
+
+/// Built-in single-header decoders, chosen by extension; nullptr if the file is not one of those
+/// or fails to decode (the caller then asks FFmpeg, which probes the real content).
+std::shared_ptr<AudioClipBuffer> load_with_builtin_decoder(const std::filesystem::path& path) {
     const std::string ext = lower_extension(path);
     const std::string file = path.string();
     const auto identity = [](float v) { return v; };
@@ -279,6 +308,16 @@ std::shared_ptr<AudioClipBuffer> load_audio_file(const std::filesystem::path& pa
         return buf;
     }
     return nullptr;
+}
+
+} // namespace
+
+std::shared_ptr<AudioClipBuffer> load_audio_file(const std::filesystem::path& path) {
+    if (auto buf = load_with_builtin_decoder(path); buf != nullptr && buf->frame_count() > 0) {
+        return buf;
+    }
+    // Everything else (AAC/M4A, ALAC, Opus, WMA, AIFF, ADPCM WAV, the audio track of a video, …).
+    return ffmpeg_available() ? decode_audio_with_ffmpeg(path) : nullptr;
 }
 
 } // namespace baccan::core

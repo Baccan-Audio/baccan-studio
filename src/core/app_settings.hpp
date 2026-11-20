@@ -96,6 +96,15 @@ struct AppSettings {
     std::vector<std::string> browser_dirs;
     /// Extra folders searched for samples when importing FL Studio projects.
     std::vector<std::string> flp_sample_dirs;
+    /// M20: most recently used project files (newest first, at most `kMaxRecentProjects`).
+    static constexpr std::size_t kMaxRecentProjects = 10;
+    std::vector<std::string> recent_projects;
+    /// M20: folder of the last project dialog / WAV export (start location of file dialogs).
+    std::string last_project_dir;
+    std::string last_export_dir;
+    /// M20: crash-recovery autosave (writes `<config_dir>/autosave/` while the project is modified).
+    bool autosave_enabled = true;
+    std::uint32_t autosave_interval_s = 120; ///< 15..3600
 
     bool operator==(const AppSettings&) const = default;
 

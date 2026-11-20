@@ -60,6 +60,7 @@ void CommandBus::set_change_listener(ChangeListener listener) {
 }
 
 void CommandBus::notify_listener() {
+    ++revision_;
     if (listener_) {
         listener_(model_);
     }

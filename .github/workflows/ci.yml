@@ -29,6 +29,20 @@ jobs:
           args: --offline --no-progress '*.md' 'docs/**/*.md'
           fail: true
 
+  packaging:
+    name: Packaging lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validators
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils appstream shellcheck
+      - name: Desktop file
+        run: desktop-file-validate packaging/io.github.Baccan_Audio.BaccanStudio.desktop
+      - name: AppStream metadata
+        run: appstreamcli validate --no-net packaging/io.github.Baccan_Audio.BaccanStudio.metainfo.xml
+      - name: Shell scripts
+        run: shellcheck -S warning packaging/yabridge/install_yabridge.sh packaging/appimage/build-appimage.sh
+
   build:
     name: Build & test (${{ matrix.compiler }})
     runs-on: ubuntu-24.04
@@ -50,6 +64,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake clang \
             libjack-jackd2-dev libasound2-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev zlib1g-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev \
             libgl1-mesa-dev libvulkan-dev libwayland-dev libxkbcommon-dev
 

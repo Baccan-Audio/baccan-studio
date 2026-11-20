@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Baccan Studio
+GenericName=Digital Audio Workstation
+Comment=Open-source DAW for Linux with MCP / AI control
+Exec=baccan-studio %f
+Icon=io.github.Baccan_Audio.BaccanStudio
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Sequencer;Music;
+MimeType=application/x-baccan-project;
+Keywords=daw;music;audio;midi;sequencer;synth;mixer;
+StartupNotify=true
+StartupWMClass=io.github.Baccan_Audio.BaccanStudio

@@ -65,6 +65,8 @@ private:
     void draw_midi();
     void draw_plugins();
     void draw_wine();
+    /// Shell command that runs packaging/yabridge/install_yabridge.sh (D-011).
+    static std::string yabridge_installer_command();
     void draw_mcp();
     void draw_interface();
     void draw_library();

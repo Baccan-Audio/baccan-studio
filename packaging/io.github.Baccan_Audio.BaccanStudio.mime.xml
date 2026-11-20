@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-baccan-project">
+    <comment>Baccan Studio project</comment>
+    <sub-class-of type="application/json"/>
+    <icon name="io.github.Baccan_Audio.BaccanStudio"/>
+    <glob pattern="*.baccan" weight="60"/>
+    <glob pattern="*.baccan.json" weight="70"/> <!-- projects saved before the .baccan extension -->
+  </mime-type>
+</mime-info>

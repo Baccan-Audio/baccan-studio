@@ -16,6 +16,9 @@ struct AppOptions {
     std::filesystem::path config_dir;
     /// Optional `.baccan.json` project file to load at startup.
     std::filesystem::path project_path;
+    /// `project_path` came from a positional argument (file manager / .desktop `%f`): a file that
+    /// cannot be loaded then starts the application with an error banner instead of exiting.
+    bool project_path_from_launcher = false;
     /// Optional `.baccan.json` path to save the project to on startup/exit.
     std::filesystem::path save_project_path;
     /// Optional `.wav` path for offline song bounce/export (SPEC PS-6, D-008).

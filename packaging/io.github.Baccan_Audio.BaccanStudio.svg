@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Baccan Studio</title>
+  <rect width="256" height="256" rx="56" fill="#0e0f12"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="none" stroke="#e0a030" stroke-opacity="0.25" stroke-width="2"/>
+  <!-- ship's helm: the "baccan" holds the helm, i.e. the master bus -->
+  <g transform="translate(128 128)" stroke="#e0a030" stroke-linecap="round" fill="none">
+    <circle r="86" stroke-width="12"/>
+    <circle r="62" stroke-width="3" stroke-opacity="0.55"/>
+    <g stroke-width="12">
+      <line x1="0" y1="-86" x2="0" y2="-112"/>
+      <line x1="0" y1="86" x2="0" y2="112"/>
+      <line x1="-86" y1="0" x2="-112" y2="0"/>
+      <line x1="86" y1="0" x2="112" y2="0"/>
+      <line x1="-61" y1="-61" x2="-80" y2="-80"/>
+      <line x1="61" y1="61" x2="80" y2="80"/>
+      <line x1="-61" y1="61" x2="-80" y2="80"/>
+      <line x1="61" y1="-61" x2="80" y2="-80"/>
+    </g>
+    <!-- waveform through the hub -->
+    <path stroke-width="10" d="M-58 0 C-44 -34 -30 -34 -22 0 S-0 34 8 0 S30 -22 36 0 S50 14 58 0"/>
+  </g>
+</svg>

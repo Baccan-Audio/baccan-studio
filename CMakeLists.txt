@@ -1,12 +1,17 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-studio
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Open-source Linux DAW"
     HOMEPAGE_URL "https://github.com/Baccan-Audio/baccan-studio"
     LANGUAGES C CXX)
 
-set(BACCAN_VERSION_SUFFIX "alpha" CACHE STRING "Pre-release suffix appended to the version")
+set(BACCAN_VERSION_SUFFIX "alpha" CACHE STRING "Pre-release suffix appended to the version (empty = final release)")
+if(BACCAN_VERSION_SUFFIX)
+    set(BACCAN_VERSION_FULL "${PROJECT_VERSION}-${BACCAN_VERSION_SUFFIX}")
+else()
+    set(BACCAN_VERSION_FULL "${PROJECT_VERSION}")
+endif()
 
 # --------------------------------------------------------------------------------------------
 # Options
@@ -45,6 +50,11 @@ add_library(baccan_core STATIC
     src/core/command_bus.cpp
     src/core/wav_io.cpp
     src/core/project_io.cpp
+    src/core/project_session.cpp
+    src/core/project_container.cpp
+    src/core/zip_archive.cpp
+    src/core/asset_cache.cpp
+    src/core/audio_codecs.cpp
     src/core/base64.cpp
     src/core/audio_stretch.cpp
     src/core/flp_reader.cpp
@@ -58,7 +68,11 @@ target_include_directories(baccan_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json
-                                  PRIVATE baccan_audio_decoders baccan::warnings)
+                                  PRIVATE baccan_audio_decoders ZLIB::ZLIB baccan::warnings)
+if(BACCAN_WITH_FFMPEG)
+    target_link_libraries(baccan_core PUBLIC PkgConfig::FFMPEG)
+    target_compile_definitions(baccan_core PUBLIC BACCAN_HAVE_FFMPEG=1)
+endif()
 
 # --------------------------------------------------------------------------------------------
 # baccan_audio — real-time DSP engine, graph, built-in devices, CLAP/VST3 host, MCP & Extensions
@@ -103,6 +117,8 @@ target_link_libraries(baccan_audio
 # --------------------------------------------------------------------------------------------
 add_library(baccan_ui STATIC
     src/ui/app_shell.cpp
+    src/ui/project_workflow.cpp
+    src/ui/window_title.cpp
     src/ui/theme.cpp
     src/ui/panel_host.cpp
     src/ui/widgets.cpp
@@ -148,8 +164,27 @@ add_subdirectory(plugins/baccan-synth)
 add_subdirectory(plugins/baccan-fx)
 add_subdirectory(plugins/baccan-drums)
 
-install(TARGETS baccan-studio baccan-plugin-worker RUNTIME DESTINATION bin)
+include(GNUInstallDirs)
+install(TARGETS baccan-studio baccan-plugin-worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES include/baccan_sdk/baccan_extension_api.h DESTINATION include/baccan_sdk)
+
+# Desktop integration (M20): launcher, icon, MIME type for .baccan, AppStream metadata.
+set(BACCAN_APP_ID io.github.Baccan_Audio.BaccanStudio)
+install(FILES packaging/${BACCAN_APP_ID}.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES packaging/${BACCAN_APP_ID}.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
+install(FILES packaging/${BACCAN_APP_ID}.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES packaging/${BACCAN_APP_ID}.mime.xml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/mime/packages RENAME ${BACCAN_APP_ID}.xml)
+
+# Documentation (Help → User Guide looks in <prefix>/share/doc/baccan-studio) and the demo project.
+install(FILES README.md LICENSE CHANGELOG.md
+        docs/USER_GUIDE.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
+        docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md
+        DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
+install(PROGRAMS packaging/yabridge/install_yabridge.sh
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio/yabridge)
 
 # --------------------------------------------------------------------------------------------
 # Tests

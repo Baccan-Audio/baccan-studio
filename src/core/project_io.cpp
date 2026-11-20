@@ -1,6 +1,7 @@
 #include "core/project_io.hpp"
 
 #include "core/audio_stretch.hpp"
+#include "core/zip_archive.hpp"
 
 #include "baccan/version.hpp"
 #include "core/wav_io.hpp"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -17,6 +19,9 @@
 namespace baccan::core {
 
 namespace {
+
+/// Set by project_to_json_string() while it serializes (single UI thread; see AudioPathMapper).
+thread_local const AudioPathMapper* g_audio_mapper = nullptr;
 
 using json = nlohmann::json;
 
@@ -180,7 +185,8 @@ json track_to_json(const TrackModel& trk) {
             }
             cj["notes"] = std::move(notes_arr);
         } else {
-            cj["audio_path"] = clp.audio_path;
+            cj["audio_path"] = g_audio_mapper != nullptr && *g_audio_mapper ? (*g_audio_mapper)(clp)
+                                                                              : clp.audio_path;
             if (clp.source_offset_beats != 0.0) {
                 cj["source_offset_beats"] = clp.source_offset_beats;
             }
@@ -369,7 +375,11 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
 
 } // namespace
 
-std::string project_to_json_string(const ProjectModel& project) {
+std::string project_to_json_string(const ProjectModel& project, const AudioPathMapper& mapper) {
+    struct MapperScope {
+        explicit MapperScope(const AudioPathMapper* m) { g_audio_mapper = m; }
+        ~MapperScope() { g_audio_mapper = nullptr; }
+    } scope(&mapper);
     json tracks_arr = json::array();
     json aux_arr = json::array();
     for (const TrackModel& trk : project.tracks) {
@@ -390,6 +400,7 @@ std::string project_to_json_string(const ProjectModel& project) {
     }
 
     const json root{
+        {"format", kProjectFormatId},
         {"format_version", project.format_version},
         {"title", project.title},
         {"app", {{"name", kAppName}, {"version", kVersionString}}},
@@ -427,6 +438,13 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
         return std::nullopt;
     }
 
+    if (const auto fmt = root.find("format"); fmt != root.end() &&
+        !(fmt->is_string() && fmt->get<std::string>() == kProjectFormatId)) {
+        if (error_out != nullptr) {
+            *error_out = "Not a Baccan project file";
+        }
+        return std::nullopt;
+    }
     if (!root.contains("format_version") || !root["format_version"].is_number_integer()) {
         if (error_out != nullptr) {
             *error_out = "Missing integer format_version";
@@ -443,6 +461,7 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
 
     ProjectModel proj;
     proj.format_version = ver;
+    proj.source_dir = base_dir;
     proj.title = root.value("title", std::string{"Untitled"});
 
     if (root.contains("transport") && root["transport"].is_object()) {
@@ -563,26 +582,63 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
     return proj;
 }
 
-bool save_project_file(const ProjectModel& project, const std::filesystem::path& file_path,
-                       std::string* error_out) {
+bool save_project_text_file(const ProjectModel& project, const std::filesystem::path& file_path,
+                            std::string* error_out) {
     if (file_path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(file_path.parent_path(), ec);
     }
-    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        if (error_out != nullptr) {
-            *error_out = "Cannot open file for writing: " + file_path.string();
+    // Atomic: a crash while saving never leaves a truncated project behind.
+    std::filesystem::path tmp = file_path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            if (error_out != nullptr) {
+                *error_out = "Cannot open file for writing: " + file_path.string();
+            }
+            return false;
         }
+        const std::string text = project_to_json_string(project);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.flush();
+        if (!out) {
+            if (error_out != nullptr) {
+                *error_out = "Write error (disk full?): " + file_path.string();
+            }
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file_path, ec);
+    if (ec) {
+        if (error_out != nullptr) {
+            *error_out = "Cannot replace " + file_path.string() + ": " + ec.message();
+        }
+        std::filesystem::remove(tmp, ec);
         return false;
     }
-    const std::string text = project_to_json_string(project);
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    return out.good();
+    return true;
+}
+
+bool save_project_file(const ProjectModel& project, const std::filesystem::path& file_path,
+                       std::string* error_out) {
+    std::string ext = file_path.extension().string();
+    std::ranges::transform(ext, ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".baccan") {
+        return save_project_container(project, file_path, error_out);
+    }
+    return save_project_text_file(project, file_path, error_out);
 }
 
 std::optional<ProjectModel> load_project_file(const std::filesystem::path& file_path,
                                               std::string* error_out) {
+    if (is_zip_file(file_path)) {
+        return load_project_container(file_path, error_out);
+    }
     const std::ifstream in(file_path);
     if (!in) {
         if (error_out != nullptr) {

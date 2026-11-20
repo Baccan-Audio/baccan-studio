@@ -11,9 +11,9 @@ void print_help() {
     std::printf("Usage: baccan-studio [options]\n"
                 "\n"
                 "Options:\n"
-                "  --project=FILE       load a .baccan.json project on startup\n"
-                "  --save-project=FILE  save the active project to FILE (.baccan.json)\n"
-                "  --export-wav=FILE    offline-render the project to a stereo WAV file\n"
+                "  --project=FILE       load a .baccan project on startup\n"
+                "  --save-project=FILE  save the active project to FILE (.baccan)\n"
+                "  --export-wav=FILE    offline-render the project to an audio file (.wav .flac .ogg .opus .mp3 .m4a)\n"
                 "  --renderer=NAME      auto | vulkan | opengl (overrides settings)\n"
                 "  --import-flp=FILE    import an FL Studio project (.flp) on startup\n"
                 "  --flp-samples=DIR    extra sample folder for --import-flp (repeatable)\n"
@@ -24,6 +24,7 @@ void print_help() {
                 "  --screenshot=FILE    with --frames, save a BMP of the main window\n"
                 "  --config-dir=DIR     use DIR instead of ~/.config/baccan-studio\n"
                 "  --reset-layout       discard the saved layout\n"
+                "  [FILE]               open a project (.baccan) at startup\n"
                 "  --settings[=SECTION] open Settings (audio|midi|plugins|mcp|interface|library)\n"
                 "  --version            print the version and exit\n"
                 "  --help               show this help\n"
@@ -83,6 +84,10 @@ int main(int argc, char** argv) {
             options.flp_sample_dirs.emplace_back(arg.substr(14));
         } else if (starts_with(arg, "--export-wav=")) {
             options.export_wav_path = arg.substr(13);
+        } else if (!arg.empty() && arg.front() != '-' && options.project_path.empty()) {
+            // `baccan-studio song.baccan` (also what the .desktop file's %f passes).
+            options.project_path = std::string(arg);
+            options.project_path_from_launcher = true;
         } else {
             std::fprintf(stderr, "baccan: unknown option '%s'\n", argv[i]);
             print_help();

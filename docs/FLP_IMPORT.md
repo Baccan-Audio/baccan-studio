@@ -10,7 +10,7 @@ or skipped.
 | Where | How |
 |-------|-----|
 | UI | **File → Import FL Studio Project (.flp)…** — opens a report window; *Add sample folder & re-import* remembers extra sample folders (`settings.json` → `flp_sample_dirs`) |
-| CLI | `baccan-studio --import-flp=song.flp [--flp-samples=DIR ...] [--save-project=song.baccan.json] [--export-wav=song.wav]` |
+| CLI | `baccan-studio --import-flp=song.flp [--flp-samples=DIR ...] [--save-project=song.baccan] [--export-wav=song.wav]` |
 | MCP | tool `project_import_flp` `{path, sample_dirs[]}` → counts, mappings, missing samples, warnings, `report` |
 | baccan_ctl | `python3 tools/baccan_ctl.py import-flp song.flp --samples DIR` |
 

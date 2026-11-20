@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,10 @@ public:
     // Native-Wayland path: plugin editors live in X11 windows created on XWayland; their events
     // (close, resize) are pumped here once per frame. No-op when no such window is open.
     void poll_x11_events();
+
+    /// Closes the editor windows whose device is no longer alive (`is_alive(device) == false`),
+    /// without touching the device (it may already be retired). Called once per frame.
+    void close_orphans(const std::function<bool(const audio::AudioDevice*)>& is_alive);
     bool handle_sdl_event(const SDL_Event& event);
 
 private:

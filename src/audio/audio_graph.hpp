@@ -136,7 +136,7 @@ public:
     [[nodiscard]] std::size_t loading_count() const noexcept { return loading_.size(); }
 
     /// Non-RT: captures live plugin state streams (CLAP/VST3) into `project` as Base64 blobs
-    /// before saving a `.baccan.json` file (SPEC §12 PS-4, Issue #48).
+    /// before saving a `.baccan` file (SPEC §12 PS-4, Issue #48).
     void capture_plugin_states(core::ProjectModel& project) const;
 
     /// Non-RT: creates a new Source (`Instrument` or `Audio`) or `Aux` track and publishes a new

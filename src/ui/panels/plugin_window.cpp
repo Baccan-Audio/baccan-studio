@@ -245,6 +245,26 @@ bool PluginWindowManager::is_window_open(const audio::AudioDevice* device) const
                                [device](const HostedWindow& hw) { return hw.device == device; });
 }
 
+void PluginWindowManager::close_orphans(
+    const std::function<bool(const audio::AudioDevice*)>& is_alive) {
+    for (std::size_t i = 0; i < windows_.size();) {
+        HostedWindow& hw = windows_[i];
+        if (hw.device != nullptr && is_alive(hw.device)) {
+            ++i;
+            continue;
+        }
+        if (hw.sdl_window != nullptr) {
+            SDL_DestroyWindow(hw.sdl_window);
+        }
+        if (hw.x_owned) {
+            XApi& x = xapi();
+            x.destroy(x.dpy, static_cast<Window>(hw.x11_window_id));
+            x.flush(x.dpy);
+        }
+        windows_.erase(windows_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
 void PluginWindowManager::poll_x11_events() {
     if (!std::ranges::any_of(windows_, [](const HostedWindow& hw) { return hw.x_owned; })) {
         return;

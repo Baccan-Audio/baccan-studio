@@ -91,7 +91,7 @@ Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Brows
 | `ST-8` | Audio / MIDI | libjack as primary backend (PipeWire via `pipewire-jack`); ALSA (`libasound`) as direct hardware fallback (post-0.1) |
 | `ST-9` | Plugins | CLAP via official C headers (priority 1); VST3 via official Steinberg vst3sdk (x86_64-linux) |
 | `ST-10` | Windows plugins | Supported through yabridge-generated `.so`/bundles, out-of-process workers and X11 embedding (XEmbed / `kPlatformTypeX11EmbedWindowID`) |
-| `ST-11` | Serialization | nlohmann/json for `.baccan.json` projects |
+| `ST-11` | Serialization | nlohmann/json for `.baccan` projects |
 | `ST-12` | AI protocol | JSON-RPC 2.0 / MCP over stdio, local Unix socket, local HTTP SSE |
 
 ---
@@ -397,9 +397,9 @@ void baccan_extension_shutdown(void);
 
 | ID | Requirement |
 |----|-------------|
-| `PS-1` | Projects are saved as `.baccan.json` (nlohmann/json) with a mandatory `format_version` |
+| `PS-1` | Projects are saved as `.baccan` files: a ZIP container whose `project.json` (nlohmann/json) has `"format": "baccan-project"` and a mandatory `format_version`; text projects (`.baccan.json`) are still read |
 | `PS-2` | Save → load round-trip MUST be lossless |
-| `PS-3` | External audio is referenced by path (relative to the project folder when possible), never embedded |
+| `PS-3` | A `.baccan` file embeds the audio of every clip (ZIP container, D-014); text projects reference audio by path (relative to the project folder when possible) |
 | `PS-4` | Plugin state is stored as base64 blobs |
 | `PS-5` | UI layout (docked/detached panels, geometry) is persisted per user in `~/.config/baccan-studio/` |
 | `PS-6` | Offline render to WAV (added for First Playable, [D-008](docs/DECISIONS.md#d-008)) |

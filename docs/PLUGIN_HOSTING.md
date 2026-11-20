@@ -104,4 +104,3 @@ cp build/libyabridge-vst3.so build/yabridge-host.exe build/yabridge-host.exe.so 
 ```
 
 The optional installer step (ROADMAP M20, D-011) automates this. Re-check after `yabridgectl` updates, which may restore the old files.
-

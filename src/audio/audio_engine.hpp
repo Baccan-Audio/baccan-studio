@@ -7,6 +7,8 @@
 #include "audio/transport.hpp"
 #include "core/project_model.hpp"
 #include "core/spsc_queue.hpp"
+#include "core/audio_codecs.hpp"
+#include "core/wav_io.hpp"
 
 #include <array>
 #include <atomic>
@@ -130,6 +132,20 @@ public:
                                       const std::filesystem::path& wav_path,
                                       double duration_beats = 0.0,
                                       std::uint32_t sample_rate = 48000);
+
+    /// M20/M21: options of the Export dialog (WAV bit depths, FLAC, Ogg Vorbis, Opus, MP3, AAC).
+    struct ExportOptions {
+        enum class Range { WholeProject, LoopRegion };
+        Range range = Range::WholeProject;
+        std::uint32_t sample_rate = 48000;
+        core::AudioExportFormat format = core::AudioExportFormat::Wav16;
+        int lossy_kbps = 0; ///< bit rate of lossy formats (0 = encoder default)
+        double tail_beats = 2.0; ///< reverb/release tail added after the last clip (whole project)
+    };
+    /// Renders according to `options`. `Range::LoopRegion` needs an enabled loop region and
+    /// renders exactly `[loop_start, loop_end)`; returns false if there is none.
+    static bool render_to_wav(const core::ProjectModel& project,
+                              const std::filesystem::path& wav_path, const ExportOptions& options);
 
     /// UI / MCP thread: enqueues a fixed-size command for the RT thread (SPEC RT-5).
     bool submit_command(const EngineCommand& cmd) noexcept { return command_queue_.try_push(cmd); }

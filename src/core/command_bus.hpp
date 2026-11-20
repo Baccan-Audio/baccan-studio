@@ -35,6 +35,10 @@ public:
     /// Replaces the entire project (e.g. on project file load) and clears Undo/Redo history.
     void reset_model(ProjectModel new_model);
 
+    /// Monotonic counter bumped on every model change (execute, undo, redo, reset). The UI
+    /// compares it with the value recorded at the last save to derive the "modified" flag (M20).
+    [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
+
     /// Registers a listener invoked on the main thread after any execute, undo, redo or reset.
     void set_change_listener(ChangeListener listener);
 
@@ -166,6 +170,8 @@ public:
                                              bool enabled = true);
 
 private:
+    std::uint64_t revision_ = 0;
+
     struct UndoEntry {
         std::string description;
         std::uint64_t coalesce_key = 0;

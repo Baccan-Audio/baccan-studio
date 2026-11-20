@@ -653,41 +653,48 @@ void AudioEngine::sync_from_project(const core::ProjectModel& project) {
     }
 }
 
-bool AudioEngine::render_offline_to_wav(const core::ProjectModel& project,
-                                        const std::filesystem::path& wav_path,
-                                        double duration_beats, std::uint32_t sample_rate) {
-    if (sample_rate < 8000) {
+namespace {
+
+double song_end_beats(const core::ProjectModel& project) {
+    double max_clip_end = 4.0;
+    for (const core::TrackModel& trk : project.tracks) {
+        for (const core::ClipModel& clp : trk.clips) {
+            max_clip_end = std::max(max_clip_end, clp.start_beat + clp.length_beats);
+        }
+    }
+    if (project.transport.loop_enabled) {
+        max_clip_end = std::max(max_clip_end, project.transport.loop_end_beats);
+    }
+    return max_clip_end;
+}
+
+/// Offline bounce of `[start_beat, end_beat)` (non-RT).
+bool render_beat_range_to_wav(const core::ProjectModel& project,
+                              const std::filesystem::path& wav_path, double start_beat,
+                              double end_beat, std::uint32_t sample_rate,
+                              core::AudioExportFormat format, int lossy_kbps) {
+    if (sample_rate < 8000 || end_beat <= start_beat || start_beat < 0.0) {
         return false;
     }
-
-    double render_beats = duration_beats;
-    if (render_beats <= 0.0) {
-        double max_clip_end = 4.0;
-        for (const core::TrackModel& trk : project.tracks) {
-            for (const core::ClipModel& clp : trk.clips) {
-                max_clip_end = std::max(max_clip_end, clp.start_beat + clp.length_beats);
-            }
-        }
-        if (project.transport.loop_enabled) {
-            max_clip_end = std::max(max_clip_end, project.transport.loop_end_beats);
-        }
-        render_beats = max_clip_end + 2.0; // +2 beats for reverb/release tail
-    }
-
     constexpr std::uint32_t kBlockFrames = 256;
     AudioEngine offline;
     offline.transport().set_sample_rate(static_cast<double>(sample_rate));
     offline.graph().prepare(static_cast<double>(sample_rate), kBlockFrames);
     offline.sync_from_project(project);
     // Disable looping and metronome during bounce so we render only musical content.
-    offline.transport().set_loop(false, 0.0, render_beats);
+    offline.transport().set_loop(false, 0.0, end_beat);
     offline.transport().set_metronome_enabled(false);
-    offline.transport().set_sample_position(0);
+    offline.transport().set_sample_position(offline.transport().beats_to_samples(start_beat));
     offline.transport().set_playing(true);
 
-    const std::uint64_t total_frames = offline.transport().beats_to_samples(render_beats);
-    if (total_frames == 0 || total_frames > 48000ULL * 600ULL) {
+    const std::uint64_t start_frames = offline.transport().beats_to_samples(start_beat);
+    const std::uint64_t end_frames = offline.transport().beats_to_samples(end_beat);
+    if (end_frames <= start_frames) {
         return false;
+    }
+    const std::uint64_t total_frames = end_frames - start_frames;
+    if (total_frames > static_cast<std::uint64_t>(sample_rate) * 3600ULL) {
+        return false; // more than one hour: refuse (memory)
     }
 
     std::vector<float> left(static_cast<std::size_t>(total_frames), 0.0F);
@@ -702,8 +709,36 @@ bool AudioEngine::render_offline_to_wav(const core::ProjectModel& project,
     }
     offline.graveyard().drain();
 
-    return core::write_wav_file(wav_path, left.data(), right.data(),
-                                static_cast<std::size_t>(total_frames), sample_rate);
+    return core::write_audio_file(wav_path, left.data(), right.data(),
+                                  static_cast<std::size_t>(total_frames), sample_rate, format,
+                                  lossy_kbps);
+}
+
+} // namespace
+
+bool AudioEngine::render_offline_to_wav(const core::ProjectModel& project,
+                                        const std::filesystem::path& wav_path,
+                                        double duration_beats, std::uint32_t sample_rate) {
+    const double render_beats =
+        duration_beats > 0.0 ? duration_beats : song_end_beats(project) + 2.0;
+    return render_beat_range_to_wav(project, wav_path, 0.0, render_beats, sample_rate,
+                                    core::AudioExportFormat::Wav16, 0);
+}
+
+bool AudioEngine::render_to_wav(const core::ProjectModel& project,
+                                const std::filesystem::path& wav_path,
+                                const ExportOptions& options) {
+    if (options.range == ExportOptions::Range::LoopRegion) {
+        const auto& tr = project.transport;
+        if (!tr.loop_enabled || tr.loop_end_beats <= tr.loop_start_beats) {
+            return false;
+        }
+        return render_beat_range_to_wav(project, wav_path, tr.loop_start_beats, tr.loop_end_beats,
+                                        options.sample_rate, options.format, options.lossy_kbps);
+    }
+    return render_beat_range_to_wav(project, wav_path, 0.0,
+                                    song_end_beats(project) + std::max(0.0, options.tail_beats),
+                                    options.sample_rate, options.format, options.lossy_kbps);
 }
 
 void AudioEngine::start_audition(std::shared_ptr<const core::AudioClipBuffer> buffer,

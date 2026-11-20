@@ -19,7 +19,7 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
 - **Status:** Accepted (2026-11-18)
 - **Context:** the spec calls for Vulkan with an OpenGL 4.6 fallback. The ImGui OpenGL3 backend is simpler to bring up and supports multi-viewport without friction; Vulkan needs more setup code (a swapchain per viewport).
 - **Decision:** M1 ships on **OpenGL** (4.6 core requested, 3.3 core fallback). Vulkan becomes a selectable backend later (tracked in the ROADMAP backlog). Rendering code stays behind `AppShell` so the backend can be swapped.
-- **Update (M13, 2026-11-19):** superseded by [D-010](#d-010).
+- **Update (M13, 2026-11-19):** superseded by [D-010](#d-010--vulkan-renderer-with-opengl-fallback-m13).
 
 ## D-003 — Test framework
 
@@ -92,3 +92,23 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
 - **Decision:** reduced acceptance. On drivers without platform viewports a "detached" panel is a **floating window inside the main window** (button *Float*); the persisted `detached` flag means "not docked" there, geometry saved on X11 is clamped into the main window. Plugin editors are unaffected: they use X11 windows created on XWayland (D-011). X11/XWayland remains the default.
 - **Consequences:** real detached OS windows on native Wayland would require a patched SDL3 backend with virtual viewport positions (compositor-managed windows, per-window mouse coordinates). Tracked as a possible follow-up, not part of `v0.3.0`.
 
+## D-013 — Own project file type: `.baccan` (post-M20)
+
+- **Status:** Accepted (2026-11-20)
+- **Context:** projects were plain JSON named `*.baccan.json`, which the system treats as a generic JSON document. A DAW project should be a type of its own. `.bsp` was considered and rejected: it is the extension of Quake / Half-Life / Source maps (and has an IANA media type for Valve maps), so file managers would associate it with games. A search for `.baccan` found no existing use.
+- **Decision:**
+  - The extension is `.baccan`, MIME `application/x-baccan-project` (glob `*.baccan`, plus the legacy glob `*.baccan.json` so old files keep their association).
+  - Level 1 (done): the content stays UTF-8 JSON text, now with `"format": "baccan-project"` (other values are rejected, a missing member is accepted for legacy files). Text keeps projects diffable and inspectable by tools and AI agents, and needs no new dependency.
+  - Legacy `.baccan.json` files open normally; Baccan only writes `.baccan`. *Save* on a legacy project goes through *Save As…* (default name `.baccan`) so it never overwrites a possibly newer file silently.
+  - Level 2 (planned): a ZIP container (`project.json` + embedded audio) under the same extension, to make projects self-contained. It needs a ZIP library and a working-folder model for recordings; the loader will detect the variant from the first bytes (ZIP magic vs `{`).
+- **Consequences:** the format identity is ours and can evolve without renaming; readers must keep accepting both extensions.
+
+## D-014 — `.baccan` becomes a self-contained archive by default (M21)
+
+- **Status:** Accepted (2026-11-20). Supersedes the "text by default" part of D-013.
+- **Context:** D-013 shipped `.baccan` as JSON text and planned a ZIP container later. The product owner dislikes the way FL Studio leaves a project's audio outside the project file by default, and wants wide codec support on input. A project should be one file that can be moved, backed up and opened elsewhere.
+- **Decision:**
+  - `.baccan` is a ZIP archive: `project.json` (the existing format) plus every audio source of the project (original bytes, stored uncompressed when already compressed, zip64-safe). Save and Save As always write it. The loader detects the variant by magic bytes (`PK\x03\x04` archive, `{` text), so text `.baccan` and legacy `.baccan.json` files still open.
+  - Audio is extracted on open to a content-addressed cache, never into the user's folders. Recordings of a container project are written to a per-project working directory and embedded at save time, so takes are never stored twice. Autosave stays light: it writes the text form that references the working/cache files.
+  - FFmpeg is a required dependency of the audio layer (decode everything, encode FLAC / Ogg / Opus / MP3 / AAC where the linked FFmpeg has the encoder); `-DBACCAN_WITH_FFMPEG=OFF` gives a minimal build with only the built-in decoders.
+- **Consequences:** projects are no longer plain text in git (`unzip -p song.baccan project.json` still extracts the JSON; MCP/CLI keep working on the live model). Third-party sample libraries (Kontakt, …) are outside the project and cannot be embedded.

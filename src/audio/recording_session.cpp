@@ -1,4 +1,5 @@
 #include "audio/recording_session.hpp"
+#include "core/asset_cache.hpp"
 
 #include "core/wav_io.hpp"
 
@@ -138,6 +139,15 @@ std::size_t stop_recording_and_commit(AudioEngine& engine, core::CommandBus& bus
 std::filesystem::path recordings_directory(const std::filesystem::path& project_file,
                                            const std::filesystem::path& config_dir) {
     if (!project_file.empty() && project_file.has_parent_path()) {
+        // Container projects (`.baccan`, D-014): takes go to a per-project working directory in the
+        // cache and are embedded when the project is saved, so they are never stored twice next to
+        // the project. Legacy `.baccan.json` projects keep "<name> Recordings" beside the file.
+        std::string ext = project_file.extension().string();
+        std::ranges::transform(ext, ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".baccan") {
+            return core::project_work_dir(project_file) / "Recordings";
+        }
         std::string stem = project_file.stem().string();
         if (stem.ends_with(".baccan")) {
             stem.resize(stem.size() - 7);

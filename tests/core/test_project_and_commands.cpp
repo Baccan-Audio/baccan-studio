@@ -1,4 +1,5 @@
 #include "core/audio_stretch.hpp"
+#include "core/audio_codecs.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_io.hpp"
 #include "core/project_model.hpp"
@@ -276,7 +277,8 @@ TEST_CASE("M16: MP3, FLAC and Ogg Vorbis samples decode to stereo buffers", "[au
     CHECK(is_supported_audio_file("a.Mp3"));
     CHECK(is_supported_audio_file("a.flac"));
     CHECK(is_supported_audio_file("a.ogg"));
-    CHECK_FALSE(is_supported_audio_file("a.aiff"));
+    CHECK_FALSE(is_supported_audio_file("a.xyz"));
+    CHECK(is_supported_audio_file("a.aiff") == baccan::core::ffmpeg_available()); // M21: via FFmpeg
 
     struct Case {
         const char* file;

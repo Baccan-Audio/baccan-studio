@@ -22,7 +22,11 @@ std::shared_ptr<AudioClipBuffer> load_audio_file(const std::filesystem::path& pa
 
 /// Writes stereo floating-point samples (`[-1.0, 1.0]`) to a 16-bit PCM stereo RIFF/WAVE file
 /// (SPEC PS-6, D-008).
+/// Sample format of exported WAV files (M20 Export dialog).
+enum class WavBitDepth { Pcm16, Pcm24, Float32 };
+
 bool write_wav_file(const std::filesystem::path& path, const float* left, const float* right,
-                    std::size_t frame_count, std::uint32_t sample_rate = 48000);
+                    std::size_t frame_count, std::uint32_t sample_rate = 48000,
+                    WavBitDepth depth = WavBitDepth::Pcm16);
 
 } // namespace baccan::core

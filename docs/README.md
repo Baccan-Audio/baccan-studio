@@ -9,7 +9,10 @@
 | [PLUGIN_HOSTING.md](PLUGIN_HOSTING.md) | CLAP, VST3, yabridge, scanner, X11 GUIs, out-of-process sandbox |
 | [AI_LAYER.md](AI_LAYER.md) | Two-layer AI architecture, MCP server, Resources and Tools |
 | [EXTENSION_SDK.md](EXTENSION_SDK.md) | C ABI for third-party extensions |
-| [PROJECT_FORMAT.md](PROJECT_FORMAT.md) | `.baccan.json` file format |
+| [PROJECT_FORMAT.md](PROJECT_FORMAT.md) | `.baccan` project file format (JSON text, `format` marker, legacy `.baccan.json`) |
+| [USER_GUIDE.md](USER_GUIDE.md) | **User guide**: projects, plugins, recording, export, MCP, shortcuts |
+| [FEATURE_AUDIT.md](FEATURE_AUDIT.md) | Verified gaps after M20 (MIDI, audio editing, mixer, plugins, workflow) and the suggested next milestones |
+| [PACKAGING.md](PACKAGING.md) | Install from source, AppImage, Flatpak, desktop integration, optional yabridge step |
 | [RECORDING.md](RECORDING.md) | Multi-input recording: inputs, per-track input / arm / monitoring, count-in, punch |
 | [SETTINGS.md](SETTINGS.md) | Settings window: audio/MIDI backend, plugins + Wine/yabridge, MCP transports (HTTP), UI, library |
 | [FLP_IMPORT.md](FLP_IMPORT.md) | FL Studio `.flp` import: mapping, limits, file-format notes |

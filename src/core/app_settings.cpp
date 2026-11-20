@@ -124,6 +124,10 @@ void sanitize(AppSettings& s) {
         (a.requested_sample_rate < 8000U || a.requested_sample_rate > 384000U)) {
         a.requested_sample_rate = 0;
     }
+    s.autosave_interval_s = std::clamp(s.autosave_interval_s, 15U, 3600U);
+    if (s.recent_projects.size() > AppSettings::kMaxRecentProjects) {
+        s.recent_projects.resize(AppSettings::kMaxRecentProjects);
+    }
     if (s.mcp.http_port < 1024U) {
         s.mcp.http_port = McpSettings{}.http_port;
     }
@@ -145,6 +149,11 @@ std::string to_json(const AppSettings& settings) {
         {"panels", panels},
         {"flp_sample_dirs", settings.flp_sample_dirs},
         {"browser_dirs", settings.browser_dirs},
+        {"recent_projects", settings.recent_projects},
+        {"last_project_dir", settings.last_project_dir},
+        {"last_export_dir", settings.last_export_dir},
+        {"autosave_enabled", settings.autosave_enabled},
+        {"autosave_interval_s", settings.autosave_interval_s},
         {"audio",
          {
              {"backend", settings.audio.backend},
@@ -198,6 +207,11 @@ AppSettings settings_from_json(std::string_view text) {
     read_if(doc, "idle_power_saving", settings.idle_power_saving);
     read_strings(doc, "flp_sample_dirs", settings.flp_sample_dirs);
     read_strings(doc, "browser_dirs", settings.browser_dirs);
+    read_strings(doc, "recent_projects", settings.recent_projects);
+    read_if(doc, "last_project_dir", settings.last_project_dir);
+    read_if(doc, "last_export_dir", settings.last_export_dir);
+    read_if(doc, "autosave_enabled", settings.autosave_enabled);
+    read_if(doc, "autosave_interval_s", settings.autosave_interval_s);
 
     const json& audio = section(doc, "audio");
     read_if(audio, "backend", settings.audio.backend);

@@ -9,7 +9,10 @@
 #include "core/paths.hpp"
 #include "core/project_io.hpp"
 #include "core/project_model.hpp"
+#include "core/asset_cache.hpp"
 #include "core/video_driver.hpp"
+#include "ui/project_workflow.hpp"
+#include "ui/window_title.hpp"
 #include "extensions/extension_manager.hpp"
 #include "plugins/plugin_event_loop.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -192,8 +195,9 @@ struct AppShell::Impl {
     AppOptions options;
     std::filesystem::path config_dir;
     std::filesystem::path settings_path;
-    std::filesystem::path active_project_path;
-    std::filesystem::path active_wav_path;
+    std::filesystem::path active_wav_path; ///< headless --export-wav target
+    std::unique_ptr<ProjectWorkflow> workflow; ///< M20: New/Open/Save, recents, autosave
+    std::string last_window_title;
     std::string ini_path; // must outlive the ImGui context (io.IniFilename)
     core::AppSettings settings;
     audio::AudioEngine audio_engine;
@@ -224,6 +228,7 @@ struct AppShell::Impl {
     bool quit_requested = false;
     bool reset_layout_requested = false;
     bool show_about = false;
+    bool show_shortcuts = false;
     bool show_imgui_demo = false;
     bool settings_dirty = false;
     std::string status_banner;
@@ -237,9 +242,6 @@ struct AppShell::Impl {
     void init_imgui();
     void shutdown();
 
-    void save_project_to_disk(const std::filesystem::path& path);
-    void load_project_from_disk(const std::filesystem::path& path);
-    void export_wav_to_disk(const std::filesystem::path& path);
 
     // ---- Settings (Edit → Settings…) -----------------------------------------------------------
     [[nodiscard]] audio::AudioEngine::BackendConfig backend_config() const;
@@ -276,6 +278,8 @@ struct AppShell::Impl {
     void draw_frame();
     void draw_main_menu();
     void draw_about_popup();
+    void draw_shortcuts_popup();
+    void open_user_guide();
     ImGuiID draw_dockspace();
     void build_default_layout(ImGuiID dockspace_id);
     void render();
@@ -288,6 +292,8 @@ struct AppShell::Impl {
 // ---------------------------------------------------------------------------------------------
 
 bool AppShell::Impl::init_sdl() const {
+    // Lets Wayland compositors / desktops match the window with the installed .desktop file.
+    SDL_SetHint(SDL_HINT_APP_ID, "io.github.Baccan_Audio.BaccanStudio");
     const std::string driver{core::choose_video_driver(
         settings.video_driver, env_or_empty("BACCAN_VIDEO_DRIVER"), is_wayland_session())};
     if (!driver.empty()) {
@@ -420,35 +426,6 @@ void AppShell::Impl::shutdown() {
         window = nullptr;
     }
     SDL_Quit();
-}
-
-void AppShell::Impl::save_project_to_disk(const std::filesystem::path& path) {
-    core::ProjectModel snapshot = command_bus.model();
-    audio_engine.graph().capture_plugin_states(snapshot);
-    std::string err;
-    if (core::save_project_file(snapshot, path, &err)) {
-        status_banner = "Saved: " + path.filename().string();
-    } else {
-        status_banner = "Save error: " + err;
-    }
-}
-
-void AppShell::Impl::load_project_from_disk(const std::filesystem::path& path) {
-    std::string err;
-    if (auto loaded = core::load_project_file(path, &err); loaded.has_value()) {
-        command_bus.reset_model(std::move(*loaded));
-        status_banner = "Loaded: " + path.filename().string();
-    } else {
-        status_banner = "Load error: " + err;
-    }
-}
-
-void AppShell::Impl::export_wav_to_disk(const std::filesystem::path& path) {
-    if (audio::AudioEngine::render_offline_to_wav(command_bus.model(), path)) {
-        status_banner = "Exported WAV: " + path.filename().string();
-    } else {
-        status_banner = "WAV export failed";
-    }
 }
 
 audio::AudioEngine::BackendConfig AppShell::Impl::backend_config() const {
@@ -883,29 +860,7 @@ void AppShell::Impl::draw_main_menu() {
     if (!ImGui::BeginMainMenuBar()) {
         return;
     }
-    if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("New Demo Song (First Playable)")) {
-            command_bus.reset_model(core::make_first_playable_demo_project());
-            status_banner = "Loaded First Playable Demo Song";
-        }
-        if (ImGui::MenuItem("Open Project (.baccan.json)", "Ctrl+O")) {
-            load_project_from_disk(active_project_path);
-        }
-        if (ImGui::MenuItem("Import FL Studio Project (.flp)...")) {
-            open_flp_dialog();
-        }
-        if (ImGui::MenuItem("Save Project (.baccan.json)", "Ctrl+S")) {
-            save_project_to_disk(active_project_path);
-        }
-        if (ImGui::MenuItem("Export WAV...", "Ctrl+E")) {
-            export_wav_to_disk(active_wav_path);
-        }
-        ImGui::Separator();
-        if (ImGui::MenuItem("Quit", "Ctrl+Q")) {
-            quit_requested = true;
-        }
-        ImGui::EndMenu();
-    }
+    workflow->draw_file_menu([this] { open_flp_dialog(); });
     if (ImGui::BeginMenu("Edit")) {
         char undo_lbl[128] = "Undo";
         if (command_bus.can_undo()) {
@@ -955,6 +910,13 @@ void AppShell::Impl::draw_main_menu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
+        if (ImGui::MenuItem("User Guide", "F1")) {
+            open_user_guide();
+        }
+        if (ImGui::MenuItem("Keyboard Shortcuts")) {
+            show_shortcuts = true;
+        }
+        ImGui::Separator();
         if (ImGui::MenuItem("About Baccan Studio")) {
             show_about = true;
         }
@@ -978,6 +940,90 @@ void AppShell::Impl::draw_main_menu() {
     ImGui::SameLine(ImGui::GetWindowWidth() - w - ImGui::GetStyle().ItemSpacing.x);
     ImGui::TextDisabled("%s", info);
     ImGui::EndMainMenuBar();
+}
+
+void AppShell::Impl::open_user_guide() {
+    // Packaged builds ship the docs next to the binary; development builds fall back to the
+    // source tree, then to the online copy.
+    std::vector<std::filesystem::path> candidates;
+    if (const char* env = std::getenv("BACCAN_DOCS_DIR"); env != nullptr && *env != '\0') {
+        candidates.emplace_back(std::filesystem::path(env) / "USER_GUIDE.md");
+    }
+    if (const char* base = SDL_GetBasePath(); base != nullptr) {
+        const std::filesystem::path b(base);
+        candidates.push_back(b / "../share/doc/baccan-studio/USER_GUIDE.md");
+        candidates.push_back(b / "docs/USER_GUIDE.md");
+        candidates.push_back(b / "../../docs/USER_GUIDE.md");
+        candidates.push_back(b / "../../../docs/USER_GUIDE.md");
+    }
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(c, ec)) {
+            const std::string url = "file://" + std::filesystem::weakly_canonical(c, ec).string();
+            if (SDL_OpenURL(url.c_str())) {
+                return;
+            }
+        }
+    }
+    if (!SDL_OpenURL("https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/USER_GUIDE.md")) {
+        status_banner = std::string("Cannot open the user guide: ") + SDL_GetError();
+    }
+}
+
+void AppShell::Impl::draw_shortcuts_popup() {
+    if (show_shortcuts) {
+        ImGui::OpenPopup("Keyboard Shortcuts");
+        show_shortcuts = false;
+    }
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
+    if (!ImGui::BeginPopupModal("Keyboard Shortcuts", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    struct Row {
+        const char* keys;
+        const char* what;
+    };
+    static constexpr Row kGlobal[] = {
+        {"Ctrl+N / Ctrl+O", "New / Open project"},
+        {"Ctrl+S / Ctrl+Shift+S", "Save / Save As"},
+        {"Ctrl+E", "Export audio (WAV, FLAC, Ogg, Opus, MP3, AAC)"},
+        {"Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z)", "Undo / Redo"},
+        {"Ctrl+L", "Toggle loop"},
+        {"Ctrl+M", "Add marker at the playhead"},
+        {"Ctrl+Left / Ctrl+Right", "Jump to previous / next marker"},
+        {"Ctrl+,", "Settings"},
+        {"F1", "User guide"},
+        {"Ctrl+Q", "Quit"},
+    };
+    static constexpr Row kEditing[] = {
+        {"Space", "Play / pause"},
+        {"Delete / Backspace", "Delete the selected clips or notes"},
+        {"Z S X D C V G B H N J M", "Play notes (lower row, as a piano)"},
+        {"Q 2 W 3 E R 5 T 6 Y 7 U I", "Play notes (upper row, one octave higher)"},
+        {"[  or  -  /  ]  or  =", "Octave down / up"},
+    };
+    const auto table = [](const char* id, const Row* rows, std::size_t n) {
+        if (ImGui::BeginTable(id, 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit)) {
+            for (std::size_t i = 0; i < n; ++i) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", rows[i].keys);
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextUnformatted(rows[i].what);
+            }
+            ImGui::EndTable();
+        }
+    };
+    ImGui::SeparatorText("Application");
+    table("##sc_global", kGlobal, std::size(kGlobal));
+    ImGui::SeparatorText("Editing and playing");
+    table("##sc_edit", kEditing, std::size(kEditing));
+    ImGui::Spacing();
+    if (ImGui::Button("Close", ImVec2(ImGui::GetFontSize() * 6.0F, 0.0F))) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void AppShell::Impl::draw_about_popup() {
@@ -1009,8 +1055,11 @@ void AppShell::Impl::draw_frame() {
     (void)audio_engine.poll_async_loads(command_bus.model()); // M15 async plugin loading
     (void)plugins::PluginEventLoop::instance().poll_once();
 
+    if (ImGui::Shortcut(ImGuiKey_F1, ImGuiInputFlags_RouteGlobal)) {
+        open_user_guide();
+    }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Q, ImGuiInputFlags_RouteGlobal)) {
-        quit_requested = true;
+        workflow->request_quit();
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal)) {
         command_bus.undo();
@@ -1019,14 +1068,19 @@ void AppShell::Impl::draw_frame() {
         ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal)) {
         command_bus.redo();
     }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) {
-        save_project_to_disk(active_project_path);
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) {
+        workflow->save_as();
+    } else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) {
+        workflow->save();
+    }
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_N, ImGuiInputFlags_RouteGlobal)) {
+        workflow->request_new();
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_O, ImGuiInputFlags_RouteGlobal)) {
-        load_project_from_disk(active_project_path);
+        workflow->request_open_dialog();
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_E, ImGuiInputFlags_RouteGlobal)) {
-        export_wav_to_disk(active_wav_path);
+        workflow->request_export();
     }
     // Loop & markers (M14)
     if (timeline != nullptr) {
@@ -1050,6 +1104,8 @@ void AppShell::Impl::draw_frame() {
     poll_engine_events();
 
     draw_main_menu();
+    workflow->draw_modals();
+    draw_shortcuts_popup();
     const ImGuiID dockspace_id = draw_dockspace();
     panels.draw_all(dockspace_id);
 
@@ -1127,8 +1183,9 @@ int AppShell::run() {
                      s.config_dir.string().c_str());
     }
     s.settings_path = s.config_dir / "settings.json";
-    s.active_project_path = s.options.project_path.empty() ? (s.config_dir / "project.baccan.json")
-                                                           : s.options.project_path;
+    if (s.options.max_frames == 0 && !s.options.mcp_stdio) {
+        (void)core::collect_cache_garbage(); // extracted project audio / working dirs unused for 30 days
+    }
     s.active_wav_path = s.options.export_wav_path.empty() ? (s.config_dir / "export.wav")
                                                           : s.options.export_wav_path;
     s.ini_path = (s.config_dir / "imgui.ini").string();
@@ -1137,16 +1194,25 @@ int AppShell::run() {
 
     s.command_bus.set_change_listener(
         [&s](const core::ProjectModel& proj) { s.audio_engine.sync_from_project(proj); });
+    s.workflow = std::make_unique<ProjectWorkflow>(ProjectWorkflow::Deps{
+        s.command_bus, s.audio_engine, s.settings, s.config_dir, s.status_banner,
+        s.settings_dirty, nullptr});
 
     if (!s.options.project_path.empty()) {
         std::string err;
         if (auto loaded = core::load_project_file(s.options.project_path, &err);
             loaded.has_value()) {
             s.command_bus.reset_model(std::move(*loaded));
+            s.workflow->adopt_loaded_project(s.options.project_path);
         } else {
             std::fprintf(stderr, "baccan: failed to load project '%s': %s\n",
                          s.options.project_path.string().c_str(), err.c_str());
-            return 1;
+            if (!s.options.project_path_from_launcher) {
+                return 1;
+            }
+            // Double-clicked a broken file: open the application with a message, not nothing.
+            s.status_banner = "Cannot open " + s.options.project_path.filename().string() + ": " + err;
+            s.audio_engine.sync_from_project(s.command_bus.model());
         }
     } else if (s.options.import_flp_path.empty()) {
         s.audio_engine.sync_from_project(s.command_bus.model());
@@ -1181,13 +1247,17 @@ int AppShell::run() {
     }
 
     if (!s.options.export_wav_path.empty()) {
-        if (!audio::AudioEngine::render_offline_to_wav(s.command_bus.model(),
-                                                       s.options.export_wav_path)) {
-            std::fprintf(stderr, "baccan: failed to export WAV '%s'\n",
+        // The format follows the extension (.wav .flac .ogg .opus .mp3 .m4a).
+        audio::AudioEngine::ExportOptions export_opts;
+        export_opts.format = core::audio_export_format_for_path(s.options.export_wav_path)
+                                 .value_or(core::AudioExportFormat::Wav16);
+        if (!audio::AudioEngine::render_to_wav(s.command_bus.model(), s.options.export_wav_path,
+                                               export_opts)) {
+            std::fprintf(stderr, "baccan: failed to export audio '%s'\n",
                          s.options.export_wav_path.string().c_str());
             return 1;
         }
-        std::printf("Exported WAV to %s\n", s.options.export_wav_path.string().c_str());
+        std::printf("Exported audio to %s\n", s.options.export_wav_path.string().c_str());
         if (s.options.max_frames == 0) {
             return 0;
         }
@@ -1225,7 +1295,7 @@ int AppShell::run() {
     auto transport = std::make_unique<TransportBar>(s.audio_engine, s.command_bus);
     s.transport_bar = transport.get();
     const auto recordings_dir = [&s]() {
-        return audio::recordings_directory(s.active_project_path, s.config_dir);
+        return audio::recordings_directory(s.workflow->path(), s.config_dir);
     };
     s.transport_bar->set_recording_context(&s.recording_session, recordings_dir);
     s.mcp_server.set_recording_context(&s.recording_session, recordings_dir);
@@ -1250,6 +1320,11 @@ int AppShell::run() {
     if (!s.init_sdl() || !s.init_window()) {
         s.shutdown();
         return 1;
+    }
+    s.workflow->set_window(s.window);
+    if (s.options.project_path.empty() && s.options.import_flp_path.empty() &&
+        s.options.max_frames == 0) {
+        s.workflow->check_recovery();
     }
     s.init_imgui();
     s.apply_interface_settings();
@@ -1286,6 +1361,31 @@ int AppShell::run() {
         }
         s.last_frame_start = std::chrono::steady_clock::now();
         s.plugin_windows.poll_x11_events();
+        if (s.plugin_windows.open_window_count() > 0) {
+            // Editors of devices that a project change (New/Open/Recover, track removal, plugin
+            // swap) has retired must not outlive them.
+            s.plugin_windows.close_orphans([&s](const audio::AudioDevice* dev) {
+                const auto owns = [dev](const audio::ChannelStrip* strip) {
+                    if (strip == nullptr) {
+                        return false;
+                    }
+                    if (strip->instrument() == dev) {
+                        return true;
+                    }
+                    for (std::size_t i = 0; i < audio::ChannelStrip::kMaxInserts; ++i) {
+                        if (strip->insert(i) == dev) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (owns(s.audio_engine.graph().master_strip())) {
+                    return true;
+                }
+                return std::ranges::any_of(s.audio_engine.graph().strips(),
+                                           [&](const auto& strip) { return owns(strip.get()); });
+            });
+        }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type != SDL_EVENT_USER) {
@@ -1295,12 +1395,14 @@ int AppShell::run() {
                 continue;
             }
             ImGui_ImplSDL3_ProcessEvent(&event);
-            if (event.type == SDL_EVENT_QUIT) {
-                s.quit_requested = true;
-            }
-            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                event.window.windowID == SDL_GetWindowID(s.window)) {
-                s.quit_requested = true;
+            if (event.type == SDL_EVENT_QUIT ||
+                (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                 event.window.windowID == SDL_GetWindowID(s.window))) {
+                if (s.options.max_frames > 0) {
+                    s.quit_requested = true; // headless/scripted runs never prompt
+                } else {
+                    s.workflow->request_quit(); // may open the unsaved-changes prompt
+                }
             }
             if (event.type == SDL_EVENT_KEY_DOWN) {
                 s.handle_key_event(event.key, true);
@@ -1309,6 +1411,16 @@ int AppShell::run() {
             }
         }
         (void)s.mcp_server.pump_main_thread_requests();
+        s.workflow->poll(s.audio_engine.transport().is_playing() ||
+                         s.audio_engine.is_capturing_audio());
+        if (const std::string title = s.workflow->window_title(kAppName);
+            title != s.last_window_title) {
+            s.last_window_title = title;
+            set_window_title(s.window, title);
+        }
+        if (s.workflow->quit_confirmed()) {
+            s.quit_requested = true;
+        }
         if ((SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) != 0) {
             SDL_Delay(10);
             continue;
@@ -1341,6 +1453,7 @@ int AppShell::run() {
         std::printf("frames=%d seconds=%.2f avg_fps=%.1f\n", frames, seconds,
                     static_cast<double>(frames) / seconds);
     }
+    s.workflow->shutdown(); // clean exit: no crash-recovery autosave to offer next time
     s.shutdown();
     return 0;
 }

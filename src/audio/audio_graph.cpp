@@ -1029,6 +1029,9 @@ void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, d
 
 void AudioGraph::retire_device(std::unique_ptr<AudioDevice> dev) {
     if (dev != nullptr) {
+        // Main thread: an open plugin editor must let go of the view before the device is retired
+        // (the UI closes the now-orphaned editor window on its next frame).
+        dev->detach_gui();
         GarbageItem item;
         item.ptr = static_cast<void*>(dev.release());
         item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };

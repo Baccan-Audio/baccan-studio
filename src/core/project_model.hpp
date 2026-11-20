@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <filesystem>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -220,6 +221,10 @@ struct ProjectModel {
     std::vector<TrackModel> tracks;
     MasterModel master;
     std::vector<MarkerModel> markers; ///< Sorted by beat (M14)
+
+    /// Folder the project was loaded from: relative `audio_path`s resolve against it when a
+    /// container is saved (M21). Not serialized and ignored by `operator==`.
+    std::filesystem::path source_dir;
 
     std::uint32_t next_track_id = 1;
     std::uint32_t next_clip_id = 1;

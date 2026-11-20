@@ -50,6 +50,9 @@ set_target_properties(baccan_test_crash PROPERTIES
 add_executable(baccan_tests
     core/test_app_settings.cpp
     core/test_video_driver.cpp
+    core/test_project_session.cpp
+    core/test_audio_codecs.cpp
+    core/test_project_container.cpp
     core/test_spsc_queue.cpp
     core/test_project_and_commands.cpp
     core/test_flp_import.cpp

@@ -1,0 +1,45 @@
+name: Release
+
+# Builds the AppImage when a version tag is pushed (or on demand) and attaches it to the GitHub
+# release. Not exercised yet: the first real run may need adjustments (see docs/PACKAGING.md).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    name: AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake curl file \
+            libjack-jackd2-dev libasound2-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev \
+            libgl1-mesa-dev libvulkan-dev libwayland-dev libxkbcommon-dev libdecor-0-dev \
+            libdbus-1-dev libpipewire-0.3-dev
+
+      - name: Build the AppImage
+        run: packaging/appimage/build-appimage.sh "$PWD/dist"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*.AppImage
+
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.AppImage
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

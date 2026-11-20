@@ -165,6 +165,11 @@ TEST_CASE("M17: recording session commits one WAV + clip per armed track, with p
 
     CHECK(baccan::audio::recordings_directory("/music/Song.baccan.json", "/cfg") ==
           fs::path("/music/Song Recordings"));
+    // Container projects record into a per-project working directory (embedded at save time).
+    const auto work = baccan::audio::recordings_directory("/music/Song.baccan", "/cfg");
+    CHECK(work.filename() == "Recordings");
+    CHECK(work.string().find("/work/") != std::string::npos);
+    CHECK(work != baccan::audio::recordings_directory("/music/Other.baccan", "/cfg"));
     CHECK(baccan::audio::recordings_directory("", "/cfg") == fs::path("/cfg/recordings"));
 }
 

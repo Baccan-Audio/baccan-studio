@@ -7,6 +7,35 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.4.0-alpha.1] - 2026-11-20
+
+### Added (M21 — containers & codecs)
+
+- **`.baccan` is now a self-contained container** (D-014): a ZIP archive with `project.json` and the audio of every clip (original bytes, streamed, zip64-capable), so one file holds the whole project. Text projects (`.baccan.json` and the M20 text `.baccan`) still open; the variant is detected from the first bytes. Opening extracts the audio into a content-addressed cache (`~/.cache/baccan-studio/assets`, garbage-collected after 30 days); recordings of container projects go to a per-project working directory and are embedded at save time; autosave stays light (text form).
+- **FFmpeg audio layer:** import of AAC / M4A, ALAC, Opus, WMA, AIFF, WavPack, APE, AC-3 and the audio track of MP4 / MKV / WebM files (the format is probed from the content), used by the Browser, drag and drop, FLP import and MCP; **export** to FLAC, Ogg Vorbis, Opus, MP3 and AAC (bit-rate slider, sample-rate limits handled by resampling, formats greyed out when the encoder is missing) next to WAV 16 / 24 / 32-bit float. `--export-wav=FILE` picks the format from the extension. `-DBACCAN_WITH_FFMPEG=OFF` builds without FFmpeg.
+- `File → Export Audio…` replaces *Export WAV…*; `AudioEngine::render_to_wav` takes an `AudioExportFormat`.
+
+## [0.3.0] - 2026-11-20
+
+First publishable release: milestones M14–M20 (loop and markers, performance, FLP import, multi-source recording, direct ALSA, native Wayland, project workflow, packaging). Known limits: the CI has not run yet, the Flatpak manifest is untested, and the native file dialogs of Save As / Export were not driven automatically.
+
+### Added (M20 — release readiness)
+
+- **Project workflow:** File → New (empty song with one instrument track), New Demo Song, Open…, Open Recent, Save, Save As… with native file dialogs; the window title shows the project name and `*` for unsaved changes; New / Open / Quit ask *Save / Don't save / Cancel*; `baccan-studio song.baccan.json` opens a project.
+- **Crash recovery:** autosave every 2 minutes while the project has unsaved changes (not while playing or recording); the next start offers *Recover / Discard / Ask later*. Settings → Interface → Autosave.
+- **Export WAV dialog:** whole project or loop region, 44.1 / 48 / 88.2 / 96 kHz, 16-bit, 24-bit or 32-bit float (`AudioEngine::render_to_wav`).
+- **Help menu:** User Guide (F1), Keyboard Shortcuts, About.
+- **Documentation:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/PACKAGING.md](docs/PACKAGING.md).
+- **Packaging:** `cmake --install` rules, `.desktop` file, icon, MIME type `application/x-baccan-project`, AppStream metadata; `packaging/appimage/build-appimage.sh` (AppImage built and smoke-tested); experimental Flatpak manifest (never built); tag-triggered release workflow and packaging lint in CI (not run yet).
+- **Optional yabridge installer** (`packaging/yabridge/install_yabridge.sh`): builds a pinned yabridge commit from source with backup/restore and no `sudo`, needed with Wine ≥ 9.22 until a release after 5.1.1 (decision D-011).
+
+### Changed
+
+- **Own project file type `.baccan`** (decision D-013): projects are saved as `*.baccan` (still readable JSON text, now with `"format": "baccan-project"`). `.bsp` was rejected because it is the extension of Quake/Half-Life maps. Old `*.baccan.json` projects open as before; *Save* on one opens *Save As…* with the new name and leaves the old file untouched. The demo project is now `assets/demo/first_playable_demo.baccan`; the MIME type covers both globs.
+- Plugin editor windows of a device that is retired (project change, track removal, plugin swap) are closed instead of keeping a dangling pointer; the window title is also written as `_NET_WM_NAME` on X11 so project names such as "città" update correctly.
+- The window reports the application ID `io.github.Baccan_Audio.BaccanStudio` (Wayland `app_id`).
+- Version string has no `-` suffix when `BACCAN_VERSION_SUFFIX` is empty (final releases).
+
 ## [0.3.0-alpha.8] - 2026-11-20
 
 ### Added

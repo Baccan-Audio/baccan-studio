@@ -39,12 +39,13 @@ Baccan Studio is a native Linux Digital Audio Workstation that combines the best
 
 ## Project status
 
-🚧 **Pre-alpha.** No usable build yet. The first goal is the **First Playable** build: write a short song with the built-in synth on the Timeline. See the [**ROADMAP**](ROADMAP.md).
+🚧 **Alpha (`v0.3.0` in preparation).** Baccan Studio is a working DAW: write songs with the built-in synth and effects, host CLAP/VST3 and Windows plugins, record, automate, import FL Studio projects and drive everything over MCP. Start with the [**User guide**](docs/USER_GUIDE.md); the plan is in the [**ROADMAP**](ROADMAP.md).
 
 ## Documentation
 
 | Document | Content |
 |----------|---------|
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | **User guide**: projects, plugins, recording, export, MCP |
 | [SPEC.md](SPEC.md) | Technical specification v0.1 (canonical) |
 | [ROADMAP.md](ROADMAP.md) | Milestones, checklists and acceptance criteria up to v0.1.0-alpha |
 | [CHANGELOG.md](CHANGELOG.md) | Change history |

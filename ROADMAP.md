@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-20 · **Current milestone:** **M20 — Release readiness** (`v0.3.0`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20)
+**Last updated:** 2026-11-20 · **Current milestone:** **M22 — Everyday editing** (`v0.4.0-alpha.2`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
 
 ## Legend
 
@@ -71,7 +71,9 @@ flowchart LR
 | M17 — Multi-source recording (microphones, per-track inputs) | `v0.3.0-alpha.6` | 🟢 done |
 | M18 — Direct ALSA backend | `v0.3.0-alpha.7` | 🟢 done |
 | M19 — Native Wayland | `v0.3.0-alpha.8` | 🟢 done |
-| M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | 🟡 next |
+| M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | 🟢 done (CI unverified) |
+| M21 — Containers & codecs: `.baccan` archive with embedded audio, wide audio input, more export formats | `v0.4.0-alpha.1` | 🟢 done |
+| M22 — Everyday editing: clip split/copy/trim/fades, tracks, quantize, MIDI input & recording, user presets | `v0.4.0-alpha.2` | 🟡 next |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -407,6 +409,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [x] FLP import: playlist time markers → Baccan markers (when present)
 
 ### Acceptance — M14
+
 - [x] Unit tests for marker/loop commands, undo/redo, persistence round-trip; clean build + green tests; docs updated
 
 ## M15 — Performance (`v0.3.0-alpha.4`)
@@ -417,6 +420,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [x] Engine telemetry (CPU, xruns, UI fps) visible in the transport bar (already present)
 
 ### Acceptance — M15
+
 - [x] Loading Nexus (yabridge): `plugin_load` 1230 ms → 4 ms, worst UI round-trip during load 4 ms, 0 xruns
 - [x] Idle CPU −56 % with power saving; tests for async loading (install, superseded result, sync default)
 
@@ -428,6 +432,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [x] Playlist track names / disabled tracks (pattern colours: not applicable, clips use track colours)
 
 ### Acceptance — M16
+
 - [x] Unit tests (automation lanes, decoders, WSOLA pitch/duration, FL rate inference, playlist tracks); 41-file FLP corpus imports cleanly
 
 ## M17 — Multi-source recording (`v0.3.0-alpha.6`)
@@ -439,6 +444,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [x] MCP/CLI: `track_arm`, `track_set_input`, `transport_record` / `baccan_ctl.py arm|input|record`
 
 ### Acceptance — M17
+
 - [x] Tests: simultaneous multi-input capture (0 RT allocations), count-in, monitoring, session commit with punch; verified with a real microphone through PipeWire
 
 ## M18 — Direct ALSA backend (`v0.3.0-alpha.7`)
@@ -447,6 +453,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [x] Backend selection in Settings → Audio (`auto` / `jack` / `alsa`), playback/capture device lists, rate, period size and period count; persisted in `settings.json`
 
 ### Acceptance — M18
+
 - [x] Direct ALSA backend runs callbacks on `default` with 0 RT allocations; device enumeration and settings round-trip tested; clean build + green tests
 
 ## M19 — Native Wayland (`v0.3.0-alpha.8`)
@@ -457,19 +464,64 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 
 ## M20 — Release readiness (`v0.3.0`)
 
-- [ ] Project workflow: New (empty template / demo), Open… / Save / Save As… dialogs, recent projects, unsaved-changes prompt, autosave & crash recovery, Export WAV… dialog (range, sample rate, bit depth)
-- [ ] Window title with project name and modified flag; Help menu: user guide, shortcuts, about
-- [ ] Packaging: AppImage and Flatpak (bundling the built-in plugins and the worker), `.desktop` file, icon, MIME type for `.baccan.json`
-- [ ] Optional installer step **Windows plugin support (yabridge)**: build a pinned yabridge commit from source (needed with Wine ≥ 9.22 under XWayland until a release after 5.1.1 ships; see D-011 and [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md#wine-10--yabridge-511-mouse-offset-xwayland)), with backup/restore, dependency check (`meson`, `wine64-tools`, `libwine-dev`), no implicit `sudo`
-- [ ] User documentation (getting started, recording, plugins/yabridge, FLP import, MCP/AI)
-- [ ] CI builds + tests (issue #12); release notes; tag `v0.3.0`
+- [x] Project workflow: New (empty template / demo), Open… / Save / Save As… dialogs, recent projects, unsaved-changes prompt, autosave & crash recovery, Export WAV… dialog (range, sample rate, bit depth) — `ProjectWorkflow` (`src/ui/project_workflow.*`), `core/project_session.*`; verified in the real app (modified flag, autosave → `kill -9` → recovery prompt → Recover, Cancel / Don't save on quit, Save, Open Recent, Export dialog). The native file dialogs (SDL3 portal) were not driven automatically
+- [x] Window title with project name and modified flag; Help menu: user guide (F1), shortcuts, about
+- [x] Packaging: AppImage (built and smoke-tested: starts, renders, bundles the worker), `.desktop` file, icon, MIME type for `.baccan.json`, AppStream metadata, `cmake --install` rules — see [docs/PACKAGING.md](docs/PACKAGING.md)
+- [-] Flatpak: experimental manifest written but never built (no `flatpak-builder` on the dev machine; Flathub needs vendored dependencies). Moved to the backlog
+- [x] Optional installer step **Windows plugin support (yabridge)** (`packaging/yabridge/install_yabridge.sh`, tested end to end against a temporary target; Settings → Plugins shows the command): build a pinned yabridge commit from source (needed with Wine ≥ 9.22 under XWayland until a release after 5.1.1 ships; see D-011 and [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md#wine-10--yabridge-511-mouse-offset-xwayland)), with backup/restore, dependency check (`meson`, `wine64-tools`, `libwine-dev`), no implicit `sudo`
+- [x] User documentation (getting started, recording, plugins/yabridge, FLP import, MCP/AI) — [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- [~] CI builds + tests (issue #12): the workflow exists (plus packaging lint and a tag-triggered AppImage release workflow) but its runs are blocked by exhausted Actions minutes, so it is unverified. Release notes: CHANGELOG. **Tag `v0.3.0` created** on the `release/0.3.0` branch (final version string, from commit 847bc5b)
+
+---
+
+## M21 — Containers & codecs (`v0.4.0-alpha.1`)
+
+Why: projects must be self-contained (everything in one file, unlike FL Studio's default), and audio
+input must cover the formats people actually have. See D-014 in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+### Codecs
+
+- [x] FFmpeg linked as a normal dependency (`libavformat` / `libavcodec` / `libswresample`, CMake option `BACCAN_WITH_FFMPEG`, ON by default; code builds on FFmpeg 6.1 and 8.x using only the `ch_layout` API)
+- [x] Decoding: built-in decoders (WAV, MP3, FLAC, Ogg) first, FFmpeg for everything else (AAC/M4A, ALAC, Opus, WMA, AIFF, WavPack, APE, AC-3, audio tracks of MP4/MKV/WebM, …) and as fallback when a built-in decoder fails; format chosen by probing the file, extension list only for the Browser and `is_supported_audio_file`
+- [x] Export: WAV (16/24/32f) plus FLAC, Ogg Vorbis, Opus, MP3 and AAC when the linked FFmpeg has the encoder (greyed out otherwise; sample-rate limits handled)
+- [x] Recording takes, Browser, FLP sample resolution and MCP/CLI use the same codec layer
+
+### Container
+
+- [x] `.baccan` = ZIP archive: `project.json` (the existing format) plus the audio of every clip (original bytes, stored uncompressed when already compressed, zip64-safe); this is the default of Save / Save As
+- [x] The loader detects the format by magic bytes (`PK\x03\x04` archive, `{` text): text `.baccan` and legacy `.baccan.json` files keep loading; atomic writes
+- [x] Recordings of a container project go to a per-project working directory and are embedded at save time (never stored twice); recovery after a crash can see them
+- [x] Opening extracts to a content-addressed cache (`~/.cache/baccan-studio/assets/`) with garbage collection; autosave stays light (references cache/working files, never zips the audio)
+- [x] Round-trip test: recorded WAV, MP3 and a RAM-only clip survive Save → delete the originals → Open
+- [x] Docs: PROJECT_FORMAT, USER_GUIDE, PACKAGING (FFmpeg bundled in the AppImage, CI packages); third-party sample libraries (Kontakt, …) cannot be embedded
+
+### Acceptance — M21
+
+- [x] Clean build on release/debug/asan and with `-DBACCAN_WITH_FFMPEG=OFF`, green tests (110 / 109 without FFmpeg), docs updated, CHANGELOG entry
+
+## M22 — Everyday editing (`v0.4.0-alpha.2`)
+
+Every new `CommandBus` command gets an MCP tool and a `baccan_ctl.py` command (AI-control pillar, and the deterministic test path).
+
+- [ ] Clips: split, copy / cut / paste, duplicate, rename, left-edge trim (updates `source_offset_beats` with `playback_rate`), audio clip gain and fade in/out (applied identically in live playback and offline export; new fields default so old projects load unchanged); splitting a MIDI clip truncates notes crossing the cut
+- [ ] Tracks: reorder, duplicate, colour; remove the demo "+ Audio Clip" button
+- [ ] Piano roll: quantize (grid, strength) for the selection
+- [ ] MIDI input: pitch bend, mod wheel (CC1) and sustain (CC64) through RT-safe engine commands, implemented by the built-in synth, passed to CLAP plugins as MIDI events (VST3 needs `IMidiMapping`: documented gap unless done)
+- [ ] MIDI recording into a clip on armed Instrument tracks (RT timestamps through an SPSC queue; reuses count-in and punch)
+- [ ] User presets (save / load / delete) for every plugin, built-in and third-party, listed with the factory presets
+
+### Acceptance — M22
+
+- [ ] Unit tests per command (undo/redo, persistence, MCP), clean build on all presets, docs updated
 
 ---
 
 ## Post-0.2 backlog
 
 - [x] **FL Studio project import** (`.flp`, FL 12 → 26): File → Import, `--import-flp`, MCP `project_import_flp`, CLI `import-flp` — see [docs/FLP_IMPORT.md](docs/FLP_IMPORT.md)
+- [x] Own project file type **`.baccan`** (JSON text with a `"format": "baccan-project"` marker; legacy `.baccan.json` still opens, Save migrates through Save As) — D-013
 - [ ] AUR package, distro packaging
+- [ ] Flatpak (manifest in `packaging/flatpak/`, untested) and Flathub submission
 
 ---
 

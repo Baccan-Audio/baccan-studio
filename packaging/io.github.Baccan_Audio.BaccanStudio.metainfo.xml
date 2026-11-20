@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.Baccan_Audio.BaccanStudio</id>
+  <name>Baccan Studio</name>
+  <summary>Open-source digital audio workstation for Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.baccan_audio"><name>Baccan Audio</name></developer>
+  <description>
+    <p>
+      Baccan Studio is a digital audio workstation designed for Linux: a timeline with a piano
+      roll and mixer, built-in synth and effects, CLAP and VST3 hosting (including Windows plugins
+      through yabridge), audio and MIDI recording, automation, FL Studio project import and an
+      embedded MCP server so an AI assistant can drive the whole session.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.Baccan_Audio.BaccanStudio.desktop</launchable>
+  <provides>
+    <binary>baccan-studio</binary>
+    <mediatype>application/x-baccan-project</mediatype>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Midi</category>
+    <category>Sequencer</category>
+    <category>Music</category>
+  </categories>
+  <url type="homepage">https://github.com/Baccan-Audio/baccan-studio</url>
+  <url type="bugtracker">https://github.com/Baccan-Audio/baccan-studio/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.3.0" date="2026-11-20"/>
+  </releases>
+</component>

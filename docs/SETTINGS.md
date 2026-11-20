@@ -23,6 +23,8 @@ transport it arrived on).
 | **Interface** | Video driver and renderer (Auto/Vulkan/OpenGL) + Vulkan GPU (next start), VSync, power saving when idle, UI scale (or follow display), reset layout | Immediately (driver/renderer: next start) |
 | **Library** | Browser sample folders, FL Studio import sample folders | Immediately |
 
+The **Interface** page also holds the crash-recovery **Autosave** switch and interval (`autosave_enabled`, `autosave_interval_s`). `settings.json` additionally remembers `recent_projects`, `last_project_dir` and `last_export_dir`.
+
 ## Audio backend notes
 
 - **Backend** (`audio.backend` = `auto` | `jack` | `alsa`, M18): `auto` tries **JACK / PipeWire**

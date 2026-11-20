@@ -5,6 +5,7 @@
 #include "ui/renderer.hpp"
 #include "ui/theme.hpp"
 
+#include <SDL3/SDL.h>
 #include <imgui.h>
 
 #include <algorithm>
@@ -12,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <vector>
 #include <string_view>
 #include <utility>
 
@@ -799,11 +802,47 @@ void SettingsWindow::draw_wine() {
         ImGui::SameLine();
         ImGui::TextDisabled("Running yabridgectl...");
     }
-    const std::scoped_lock lock(yabridge_mutex_);
-    if (!yabridge_log_.empty() && ImGui::TreeNode("yabridgectl output")) {
-        ImGui::TextUnformatted(yabridge_log_.c_str());
+    {
+        const std::scoped_lock lock(yabridge_mutex_);
+        if (!yabridge_log_.empty() && ImGui::TreeNode("yabridgectl output")) {
+            ImGui::TextUnformatted(yabridge_log_.c_str());
+            ImGui::TreePop();
+        }
+    }
+    if (ImGui::TreeNode("Mouse clicks in the wrong place? (Wine 10 + yabridge 5.1.1)")) {
+        ImGui::TextWrapped(
+            "With Wine 9.22 or newer and yabridge 5.1.1, Windows plugin editors can register the "
+            "mouse at the wrong position on XWayland. The fix is in yabridge's main branch but "
+            "not in a release yet. The helper below builds a pinned yabridge commit from source "
+            "(it asks before replacing anything and keeps a backup, never uses sudo). Run it in a "
+            "terminal, then restart Baccan Studio.");
+        const std::string cmd = yabridge_installer_command();
+        ImGui::TextDisabled("%s", cmd.c_str());
+        if (ImGui::SmallButton("Copy command")) {
+            ImGui::SetClipboardText(cmd.c_str());
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Details: docs/PLUGIN_HOSTING.md");
         ImGui::TreePop();
     }
+}
+
+std::string SettingsWindow::yabridge_installer_command() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    if (const char* base = SDL_GetBasePath(); base != nullptr) {
+        const fs::path b(base);
+        candidates.push_back(b / "../share/baccan-studio/yabridge/install_yabridge.sh");
+        candidates.push_back(b / "../../packaging/yabridge/install_yabridge.sh");
+        candidates.push_back(b / "../../../packaging/yabridge/install_yabridge.sh");
+    }
+    for (const fs::path& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(c, ec)) {
+            return "bash \"" + fs::weakly_canonical(c, ec).string() + "\"";
+        }
+    }
+    return "bash packaging/yabridge/install_yabridge.sh   (from the Baccan Studio source tree)";
 }
 
 // ---- MCP -----------------------------------------------------------------------------------------
@@ -986,6 +1025,22 @@ void SettingsWindow::draw_interface() {
     if (ImGui::Button("Reset panel layout")) {
         host_.reset_layout();
     }
+
+    ImGui::SeparatorText("Autosave");
+    if (ImGui::Checkbox("Crash-recovery autosave", &s.autosave_enabled)) {
+        host_.mark_dirty();
+    }
+    help_marker("While the project has unsaved changes, a copy is written to "
+                "<config folder>/autosave (not while playing or recording). After a crash the "
+                "next start offers to recover it; a clean exit removes it.");
+    ImGui::BeginDisabled(!s.autosave_enabled);
+    int interval = static_cast<int>(s.autosave_interval_s);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0F);
+    if (ImGui::SliderInt("Interval (seconds)", &interval, 15, 600)) {
+        s.autosave_interval_s = static_cast<std::uint32_t>(interval);
+        host_.mark_dirty();
+    }
+    ImGui::EndDisabled();
 }
 
 // ---- Library -------------------------------------------------------------------------------------
