@@ -238,16 +238,14 @@ std::string post(const std::string& path, const std::string& body,
            "\r\n\r\n" + body;
 }
 
-std::uint16_t test_port() {
-    return static_cast<std::uint16_t>(20000 + (::getpid() % 20000));
-}
 
 } // namespace
 
 TEST_CASE("MCP HTTP transport: Streamable HTTP POST /mcp, loopback checks", "[mcp][http][m12]") {
     Fixture f;
-    const std::uint16_t port = test_port();
-    REQUIRE(f.mcp.start_http_server(port));
+    REQUIRE(f.mcp.start_http_server(0)); // ephemeral port: no clashes between parallel tests
+    const std::uint16_t port = f.mcp.http_port();
+    REQUIRE(port != 0U);
     CHECK(f.mcp.is_http_running());
 
     const std::string init = http_exchange(
@@ -284,8 +282,8 @@ TEST_CASE("MCP HTTP transport: Streamable HTTP POST /mcp, loopback checks", "[mc
 
 TEST_CASE("MCP HTTP transport: legacy SSE endpoint + /messages", "[mcp][http][m12]") {
     Fixture f;
-    const std::uint16_t port = static_cast<std::uint16_t>(test_port() + 1);
-    REQUIRE(f.mcp.start_http_server(port));
+    REQUIRE(f.mcp.start_http_server(0));
+    const std::uint16_t port = f.mcp.http_port();
 
     const int sse = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};

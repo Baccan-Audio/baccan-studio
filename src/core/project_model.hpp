@@ -90,6 +90,10 @@ struct ClipModel {
     std::string audio_path; ///< Relative or absolute WAV path (SPEC PS-3)
     /// Audio clips only: position inside the source file (in beats) that plays at `start_beat`.
     double source_offset_beats = 0.0;
+    /// Audio clips (M16): source seconds played per timeline second (1 = original speed).
+    double playback_rate = 1.0;
+    /// true: time-stretch (keep pitch, `audio_buffer` pre-rendered); false: varispeed/transpose.
+    bool preserve_pitch = true;
     std::shared_ptr<const AudioClipBuffer> audio_buffer;
 
     bool operator==(const ClipModel& other) const noexcept;
@@ -157,6 +161,15 @@ struct AutomationLane {
     return (pan + 1.0F) * 0.5F;
 }
 
+/// Recording input of an Audio track (M17): engine inputs are numbered 0..7 (`in_1`..`in_8`).
+struct TrackInputModel {
+    int first_channel = 0;  ///< 0-based engine input
+    bool stereo = true;     ///< stereo pair (first, first+1) or mono (duplicated L/R)
+    bool monitor = false;   ///< hear the input through the track (FX, fader, sends)
+
+    bool operator==(const TrackInputModel&) const = default;
+};
+
 /// Source (`Instrument`, `Audio`) or `Aux` track in the project (SPEC §6.1, RO-1..RO-4).
 struct TrackModel {
     static constexpr std::size_t kMaxInserts = 4;
@@ -166,6 +179,7 @@ struct TrackModel {
     std::string name = "Track";
     std::uint32_t color_rgba = 0xD49B3DFF;
     bool armed = false;
+    TrackInputModel input; ///< Audio tracks only (M17)
     StripModel strip;
     std::optional<DeviceInstanceModel> instrument;
     std::array<std::optional<DeviceInstanceModel>, kMaxInserts> inserts{};

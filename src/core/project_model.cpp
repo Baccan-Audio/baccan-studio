@@ -22,6 +22,8 @@ bool ClipModel::operator==(const ClipModel& other) const noexcept {
         !doubles_close(start_beat, other.start_beat) ||
         !doubles_close(length_beats, other.length_beats) || audio_path != other.audio_path ||
         !doubles_close(source_offset_beats, other.source_offset_beats) ||
+        !doubles_close(playback_rate, other.playback_rate) ||
+        preserve_pitch != other.preserve_pitch ||
         notes.size() != other.notes.size()) {
         return false;
     }
@@ -183,6 +185,7 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
             a.color_rgba != b.color_rgba || !floats_close(a.strip.gain_db, b.strip.gain_db) ||
             !floats_close(a.strip.pan, b.strip.pan) || a.strip.mute != b.strip.mute ||
             a.strip.solo != b.strip.solo || a.instrument.has_value() != b.instrument.has_value() ||
+            !(a.input == b.input) || a.armed != b.armed ||
             a.sends.size() != b.sends.size() || a.clips.size() != b.clips.size() ||
             a.automation_lanes.size() != b.automation_lanes.size()) {
             return false;

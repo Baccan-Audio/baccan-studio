@@ -24,10 +24,12 @@ project). The startup `--import-flp` option resets the model instead (no history
 | Tempo, time signature, title | Transport BPM / time signature, project title |
 | Channel (generator plugin) | Instrument track with `baccan.synth` preset chosen by keywords in the channel/plugin/mixer-insert name (bass → *Reese Sub Bass*, brass/horn → *80s Synth Brass*, spiccato/pluck → *Pluck Arp*, strings → *PWM Hollow Strings*, keys/bell → *Crystal Bell Keys*, pad/choir → *Warm Analog Pad*, lead/synth → *Wide SuperSaw Lead*, 8bit/chip → square-wave patch) |
 | FPC / drum plugins | `baccan.drums` (GM note layout kept) |
-| Sampler channel, WAV found, ≤ 3 distinct keys | Audio track, one clip per note (the real sample) |
+| Sampler channel, sample found, ≤ 24 distinct keys | Audio track, one clip per note (the real sample), transposed by varispeed relative to the Sampler root note |
 | Sampler channel otherwise | `baccan.drums` on the GM pad matching the name (kick 36, snare 38, clap 39, hat 42/46, crash 49, ride 51, tom 45) or a synth |
 | Pattern placed in the playlist | One MIDI clip per channel per playlist item (respects item start offset / length) |
-| Audio clip channel in the playlist | Audio clip; start offset (ms) → `source_offset_beats` |
+| Audio clip channel in the playlist | Audio clip; start offset (ms) → `source_offset_beats`; clips FL stretched to the project tempo get `playback_rate` (from the item's ms window) — time-stretched (WSOLA) or resampled per the channel's stretch mode |
+| Automation clips (channel / insert volume & pan) | Automation Lanes (`gain_db` / `pan`) on the target tracks, one point set per clip instance |
+| Playlist tracks | Disabled tracks' items are skipped; a generic channel name ("Pattern 3", sample file name) takes the playlist track name |
 | Channel volume / pan + mixer insert fader / pan | Strip gain (dB, 40·log10 approximation) and pan |
 | Mixer insert effects | Up to 4 inserts: reverb → `baccan.reverb`, delay → `baccan.delay`, chorus/flanger/phaser → `baccan.chorus`, EQ → `baccan.eq3`, compressor/limiter/maximus → `baccan.compressor`; master insert → master inserts |
 | Channel colour | Track colour |
@@ -37,11 +39,10 @@ If the playlist is empty, patterns are placed one after another.
 
 ## Not converted (reported)
 
-- Automation clips, layer channels, MIDI Out / Fruity Dance.
+- Automation of the master, the tempo and plugin / effect parameters; layer channels, MIDI Out / Fruity Dance.
 - Muted playlist items, channels not used in the playlist.
 - Effects without a Baccan equivalent (vocoders, Auto-Tune, Edison, …).
-- Non-WAV samples (MP3/OGG/FLAC); audio is not time-stretched to the project tempo and Sampler
-  notes are not pitch-shifted.
+- Samples in formats other than WAV / MP3 / FLAC / Ogg Vorbis; pattern colours (Baccan clips use the track colour).
 - Plugin presets/state: sounds are approximations.
 
 ## Samples
@@ -69,6 +70,13 @@ a folder of real `.flp` files to also parse a corpus).
   output (closes an insert), 204 insert name, 225 mixer params (12-byte records, id 0xC0 volume,
   0xC1 pan, insert = bits 6–12 of the channel word relative to the smallest one), 148 time-marker
   position (bits 24–27 = kind: 0 marker, 8 time signature, others action markers) + 205 its name.
+- Automation (M16): 234 = automation clip points (17-byte header, u32 count at 17, 24-byte points:
+  f64 delta-beats, f64 value 0..1, f32 tension, u32). 227 = remote controller link: u16@2 source
+  automation channel, u16@8 parameter (0x8000|n plugin param; mixer 0x1F00|id with 0xC0 volume,
+  0xC1 pan, 0x01 slot mix, 0x00 slot state; channel 0 volume, 1 pan; global 5 tempo), u16@10
+  destination (nibble 0 channel = low 12 bits, 2 mixer = insert in bits 6–11 / slot 0–5, 4 global).
+- 215 = sampler parameters (stretch mode i32 @108: 0 resample), 135 = root note,
+  238 / 239 = playlist track data (enabled flag @12) / name.
 - Playlist item size: 32 bytes (≤ FL 20), 60 (FL 21–24), 80 (FL 25), 88 (FL 26); detected from
   the `20480` pattern-base marker. Track = 499 − index (198 − index on FL 12). Pattern start
   offsets are int32 ticks, audio offsets float32 milliseconds.

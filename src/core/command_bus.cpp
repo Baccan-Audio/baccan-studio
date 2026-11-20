@@ -1,5 +1,7 @@
 #include "core/command_bus.hpp"
 
+#include "core/audio_stretch.hpp"
+
 #include <algorithm>
 #include <utility>
 
@@ -313,6 +315,23 @@ bool CommandBus::set_track_armed(std::uint32_t track_id, bool armed) {
     });
 }
 
+bool CommandBus::set_track_input(std::uint32_t track_id, int first_channel, bool stereo,
+                                 bool monitor) {
+    return execute("Set Track Input", [=](ProjectModel& proj) {
+        TrackModel* trk = proj.find_track(track_id);
+        if (trk == nullptr || trk->kind != TrackCategory::Audio) {
+            return false;
+        }
+        const TrackInputModel next{std::clamp(first_channel, 0, 7), stereo && first_channel < 7,
+                                   monitor};
+        if (trk->input == next) {
+            return false;
+        }
+        trk->input = next;
+        return true;
+    });
+}
+
 bool CommandBus::configure_send(std::uint32_t source_track_id, std::size_t send_index,
                                 std::uint32_t aux_track_id, float gain_db, bool pre_fader,
                                 bool enabled, bool coalesce) {
@@ -579,7 +598,8 @@ std::uint32_t CommandBus::create_audio_clip(std::uint32_t track_id, std::string 
                                             double start_beat, double length_beats,
                                             std::string audio_path,
                                             std::shared_ptr<const AudioClipBuffer> audio_buffer,
-                                            double source_offset_beats) {
+                                            double source_offset_beats, double playback_rate,
+                                            bool preserve_pitch) {
     std::uint32_t created_id = 0;
     const bool ok = execute("Create Audio Clip", [&](ProjectModel& proj) {
         TrackModel* trk = proj.find_track(track_id);
@@ -593,8 +613,10 @@ std::uint32_t CommandBus::create_audio_clip(std::uint32_t track_id, std::string 
         clip.start_beat = std::max(0.0, start_beat);
         clip.length_beats = std::max(0.25, length_beats);
         clip.audio_path = std::move(audio_path);
-        clip.audio_buffer = std::move(audio_buffer);
         clip.source_offset_beats = std::max(0.0, source_offset_beats);
+        clip.playback_rate = playback_rate;
+        clip.preserve_pitch = preserve_pitch;
+        prepare_clip_audio(clip, audio_buffer); // time-stretch rendering when needed (M16)
         created_id = clip.clip_id;
         trk->clips.push_back(std::move(clip));
         return true;

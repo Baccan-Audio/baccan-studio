@@ -28,6 +28,8 @@ public:
     /// Items for the View menu: visibility and detach toggles.
     void draw_view_menu_items();
 
+    /// False on video drivers without ImGui platform viewports (native Wayland).
+    [[nodiscard]] static bool supports_os_windows();
     void set_detached(const std::string& panel_id, bool detached);
     [[nodiscard]] bool is_detached(const std::string& panel_id) const;
 

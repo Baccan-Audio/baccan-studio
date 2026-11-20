@@ -49,6 +49,9 @@ flowchart TB
 | `clip_create_midi` | `track_id`, `start_beat`, `length_beats`, `notes_array` | Note positions are relative to the clip start |
 | `clip_create_audio` | `track_id`, `audio_path`, `start_beat`, `length_beats`, `source_offset_beats` | WAV on an Audio track; `length_beats` defaults to file length at the current tempo |
 | `clip_delete` | `track_id`, `clip_id` | |
+| `track_arm` | `track_id`, `armed` | Record arm (Audio tracks) |
+| `track_set_input` | `track_id`, `first_input` (1–8), `stereo`, `monitor` | See [RECORDING.md](RECORDING.md) |
+| `transport_record` | `action` (`start`/`stop`), `count_in`, `punch` | Records every armed Audio track; on stop each take → WAV + clip |
 | `transport_set_loop` | `enabled`, `start_beat`, `end_beat` | Loop region (omitted fields kept) |
 | `marker_add` | `beat`, `name`, `color` | Timeline section marker; markers are listed in `baccan://project/summary` |
 | `marker_update` | `marker_id`, `beat`, `name`, `color` | Move / rename / recolour |

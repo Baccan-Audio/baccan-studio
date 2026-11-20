@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-19 · **Current milestone:** **M16 — FL Studio import, part 2** (`v0.3.0-alpha.5`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20)
+**Last updated:** 2026-11-20 · **Current milestone:** **M20 — Release readiness** (`v0.3.0`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20)
 
 ## Legend
 
@@ -67,11 +67,11 @@ flowchart LR
 | M13 — Vulkan renderer (OpenGL fallback) | `v0.3.0-alpha.2` | 🟢 done |
 | M14 — Loop region & timeline markers | `v0.3.0-alpha.3` | 🟢 done |
 | M15 — Performance: async plugin loading & UI/RT optimizations | `v0.3.0-alpha.4` | 🟢 done |
-| M16 — FL Studio import, part 2 | `v0.3.0-alpha.5` | 🟡 in progress |
-| M17 — Multi-source recording (microphones, per-track inputs) | `v0.3.0-alpha.6` | ⚪ planned |
-| M18 — Direct ALSA backend | `v0.3.0-alpha.7` | ⚪ planned |
-| M19 — Native Wayland | `v0.3.0-alpha.8` | ⚪ planned |
-| M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | ⚪ planned |
+| M16 — FL Studio import, part 2 | `v0.3.0-alpha.5` | 🟢 done |
+| M17 — Multi-source recording (microphones, per-track inputs) | `v0.3.0-alpha.6` | 🟢 done |
+| M18 — Direct ALSA backend | `v0.3.0-alpha.7` | 🟢 done |
+| M19 — Native Wayland | `v0.3.0-alpha.8` | 🟢 done |
+| M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | 🟡 next |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -422,34 +422,45 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 
 ## M16 — FL Studio import, part 2 (`v0.3.0-alpha.5`)
 
-- [ ] Automation clips → Automation Lanes (volume, pan, plugin params where mappable)
-- [ ] MP3 / OGG / FLAC sample decoding (single-header decoders, no new system deps)
-- [ ] Audio clips time-stretched or resampled to the project tempo where FL did so; pitch for Sampler notes
-- [ ] Playlist track names/mute and pattern colours
+- [x] Automation clips → Automation Lanes (channel / insert volume and pan; master, tempo and plugin parameters reported)
+- [x] MP3 / OGG / FLAC sample decoding (dr_mp3, dr_flac, stb_vorbis — no new system deps), also for projects, Browser, Timeline and MCP
+- [x] Audio clips stretched to the project tempo as in FL (`playback_rate`, WSOLA time-stretch or varispeed); Sampler notes transposed
+- [x] Playlist track names / disabled tracks (pattern colours: not applicable, clips use track colours)
+
+### Acceptance — M16
+- [x] Unit tests (automation lanes, decoders, WSOLA pitch/duration, FL rate inference, playlist tracks); 41-file FLP corpus imports cleanly
 
 ## M17 — Multi-source recording (`v0.3.0-alpha.6`)
 
-- [ ] Multiple capture ports (all physical inputs, mono or stereo pairs) exposed by the engine
-- [ ] Per-track input selection (mono/stereo, which device/channels) on Audio tracks; input monitoring toggle
-- [ ] Record several armed tracks simultaneously, each from its own source; punch in/out with the loop region; count-in
-- [ ] Input level meters per armed track; recordings saved as WAV next to the project
-- [ ] MCP/CLI: arm/disarm, set track input, start/stop recording
+- [x] Multiple capture ports: 8 mono engine inputs `in_1..in_8`, mapped to any capture port in Settings → Audio
+- [x] Per-track input selection (mono / stereo pair) on Audio tracks; input monitoring through the track
+- [x] Record several armed tracks simultaneously, each from its own source; punch in/out with the loop region; count-in (engine-level, works from bar 1)
+- [x] Input level meters per armed track; recordings saved as WAV next to the project (`<project> Recordings/`)
+- [x] MCP/CLI: `track_arm`, `track_set_input`, `transport_record` / `baccan_ctl.py arm|input|record`
+
+### Acceptance — M17
+- [x] Tests: simultaneous multi-input capture (0 RT allocations), count-in, monitoring, session commit with punch; verified with a real microphone through PipeWire
 
 ## M18 — Direct ALSA backend (`v0.3.0-alpha.7`)
 
-- [ ] ALSA PCM playback/capture + ALSA sequencer MIDI when no JACK/PipeWire server is available
-- [ ] Backend selection in Settings → Audio (Auto / JACK-PipeWire / ALSA); device, rate and period selection
+- [x] ALSA PCM playback/capture (`src/audio/alsa_backend.*`, float/S32/S16, linked playback/capture) + ALSA sequencer MIDI input when no JACK/PipeWire server is available (or selected explicitly)
+- [x] Backend selection in Settings → Audio (`auto` / `jack` / `alsa`), playback/capture device lists, rate, period size and period count; persisted in `settings.json`
+
+### Acceptance — M18
+- [x] Direct ALSA backend runs callbacks on `default` with 0 RT allocations; device enumeration and settings round-trip tested; clean build + green tests
 
 ## M19 — Native Wayland (`v0.3.0-alpha.8`)
 
-- [ ] Run on native Wayland (`video_driver = wayland`) with detached panels; plugin editors keep working through XWayland windows
-- [ ] Document limitations; keep X11/XWayland the default until stable
+- [x] Run on native Wayland (`video_driver = wayland`, Vulkan + OpenGL verified); detached panels float inside the main window (ImGui SDL3 has no viewports on Wayland); plugin editors keep working through XWayland windows (verified with reFX Nexus via yabridge: open, click, close)
+- [x] Document limitations ([docs/UI_WINDOWING.md](docs/UI_WINDOWING.md)); X11/XWayland stays the default
+- [x] Plugin editors: `open_window_for_device` no longer falls back to `SDL_GetWindowID()` as an X11 parent under a Wayland video driver — plugin windows need a defined XWayland path (or refuse to open). Windows plugins (yabridge/Wine) embed X11 windows and cannot run natively on Wayland — see D-011
 
 ## M20 — Release readiness (`v0.3.0`)
 
 - [ ] Project workflow: New (empty template / demo), Open… / Save / Save As… dialogs, recent projects, unsaved-changes prompt, autosave & crash recovery, Export WAV… dialog (range, sample rate, bit depth)
 - [ ] Window title with project name and modified flag; Help menu: user guide, shortcuts, about
 - [ ] Packaging: AppImage and Flatpak (bundling the built-in plugins and the worker), `.desktop` file, icon, MIME type for `.baccan.json`
+- [ ] Optional installer step **Windows plugin support (yabridge)**: build a pinned yabridge commit from source (needed with Wine ≥ 9.22 under XWayland until a release after 5.1.1 ships; see D-011 and [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md#wine-10--yabridge-511-mouse-offset-xwayland)), with backup/restore, dependency check (`meson`, `wine64-tools`, `libwine-dev`), no implicit `sudo`
 - [ ] User documentation (getting started, recording, plugins/yabridge, FLP import, MCP/AI)
 - [ ] CI builds + tests (issue #12); release notes; tag `v0.3.0`
 

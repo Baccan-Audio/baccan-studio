@@ -31,11 +31,16 @@ struct PanelState {
 
 /// Audio backend preferences (JACK / PipeWire). 0 / empty = let the server decide.
 struct AudioSettings {
+    std::string backend = "auto";      ///< "auto" (JACK → ALSA), "jack", "alsa" (M18)
+    std::string alsa_playback = "default";
+    std::string alsa_capture;          ///< empty = no capture
+    std::uint32_t alsa_periods = 2;
     std::uint32_t requested_buffer_size = 0; ///< frames (64..4096), 0 = server default
     std::uint32_t requested_sample_rate = 0; ///< Hz, 0 = server default
     /// Explicit playback ports for master L/R (empty = first physical playback ports).
     std::vector<std::string> output_ports;
-    /// Explicit capture ports for in L/R (empty = first physical capture ports).
+    /// Explicit capture port per engine input in_1..in_8 (M17; entry i → input i+1, "" = none;
+    /// empty list = physical capture ports in order).
     std::vector<std::string> input_ports;
     bool auto_connect_inputs = true;
 

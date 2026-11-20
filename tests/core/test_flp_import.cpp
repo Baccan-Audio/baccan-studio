@@ -436,3 +436,162 @@ TEST_CASE("FLP import turns single-key Sampler channels with a found WAV into au
     CHECK(rep.audio_clips == 2U);
     fs::remove_all(dir);
 }
+
+TEST_CASE("M16: FL automation clips become Automation Lanes (channel volume, insert pan)",
+          "[flp][m16]") {
+    namespace flp = baccan::core::flp;
+    flp::Project p;
+    p.fl_version = "21.0.0";
+    p.fl_major = 21;
+    p.tempo = 120.0;
+    flp::Channel synth;
+    synth.iid = 0;
+    synth.type = flp::ChannelType::Generator;
+    synth.name = "Lead";
+    synth.plugin_internal = "3x Osc";
+    synth.mixer_insert = 2;
+    p.channels.push_back(synth);
+    flp::Channel vol;
+    vol.iid = 1;
+    vol.type = flp::ChannelType::Automation;
+    vol.name = "Lead - Channel volume";
+    vol.automation_points = {{0.0, 0.0}, {4.0, 0.78125}}; // silence → 0 dB over 4 beats
+    p.channels.push_back(vol);
+    flp::Channel pan = vol;
+    pan.iid = 2;
+    pan.name = "Insert 2 - Pan";
+    pan.automation_points = {{0.0, 0.0}, {2.0, 1.0}};       // hard left → hard right
+    p.channels.push_back(pan);
+    flp::Channel master = vol;
+    master.iid = 3;
+    master.name = "Master - Volume";
+    p.channels.push_back(master);
+    flp::Insert ins2;
+    ins2.index = 2;
+    p.inserts.push_back(ins2);
+
+    p.remotes.push_back({1, 0x0000, 0x0000});  // channel 0 volume
+    p.remotes.push_back({2, 0x1FC1, 0x2080});  // insert 2 pan  ((2 << 6) | 0x2000)
+    p.remotes.push_back({3, 0x1FC0, 0x2000});  // master volume (unsupported)
+
+    flp::Pattern pat;
+    pat.id = 1;
+    pat.notes.push_back({0, 0, 96, 60, 100, 64});
+    p.patterns.push_back(pat);
+    flp::PlaylistItem notes;
+    notes.length = 96 * 8;
+    notes.ref = 1;
+    p.playlist.push_back(notes);
+    for (const int iid : {1, 2, 3}) {
+        flp::PlaylistItem a;
+        a.is_pattern = false;
+        a.ref = iid;
+        a.position = 96 * 4;      // automation clip starts at beat 4
+        a.length = 96 * 8;
+        p.playlist.push_back(a);
+    }
+
+    baccan::core::FlpImportReport rep;
+    const auto model = baccan::core::convert_flp_project(p, "x.flp", {}, &rep);
+    REQUIRE(model.tracks.size() == 1U);
+    const auto& lanes = model.tracks[0].automation_lanes;
+    REQUIRE(lanes.size() == 2U);
+    const auto* gain = &lanes[0];
+    const auto* panl = &lanes[1];
+    if (gain->target_kind != baccan::core::AutomationTargetKind::StripGain) {
+        std::swap(gain, panl);
+    }
+    REQUIRE(gain->target_kind == baccan::core::AutomationTargetKind::StripGain);
+    REQUIRE(gain->points.size() >= 2U);
+    CHECK(gain->points.front().beat == Catch::Approx(4.0));
+    CHECK(gain->points.front().value == Catch::Approx(0.0F)); // -60 dB
+    CHECK(gain->points[1].beat == Catch::Approx(8.0));
+    CHECK(gain->points[1].value ==
+          Catch::Approx(baccan::core::gain_db_to_automation_norm(0.0F)).margin(1e-3));
+    REQUIRE(panl->target_kind == baccan::core::AutomationTargetKind::StripPan);
+    CHECK(panl->points.front().value == Catch::Approx(0.0F));  // hard left
+    CHECK(panl->points[1].value == Catch::Approx(1.0F));       // hard right at beat 6
+
+    bool master_warned = false;
+    for (const auto& w : rep.warnings) {
+        master_warned |= w.find("master automation") != std::string::npos;
+    }
+    CHECK(master_warned);
+}
+
+TEST_CASE("M16: FL audio clips stretched to the project tempo get a playback rate",
+          "[flp][m16]") {
+    namespace flp = baccan::core::flp;
+    const fs::path dir = fs::temp_directory_path() / "baccan_flp_rate_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    // 85 BPM one-bar loop: 4 beats = 2.8235 s
+    std::vector<float> l(static_cast<std::size_t>(48000 * 4 * 60 / 85), 0.1F);
+    REQUIRE(baccan::core::write_wav_file(dir / "hats_85.wav", l.data(), l.data(), l.size(), 48000));
+    flp::Project p;
+    p.fl_version = "26.1.6";
+    p.fl_major = 26;
+    p.tempo = 144.0;
+    flp::Channel ch;
+    ch.iid = 0;
+    ch.type = flp::ChannelType::AudioClip;
+    ch.name = "Hats";
+    ch.sample_path = "C:\\x\\hats_85.wav";
+    ch.stretch_mode = 5;
+    p.channels.push_back(ch);
+    flp::PlaylistItem whole; // no window: rate learned from the other item
+    whole.is_pattern = false;
+    whole.ref = 0;
+    whole.length = 96 * 4;
+    p.playlist.push_back(whole);
+    flp::PlaylistItem windowed = whole;
+    windowed.position = 96 * 4;
+    windowed.start_offset = 0.0;
+    windowed.end_offset = 2823.53;
+    p.playlist.push_back(windowed);
+
+    baccan::core::FlpImportReport rep;
+    const auto model = baccan::core::convert_flp_project(p, dir / "x.flp", {}, &rep);
+    REQUIRE(model.tracks.size() == 1U);
+    REQUIRE(model.tracks[0].clips.size() == 2U);
+    for (const auto& c : model.tracks[0].clips) {
+        CHECK(c.playback_rate == Catch::Approx(144.0 / 85.0).margin(0.002));
+        CHECK(c.preserve_pitch);
+        CHECK(c.length_beats == Catch::Approx(4.0));
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("M16: playlist track names replace generic channel names; disabled tracks skipped",
+          "[flp][m16]") {
+    namespace flp = baccan::core::flp;
+    flp::Project p;
+    p.fl_version = "20.8.0";
+    p.fl_major = 20;
+    flp::Channel ch;
+    ch.iid = 0;
+    ch.type = flp::ChannelType::Generator;
+    ch.name = "Pattern 3"; // generic
+    ch.plugin_internal = "3x Osc";
+    p.channels.push_back(ch);
+    flp::Pattern pat;
+    pat.id = 1;
+    pat.notes.push_back({0, 0, 96, 60, 100, 64});
+    p.patterns.push_back(pat);
+    p.playlist_tracks = {{"Lead Guitar", true}, {"Muted stuff", false}};
+    flp::PlaylistItem a;
+    a.ref = 1;
+    a.length = 384;
+    a.track = 0;
+    p.playlist.push_back(a);
+    flp::PlaylistItem b = a;
+    b.position = 384;
+    b.track = 1; // disabled playlist track
+    p.playlist.push_back(b);
+
+    baccan::core::FlpImportReport rep;
+    const auto model = baccan::core::convert_flp_project(p, "x.flp", {}, &rep);
+    REQUIRE(model.tracks.size() == 1U);
+    CHECK(model.tracks[0].name == "Lead Guitar");
+    CHECK(model.tracks[0].clips.size() == 1U); // item on the disabled track is skipped
+}

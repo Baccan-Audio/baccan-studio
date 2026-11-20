@@ -1,3 +1,4 @@
+#include "core/audio_stretch.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_io.hpp"
 #include "core/project_model.hpp"
@@ -256,4 +257,115 @@ TEST_CASE("M14 markers and loop survive save/load", "[markers][m14]") {
     CHECK(loaded->transport.loop_enabled);
     CHECK(loaded->transport.loop_end_beats == Catch::Approx(12.0));
     CHECK(loaded->next_marker_id > loaded->markers[1].marker_id);
+}
+
+namespace {
+std::filesystem::path test_data_dir() {
+#if defined(BACCAN_TEST_DATA_DIR)
+    return {BACCAN_TEST_DATA_DIR};
+#else
+    return std::filesystem::current_path() / "tests" / "data";
+#endif
+}
+} // namespace
+
+TEST_CASE("M16: MP3, FLAC and Ogg Vorbis samples decode to stereo buffers", "[audio_io][m16]") {
+    using baccan::core::is_supported_audio_file;
+    using baccan::core::load_audio_file;
+    CHECK(is_supported_audio_file("a.WAV"));
+    CHECK(is_supported_audio_file("a.Mp3"));
+    CHECK(is_supported_audio_file("a.flac"));
+    CHECK(is_supported_audio_file("a.ogg"));
+    CHECK_FALSE(is_supported_audio_file("a.aiff"));
+
+    struct Case {
+        const char* file;
+        std::uint32_t rate;
+    };
+    for (const Case c : {Case{"sine440.mp3", 44100}, Case{"sine440_mono.flac", 44100},
+                         Case{"sine440.ogg", 48000}}) {
+        INFO(c.file);
+        const auto buf = load_audio_file(test_data_dir() / c.file);
+        REQUIRE(buf != nullptr);
+        CHECK(buf->sample_rate == c.rate);
+        // 0.25 s (MP3 adds encoder padding)
+        CHECK(buf->frame_count() >= static_cast<std::size_t>(c.rate / 4) - 64U);
+        CHECK(buf->frame_count() <= static_cast<std::size_t>(c.rate / 4) + 2400U);
+        float peak = 0.0F;
+        for (std::size_t i = 0; i < buf->frame_count(); ++i) {
+            peak = std::max(peak, std::fabs(buf->samples_r[i]));
+        }
+        CHECK(peak > 0.05F); // mono FLAC is duplicated to the right channel
+        CHECK(peak <= 1.01F);
+    }
+    CHECK(load_audio_file(test_data_dir() / "missing.mp3") == nullptr);
+}
+
+namespace {
+double zero_crossing_hz(const std::vector<float>& x, std::uint32_t sr, std::size_t from,
+                        std::size_t to) {
+    std::size_t crossings = 0;
+    for (std::size_t i = from + 1; i < to && i < x.size(); ++i) {
+        if ((x[i - 1] < 0.0F) != (x[i] < 0.0F)) {
+            ++crossings;
+        }
+    }
+    return static_cast<double>(crossings) / 2.0 /
+           (static_cast<double>(to - from) / static_cast<double>(sr));
+}
+} // namespace
+
+TEST_CASE("M16: WSOLA time-stretch keeps the pitch and scales the duration", "[stretch][m16]") {
+    baccan::core::AudioClipBuffer in;
+    in.sample_rate = 48000;
+    in.samples_l.resize(48000);
+    for (std::size_t i = 0; i < in.samples_l.size(); ++i) {
+        in.samples_l[i] = 0.5F * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 440.0 *
+                                                              static_cast<double>(i) / 48000.0));
+    }
+    in.samples_r = in.samples_l;
+    for (const double rate : {0.5, 1.6, 2.0}) {
+        INFO("rate " << rate);
+        const auto out = baccan::core::time_stretch(in, rate);
+        CHECK(out->frame_count() == static_cast<std::size_t>(48000.0 / rate));
+        const std::size_t n = out->frame_count();
+        CHECK(zero_crossing_hz(out->samples_l, 48000, n / 4, 3 * n / 4) ==
+              Catch::Approx(440.0).margin(8.0));
+    }
+}
+
+TEST_CASE("M16: clip read parameters (time-stretch vs varispeed) and persistence",
+          "[stretch][m16]") {
+    baccan::core::ClipModel c;
+    c.kind = baccan::core::ClipKind::Audio;
+    c.source_offset_beats = 2.0;
+    c.playback_rate = 2.0;
+    c.preserve_pitch = true;
+    auto p = baccan::core::clip_read_params(c);
+    CHECK(p.read_rate == Catch::Approx(1.0));
+    CHECK(p.offset_beats_in_buffer == Catch::Approx(1.0)); // buffer is twice as short
+    c.preserve_pitch = false;
+    p = baccan::core::clip_read_params(c);
+    CHECK(p.read_rate == Catch::Approx(2.0));
+    CHECK(p.offset_beats_in_buffer == Catch::Approx(2.0));
+
+    baccan::core::CommandBus bus(baccan::core::make_first_playable_demo_project());
+    const auto tid = bus.create_track(baccan::core::TrackCategory::Audio, "Loops");
+    auto src = std::make_shared<baccan::core::AudioClipBuffer>();
+    src->sample_rate = 48000;
+    src->samples_l.assign(48000, 0.1F);
+    src->samples_r.assign(48000, 0.1F);
+    const auto cid = bus.create_audio_clip(tid, "loop", 0.0, 4.0, "/nonexistent/loop.wav", src,
+                                           0.0, 1.5, true);
+    const auto* clip = bus.model().find_clip(tid, cid);
+    REQUIRE(clip != nullptr);
+    REQUIRE(clip->audio_buffer != nullptr);
+    CHECK(clip->audio_buffer->frame_count() == 32000U); // pre-stretched (48000 / 1.5)
+    const auto loaded = baccan::core::project_from_json_string(
+        baccan::core::project_to_json_string(bus.model()), {});
+    REQUIRE(loaded.has_value());
+    const auto* lc = loaded->find_clip(tid, cid);
+    REQUIRE(lc != nullptr);
+    CHECK(lc->playback_rate == Catch::Approx(1.5));
+    CHECK(lc->preserve_pitch);
 }

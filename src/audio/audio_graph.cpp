@@ -1,5 +1,6 @@
 #include "audio/audio_graph.hpp"
 
+#include "core/audio_stretch.hpp"
 #include "core/base64.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -211,6 +212,17 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
     }
 
     // 4. Compile per-track timeline schedules (MIDI note events & RAM audio clips)
+    staged_monitors_.clear();
+    for (const core::TrackModel& tm : project.tracks) {
+        if (tm.kind == core::TrackCategory::Audio && tm.input.monitor) {
+            if (ChannelStrip* strip = find_strip(tm.track_id); strip != nullptr) {
+                staged_monitors_.push_back(
+                    {strip, static_cast<std::uint8_t>(std::clamp(tm.input.first_channel, 0, 7)),
+                     tm.input.stereo});
+            }
+        }
+    }
+
     staged_schedules_.clear();
     for (const core::TrackModel& tm : project.tracks) {
         if (tm.kind == core::TrackCategory::Aux || tm.clips.empty()) {
@@ -252,7 +264,8 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                        tm.kind == core::TrackCategory::Audio && clip.audio_buffer != nullptr) {
                 sched.audio_clips.push_back(
                     ScheduledAudioClip{clip_start, clip.length_beats, clip.audio_buffer,
-                                       std::max(0.0, clip.source_offset_beats)});
+                                       std::max(0.0, core::clip_read_params(clip).offset_beats_in_buffer),
+                                       core::clip_read_params(clip).read_rate});
             }
         }
 
@@ -367,6 +380,9 @@ bool AudioGraph::remove_track(std::uint32_t track_id) {
 
     std::erase_if(staged_schedules_,
                   [track_id](const TrackSchedule& sc) { return sc.track_id == track_id; });
+    std::erase_if(staged_monitors_, [track_id](const MonitorRoute& m) {
+        return m.strip != nullptr && m.strip->track_id() == track_id;
+    });
 
     GarbageItem item;
     item.ptr = static_cast<void*>(it->release());
@@ -554,6 +570,7 @@ GraphPlan* AudioGraph::compile_plan() {
     }
 
     plan->schedules = staged_schedules_;
+    plan->monitors = staged_monitors_;
     plan->automation_lanes = staged_automation_lanes_;
     plan->retire_on_activate = std::move(pending_retire_);
     pending_retire_.clear();
@@ -755,7 +772,8 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
                     continue;
                 }
                 const double src_pos =
-                    (b - ac.start_beat + ac.source_offset_beats) * sec_per_beat * clip_sr;
+                    ((b - ac.start_beat) * ac.read_rate + ac.source_offset_beats) * sec_per_beat *
+                    clip_sr;
                 if (src_pos < 0.0) {
                     continue;
                 }
@@ -814,6 +832,22 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
             }
             break;
         }
+    }
+}
+
+void AudioGraph::mix_monitor_inputs_rt(const float* const* inputs, std::uint32_t num_inputs,
+                                       std::uint32_t nframes) noexcept {
+    if (active_plan_ == nullptr || inputs == nullptr) {
+        return;
+    }
+    for (const MonitorRoute& m : active_plan_->monitors) {
+        if (m.strip == nullptr || m.first_input >= num_inputs || inputs[m.first_input] == nullptr) {
+            continue;
+        }
+        const float* l = inputs[m.first_input];
+        const std::uint32_t r_idx = m.stereo ? m.first_input + 1U : m.first_input;
+        const float* r = (r_idx < num_inputs && inputs[r_idx] != nullptr) ? inputs[r_idx] : l;
+        m.strip->accumulate_input(l, r, nframes, 1.0F);
     }
 }
 

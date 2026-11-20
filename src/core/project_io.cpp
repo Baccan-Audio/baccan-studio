@@ -1,5 +1,7 @@
 #include "core/project_io.hpp"
 
+#include "core/audio_stretch.hpp"
+
 #include "baccan/version.hpp"
 #include "core/wav_io.hpp"
 
@@ -182,6 +184,10 @@ json track_to_json(const TrackModel& trk) {
             if (clp.source_offset_beats != 0.0) {
                 cj["source_offset_beats"] = clp.source_offset_beats;
             }
+            if (clp.playback_rate != 1.0) {
+                cj["playback_rate"] = clp.playback_rate;
+                cj["preserve_pitch"] = clp.preserve_pitch;
+            }
         }
         clips_arr.push_back(std::move(cj));
     }
@@ -233,6 +239,11 @@ json track_to_json(const TrackModel& trk) {
     if (trk.armed) {
         out["armed"] = true;
     }
+    if (trk.kind == TrackCategory::Audio && !(trk.input == TrackInputModel{})) {
+        out["input"] = {{"first_channel", trk.input.first_channel},
+                        {"stereo", trk.input.stereo},
+                        {"monitor", trk.input.monitor}};
+    }
     return out;
 }
 
@@ -243,6 +254,12 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
     trk.name = j.value("name", std::string{"Track"});
     trk.color_rgba = hex_to_color(j.value("color", std::string{"#E0A030"}));
     trk.armed = j.value("armed", false);
+    if (j.contains("input") && j["input"].is_object()) {
+        const json& in = j["input"];
+        trk.input.first_channel = std::clamp(in.value("first_channel", 0), 0, 7);
+        trk.input.stereo = in.value("stereo", true);
+        trk.input.monitor = in.value("monitor", false);
+    }
     if (j.contains("strip")) {
         trk.strip = strip_from_json(j["strip"]);
     }
@@ -298,12 +315,14 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
             } else if (clp.kind == ClipKind::Audio) {
                 clp.audio_path = cj.value("audio_path", std::string{});
                 clp.source_offset_beats = std::max(0.0, cj.value("source_offset_beats", 0.0));
+                clp.playback_rate = cj.value("playback_rate", 1.0);
+                clp.preserve_pitch = cj.value("preserve_pitch", true);
                 if (!clp.audio_path.empty()) {
                     std::filesystem::path wav_p(clp.audio_path);
                     if (wav_p.is_relative() && !base_dir.empty()) {
                         wav_p = base_dir / wav_p;
                     }
-                    clp.audio_buffer = load_wav_file(wav_p);
+                    prepare_clip_audio(clp, load_audio_file(wav_p));
                 }
             }
             trk.clips.push_back(std::move(clp));

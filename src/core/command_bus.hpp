@@ -77,6 +77,8 @@ public:
     bool set_strip_mute(std::uint32_t track_id, bool mute);
     bool set_strip_solo(std::uint32_t track_id, bool solo);
     bool set_track_armed(std::uint32_t track_id, bool armed);
+    /// M17: recording input of an Audio track (engine input index, mono/stereo, monitoring).
+    bool set_track_input(std::uint32_t track_id, int first_channel, bool stereo, bool monitor);
 
     bool configure_send(std::uint32_t source_track_id, std::size_t send_index,
                         std::uint32_t aux_track_id, float gain_db, bool pre_fader, bool enabled,
@@ -109,7 +111,8 @@ public:
     std::uint32_t create_audio_clip(std::uint32_t track_id, std::string name, double start_beat,
                                     double length_beats, std::string audio_path,
                                     std::shared_ptr<const AudioClipBuffer> audio_buffer,
-                                    double source_offset_beats = 0.0);
+                                    double source_offset_beats = 0.0, double playback_rate = 1.0,
+                                    bool preserve_pitch = true);
     bool move_resize_clip(std::uint32_t track_id, std::uint32_t clip_id, double new_start_beat,
                           double new_length_beats, bool coalesce = false);
     bool delete_clip(std::uint32_t track_id, std::uint32_t clip_id);

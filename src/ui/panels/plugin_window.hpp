@@ -28,6 +28,9 @@ public:
     [[nodiscard]] std::size_t open_window_count() const noexcept { return windows_.size(); }
 
     // Called from AppShell's SDL event loop to handle close/resize of plugin GUI windows.
+    // Native-Wayland path: plugin editors live in X11 windows created on XWayland; their events
+    // (close, resize) are pumped here once per frame. No-op when no such window is open.
+    void poll_x11_events();
     bool handle_sdl_event(const SDL_Event& event);
 
 private:
@@ -36,6 +39,9 @@ private:
         SDL_Window*         sdl_window{nullptr};
         SDL_WindowID        window_id{0};
         unsigned long       x11_window_id{0};
+        bool                x_owned{false}; ///< window created by us on XWayland (no SDL window)
+        std::uint32_t       last_w{0};
+        std::uint32_t       last_h{0};
     };
 
     std::vector<HostedWindow> windows_;

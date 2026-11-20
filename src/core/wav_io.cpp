@@ -2,10 +2,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdlib>
+#include <string>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <vector>
+
+#include <dr_flac.h>
+#include <dr_mp3.h>
+#define STB_VORBIS_HEADER_ONLY
+#include <stb_vorbis.c>
 
 namespace baccan::core {
 
@@ -193,6 +201,84 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
     }
 
     return out.good();
+}
+
+namespace {
+
+std::string lower_extension(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return ext;
+}
+
+/// Builds a stereo buffer from interleaved samples with `channels` channels.
+template <typename Sample, typename ToFloat>
+std::shared_ptr<AudioClipBuffer> from_interleaved(const Sample* data, std::uint64_t frames,
+                                                  unsigned channels, unsigned sample_rate,
+                                                  ToFloat to_float) {
+    if (data == nullptr || frames == 0U || channels == 0U || sample_rate == 0U) {
+        return nullptr;
+    }
+    auto buf = std::make_shared<AudioClipBuffer>();
+    buf->sample_rate = sample_rate;
+    buf->samples_l.resize(static_cast<std::size_t>(frames));
+    buf->samples_r.resize(static_cast<std::size_t>(frames));
+    for (std::uint64_t f = 0; f < frames; ++f) {
+        const Sample* frame = data + f * channels;
+        buf->samples_l[f] = to_float(frame[0]);
+        buf->samples_r[f] = to_float(frame[channels > 1U ? 1U : 0U]);
+    }
+    return buf;
+}
+
+} // namespace
+
+bool is_supported_audio_file(const std::filesystem::path& path) {
+    const std::string ext = lower_extension(path);
+    return ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".ogg" || ext == ".oga";
+}
+
+std::shared_ptr<AudioClipBuffer> load_audio_file(const std::filesystem::path& path) {
+    const std::string ext = lower_extension(path);
+    const std::string file = path.string();
+    const auto identity = [](float v) { return v; };
+    if (ext == ".wav") {
+        return load_wav_file(path);
+    }
+    if (ext == ".mp3") {
+        drmp3_config cfg{};
+        drmp3_uint64 frames = 0;
+        float* pcm = drmp3_open_file_and_read_pcm_frames_f32(file.c_str(), &cfg, &frames, nullptr);
+        auto buf = from_interleaved(pcm, frames, cfg.channels, cfg.sampleRate, identity);
+        drmp3_free(pcm, nullptr);
+        return buf;
+    }
+    if (ext == ".flac") {
+        unsigned channels = 0;
+        unsigned rate = 0;
+        drflac_uint64 frames = 0;
+        float* pcm =
+            drflac_open_file_and_read_pcm_frames_f32(file.c_str(), &channels, &rate, &frames, nullptr);
+        auto buf = from_interleaved(pcm, frames, channels, rate, identity);
+        drflac_free(pcm, nullptr);
+        return buf;
+    }
+    if (ext == ".ogg" || ext == ".oga") {
+        int channels = 0;
+        int rate = 0;
+        short* pcm = nullptr;
+        const int frames = stb_vorbis_decode_filename(file.c_str(), &channels, &rate, &pcm);
+        auto buf = frames > 0 ? from_interleaved(pcm, static_cast<std::uint64_t>(frames),
+                                                 static_cast<unsigned>(channels),
+                                                 static_cast<unsigned>(rate),
+                                                 [](short v) { return static_cast<float>(v) / 32768.0F; })
+                              : nullptr;
+        std::free(pcm);
+        return buf;
+    }
+    return nullptr;
 }
 
 } // namespace baccan::core

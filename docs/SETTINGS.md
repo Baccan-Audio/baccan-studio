@@ -15,7 +15,7 @@ transport it arrived on).
 
 | Section | Settings | Applied |
 |---------|----------|---------|
-| **Audio** | Backend status (JACK / PipeWire / simulated clock), sample rate, buffer, latency, CPU, xruns; requested buffer size and sample rate; master out L/R and input L/R ports (automatic = first physical ports) | *Apply & restart audio engine* (≈ 100 ms, project kept) |
+| **Audio** | Backend status (JACK / PipeWire / simulated clock), sample rate, buffer, latency, CPU, xruns; requested buffer size and sample rate; master out L/R and the 8 recording inputs in_1…in_8 (automatic = physical ports in order) | *Apply & restart audio engine* (≈ 100 ms, project kept) |
 | **MIDI** | Connect all MIDI sources automatically, or pick devices; live status | Immediately; hot-plugged devices are reconnected automatically |
 | **Plugins** | Default + custom CLAP/VST3 folders, out-of-process scan, background rescan with progress/cancel, crashed/failed list | Rescan |
 | **Plugins → Windows plugins** | Wine prefix detection, plugin folders found, yabridge status, *Add to yabridge & sync* | On demand |
@@ -25,9 +25,11 @@ transport it arrived on).
 
 ## Audio backend notes
 
-- Baccan talks to **JACK** (`libjack`). On PipeWire systems this works through the PipeWire JACK
-  bridge (`pipewire-jack`, run with `pw-jack` or with the system-wide libjack replacement). When
-  no server answers, Baccan runs on a simulated clock (no sound) and Settings → Audio says so.
+- **Backend** (`audio.backend` = `auto` | `jack` | `alsa`, M18): `auto` tries **JACK / PipeWire**
+  (`libjack`), falls back to **direct ALSA** (`libasound`, PCM playback/capture + ALSA sequencer
+  MIDI), and finally to a simulated clock (no sound). In ALSA mode you can pick the playback and
+  capture devices (`audio.alsa_playback`, `audio.alsa_capture`), sample rate, period size and
+  number of periods (`audio.alsa_periods`).
 - **Buffer size:** on PipeWire it is requested per application via `PIPEWIRE_LATENCY=<frames>/<rate>`
   (the graph runs at the smallest request); on plain JACK `jack_set_buffer_size()` changes the
   server buffer. Requests are rounded to a power of two between 32 and 4096 frames.

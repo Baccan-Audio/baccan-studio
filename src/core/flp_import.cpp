@@ -1,5 +1,6 @@
 #include "core/flp_import.hpp"
 
+#include "core/audio_stretch.hpp"
 #include "core/wav_io.hpp"
 
 #include <baccan_synth/multi_synth_dsp.hpp>
@@ -229,8 +230,10 @@ public:
         }
         // Same name with a .wav extension (e.g. sample exported/converted to WAV).
         const std::string stem = fs::path(key).stem().string();
-        if (const auto it = index_.find(stem + ".wav"); it != index_.end()) {
-            return it->second;
+        for (const char* ext : {".wav", ".flac", ".ogg", ".mp3"}) {
+            if (const auto it = index_.find(stem + ext); it != index_.end()) {
+                return it->second;
+            }
         }
         return {};
     }
@@ -295,21 +298,53 @@ public:
         }
         std::ranges::stable_sort(items, {}, &flp::PlaylistItem::position);
 
+        // Pre-pass: learn each audio channel's playback rate from any item that carries a
+        // millisecond window (FL stretches clips to the project tempo).
+        for (const flp::PlaylistItem& item : items) {
+            const bool on_disabled_track =
+                item.track >= 0 && static_cast<std::size_t>(item.track) < flp_.playlist_tracks.size() &&
+                !flp_.playlist_tracks[static_cast<std::size_t>(item.track)].enabled;
+            if (!item.muted && !on_disabled_track) { // playlist tracks per channel (naming, M16)
+                if (!item.is_pattern) {
+                    item_tracks_[item.ref].insert(item.track);
+                } else if (const flp::Pattern* pat = flp_.find_pattern(item.ref); pat != nullptr) {
+                    for (const flp::Note& n : pat->notes) {
+                        item_tracks_[n.channel].insert(item.track);
+                    }
+                }
+            }
+            if (!item.is_pattern && item.start_offset >= 0.0 && item.end_offset > item.start_offset &&
+                item.length > 0U && !audio_rates_.contains(item.ref)) {
+                const double content_sec = (item.end_offset - item.start_offset) / 1000.0;
+                const double item_sec =
+                    static_cast<double>(item.length) / ppq_ * 60.0 / proj.transport.bpm;
+                const double r = content_sec / item_sec;
+                audio_rates_[item.ref] = std::fabs(r - 1.0) < 0.01 ? 1.0 : std::clamp(r, 0.25, 4.0);
+            }
+        }
+
         std::size_t muted = 0;
         for (const flp::PlaylistItem& item : items) {
-            if (item.muted) {
+            const bool track_muted =
+                item.track >= 0 && static_cast<std::size_t>(item.track) < flp_.playlist_tracks.size() &&
+                !flp_.playlist_tracks[static_cast<std::size_t>(item.track)].enabled;
+            if (item.muted || track_muted) {
                 ++muted;
                 continue;
             }
+
             if (item.is_pattern) {
                 add_pattern_item(item);
+            } else if (const flp::Channel* ch = flp_.find_channel(item.ref);
+                       ch != nullptr && ch->type == flp::ChannelType::Automation) {
+                auto_items_[ch->iid].push_back(item); // converted after the tracks exist
             } else {
                 add_audio_item(item);
             }
         }
         if (muted > 0U) {
             warn(std::to_string(muted) +
-                                    " muted playlist item(s) were not imported");
+                 " muted playlist item(s) (or items on disabled playlist tracks) were not imported");
         }
 
         double song_end = 4.0;
@@ -322,6 +357,7 @@ public:
         proj.transport.loop_end_beats = song_end;
 
         apply_master(proj);
+        import_automation(proj);
         report_unused_channels();
 
         // Playlist time markers (kind 0) → Timeline markers (M14)
@@ -454,6 +490,22 @@ private:
     }
 
     std::string display_name(const flp::Channel& ch) const {
+        // A generic channel name ("Pattern 3", the sample file name) is replaced by the name of
+        // the single playlist track holding all of the channel's clips (M16).
+        const std::string sample_stem =
+            ch.sample_path.empty() ? std::string{} : fs::path(file_name_of(ch.sample_path)).stem().string();
+        const bool generic = ch.name.empty() || ch.name.starts_with("Pattern ") ||
+                             (!sample_stem.empty() && ch.name == sample_stem);
+        if (generic) {
+            if (const auto it = item_tracks_.find(ch.iid);
+                it != item_tracks_.end() && it->second.size() == 1U) {
+                const int t = *it->second.begin();
+                if (t >= 0 && static_cast<std::size_t>(t) < flp_.playlist_tracks.size() &&
+                    !flp_.playlist_tracks[static_cast<std::size_t>(t)].name.empty()) {
+                    return flp_.playlist_tracks[static_cast<std::size_t>(t)].name;
+                }
+            }
+        }
         if (!ch.name.empty()) {
             return ch.name;
         }
@@ -516,10 +568,10 @@ private:
                 rep_.missing_samples.end()) {
                 rep_.missing_samples.push_back(ch.sample_path);
             }
-        } else if (to_lower(resolved.extension().string()) != ".wav") {
+        } else if (!is_supported_audio_file(resolved)) {
             warn("Sample '" + resolved.filename().string() +
-                 "' is not a WAV file (only WAV is supported)");
-        } else if (auto buf = load_wav_file(resolved); buf != nullptr && buf->frame_count() > 0) {
+                 "' has an unsupported format (WAV, MP3, FLAC, Ogg Vorbis are supported)");
+        } else if (auto buf = load_audio_file(resolved); buf != nullptr && buf->frame_count() > 0) {
             it->second = {resolved.string(), std::move(buf)};
         } else {
             warn("Cannot decode sample '" + resolved.string() + "'");
@@ -562,13 +614,13 @@ private:
                     }
                 }
             }
-            if (keys.size() <= 3U && sample_for(ch).second != nullptr) {
+            // One audio clip per note, transposed by varispeed (M16): fine for one-shots and
+            // short phrases; very melodic sampler parts would create too many clips.
+            if (keys.size() <= 24U && sample_for(ch).second != nullptr) {
                 ref.sampler_audio = 1;
-                if (keys.size() > 1U || (!keys.empty() && *keys.begin() != 60)) {
-                    warn_once(ch, "sampler notes imported as audio clips without pitch shifting");
-                }
                 rep_.mappings.push_back(display_name(ch) + " (Sampler) → audio clips from " +
-                                        fs::path(sample_for(ch).first).filename().string());
+                                        fs::path(sample_for(ch).first).filename().string() +
+                                        (keys.size() > 1U ? " (transposed per note)" : ""));
             }
         }
         return ref.sampler_audio == 1;
@@ -592,7 +644,7 @@ private:
     }
 
     void push_audio_clip(const flp::Channel& ch, double start_beat, double length_beats,
-                         double offset_beats) {
+                         double offset_beats, double rate = 1.0, bool preserve_pitch = true) {
         const SampleEntry& sample = sample_for(ch);
         TrackModel& trk = audio_track(ch);
         if (sample.second == nullptr) {
@@ -605,8 +657,10 @@ private:
         clip.start_beat = start_beat;
         clip.length_beats = std::max(0.25, length_beats);
         clip.audio_path = sample.first;
-        clip.audio_buffer = sample.second;
         clip.source_offset_beats = std::max(0.0, offset_beats);
+        clip.playback_rate = std::clamp(rate, 0.25, 4.0);
+        clip.preserve_pitch = preserve_pitch;
+        prepare_clip_audio(clip, sample.second);
         trk.clips.push_back(std::move(clip));
         ++rep_.audio_clips;
     }
@@ -640,9 +694,10 @@ private:
                                             static_cast<double>(buf.sample_rate) *
                                             (proj_->transport.bpm / 60.0);
                 for (const flp::Note* n : notes) {
+                    const double rate = std::pow(2.0, static_cast<double>(n->key - ch->root_note) / 12.0);
                     push_audio_clip(*ch,
                                     item_start + (static_cast<double>(n->position) - off) / ppq_,
-                                    sample_beats, 0.0);
+                                    sample_beats / rate, 0.0, rate, false);
                 }
                 continue;
             }
@@ -684,11 +739,198 @@ private:
             return;
         }
         // Audio item offsets are stored in milliseconds of the source sample.
+        const double bpm = proj_->transport.bpm;
         const double offset_beats =
-            item.start_offset > 0.0 ? item.start_offset / 1000.0 * (proj_->transport.bpm / 60.0)
-                                    : 0.0;
-        push_audio_clip(*ch, static_cast<double>(item.position) / ppq_,
-                        static_cast<double>(item.length) / ppq_, offset_beats);
+            item.start_offset > 0.0 ? item.start_offset / 1000.0 * (bpm / 60.0) : 0.0;
+        const double len_beats = static_cast<double>(item.length) / ppq_;
+        // FL stretches clips to the project tempo: the ms window shown in an item of
+        // `len_beats` gives the playback rate. Items without a window reuse the channel's.
+        double rate = 1.0;
+        if (const auto it = audio_rates_.find(ch->iid); it != audio_rates_.end()) {
+            rate = it->second;
+        }
+        if (item.start_offset >= 0.0 && item.end_offset > item.start_offset && len_beats > 0.0) {
+            const double content_sec = (item.end_offset - item.start_offset) / 1000.0;
+            const double item_sec = len_beats * 60.0 / bpm;
+            const double r = content_sec / item_sec;
+            rate = std::fabs(r - 1.0) < 0.01 ? 1.0 : std::clamp(r, 0.25, 4.0);
+            audio_rates_[ch->iid] = rate;
+        }
+        if (rate != 1.0 && warned_rate_.insert(ch->iid).second) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "%s: played at %.3fx (%s)", display_name(*ch).c_str(),
+                          rate, ch->stretch_mode == 0 ? "resampled" : "time-stretched");
+            rep_.mappings.emplace_back(buf);
+        }
+        push_audio_clip(*ch, static_cast<double>(item.position) / ppq_, len_beats, offset_beats,
+                        rate, ch->stretch_mode != 0);
+    }
+
+    // ---- Automation clips → Automation Lanes (M16) ----------------------------------------
+
+    /// Tracks created for an FL channel (instrument and/or audio).
+    std::vector<TrackModel*> tracks_of(ProjectModel& proj, int iid) {
+        std::vector<TrackModel*> out;
+        if (const auto it = refs_.find(iid); it != refs_.end()) {
+            for (const std::size_t idx : {it->second.instrument, it->second.audio}) {
+                if (idx != npos) {
+                    if (TrackModel* t = proj.find_track(proj.tracks[idx].track_id); t != nullptr) {
+                        out.push_back(t);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    static double value_at(const std::vector<std::pair<double, double>>& pts, double beat) {
+        if (pts.empty()) {
+            return 0.0;
+        }
+        if (beat <= pts.front().first) {
+            return pts.front().second;
+        }
+        for (std::size_t i = 1; i < pts.size(); ++i) {
+            if (beat <= pts[i].first) {
+                const double span = pts[i].first - pts[i - 1].first;
+                const double t = span > 0.0 ? (beat - pts[i - 1].first) / span : 1.0;
+                return pts[i - 1].second + t * (pts[i].second - pts[i - 1].second);
+            }
+        }
+        return pts.back().second;
+    }
+
+    void add_lane_points(ProjectModel& proj, TrackModel& trk, AutomationTargetKind kind,
+                         const std::vector<std::pair<double, float>>& points) {
+        AutomationLane* lane = nullptr;
+        for (AutomationLane& l : trk.automation_lanes) {
+            if (l.target_kind == kind) {
+                lane = &l;
+            }
+        }
+        if (lane == nullptr) {
+            AutomationLane l;
+            l.lane_id = proj.next_lane_id++;
+            l.target_kind = kind;
+            l.enabled = true;
+            trk.automation_lanes.push_back(std::move(l));
+            lane = &trk.automation_lanes.back();
+        }
+        for (const auto& [beat, value] : points) {
+            lane->points.push_back({proj.next_point_id++, beat, std::clamp(value, 0.0F, 1.0F)});
+        }
+        std::ranges::stable_sort(lane->points, {}, &AutomationPoint::beat);
+    }
+
+    void import_automation(ProjectModel& proj) {
+        std::size_t lanes_done = 0;
+        for (const flp::RemoteController& rc : flp_.remotes) {
+            const flp::Channel* src = flp_.find_channel(rc.source_channel);
+            if (src == nullptr || src->type != flp::ChannelType::Automation ||
+                src->automation_points.empty()) {
+                continue;
+            }
+            const auto items_it = auto_items_.find(src->iid);
+            if (items_it == auto_items_.end() || items_it->second.empty()) {
+                continue; // clip not placed in the playlist
+            }
+            used_.insert(src->iid);
+            const int dest_kind = rc.destination >> 12U;
+            const int pid = rc.parameter;
+
+            // Resolve target tracks and the value → lane mapping.
+            std::vector<std::pair<TrackModel*, const flp::Channel*>> targets;
+            AutomationTargetKind kind = AutomationTargetKind::StripGain;
+            bool insert_target = false;
+            if (dest_kind == 0 && (pid == 0 || pid == 1)) {
+                const flp::Channel* ch = flp_.find_channel(rc.destination & 0x0FFF);
+                if (ch != nullptr) {
+                    for (TrackModel* t : tracks_of(proj, ch->iid)) {
+                        targets.emplace_back(t, ch);
+                    }
+                }
+                kind = pid == 0 ? AutomationTargetKind::StripGain : AutomationTargetKind::StripPan;
+            } else if (dest_kind == 2 && (pid == 0x1FC0 || pid == 0x1FC1)) {
+                const int insert = (rc.destination & 0x0FFF) >> 6U;
+                if (insert == 0) {
+                    warn_once(*src, "master automation is not supported yet");
+                    continue;
+                }
+                for (const flp::Channel& ch : flp_.channels) {
+                    if (ch.mixer_insert == insert) {
+                        for (TrackModel* t : tracks_of(proj, ch.iid)) {
+                            targets.emplace_back(t, &ch);
+                        }
+                    }
+                }
+                kind = pid == 0x1FC0 ? AutomationTargetKind::StripGain
+                                     : AutomationTargetKind::StripPan;
+                insert_target = true;
+            } else if (dest_kind == 4 && pid == 5) {
+                warn_once(*src, "tempo automation is not supported yet (initial tempo used)");
+                continue;
+            } else {
+                warn_once(*src, "automates a plugin / effect parameter (not imported)");
+                continue;
+            }
+            if (targets.empty()) {
+                warn_once(*src, "automation target not imported");
+                continue;
+            }
+
+            for (const auto& [trk, ch] : targets) {
+                const flp::Insert* ins = insert_for(*ch);
+                const auto map_value = [&](double v) -> float {
+                    if (kind == AutomationTargetKind::StripGain) {
+                        // FL: channel knob 0.78125 (10000/12800) = 0 dB, insert fader 0.8 = 0 dB
+                        const float ch_db = insert_target ? fl_volume_to_db(ch->volume, 10000.0)
+                                                          : fl_volume_to_db(v, 0.78125);
+                        const float ins_db =
+                            insert_target ? fl_volume_to_db(v, 0.8)
+                                          : (ins != nullptr ? fl_volume_to_db(ins->volume, 12800.0)
+                                                            : 0.0F);
+                        return gain_db_to_automation_norm(std::clamp(ch_db + ins_db, -60.0F, 6.0F));
+                    }
+                    const float ch_pan = insert_target
+                                             ? static_cast<float>(ch->pan - 6400) / 6400.0F
+                                             : static_cast<float>(v * 2.0 - 1.0);
+                    const float ins_pan =
+                        insert_target ? static_cast<float>(v * 2.0 - 1.0)
+                                      : (ins != nullptr ? static_cast<float>(ins->pan) / 6400.0F
+                                                        : 0.0F);
+                    return pan_to_automation_norm(std::clamp(ch_pan + ins_pan, -1.0F, 1.0F));
+                };
+                std::vector<std::pair<double, float>> pts;
+                for (const flp::PlaylistItem& item : items_it->second) {
+                    if (item.muted) {
+                        continue;
+                    }
+                    const double start = static_cast<double>(item.position) / ppq_;
+                    const double len = static_cast<double>(item.length) / ppq_;
+                    for (const auto& [b, v] : src->automation_points) {
+                        if (b <= len) {
+                            pts.emplace_back(start + b, map_value(v));
+                        }
+                    }
+                    // Hold the value reached at the end of the clip instance.
+                    pts.emplace_back(start + len, map_value(value_at(src->automation_points, len)));
+                }
+                add_lane_points(proj, *trk, kind, pts);
+            }
+            ++lanes_done;
+        }
+        if (lanes_done > 0U) {
+            rep_.mappings.push_back(std::to_string(lanes_done) +
+                                    " automation clip(s) → Automation Lanes (volume / pan)");
+        }
+        // Automation clips without a usable link
+        for (const auto& [iid, items] : auto_items_) {
+            if (!used_.contains(iid)) {
+                if (const flp::Channel* ch = flp_.find_channel(iid); ch != nullptr) {
+                    warn_once(*ch, "automation clip without a supported target");
+                }
+            }
+        }
     }
 
     void warn_once(const flp::Channel& ch, const std::string& why) {
@@ -723,6 +965,10 @@ private:
     std::set<int> used_;
     std::set<int> warned_;
     std::vector<std::pair<int, std::uint32_t>> order_; ///< (channel iid, track id)
+    std::map<int, std::vector<flp::PlaylistItem>> auto_items_; ///< automation clip instances
+    std::map<int, double> audio_rates_;  ///< learned playback rate per audio channel
+    std::map<int, std::set<int>> item_tracks_; ///< channel iid → playlist tracks used
+    std::set<int> warned_rate_;
 };
 
 } // namespace

@@ -48,18 +48,6 @@ constexpr std::array<std::string_view, 7> kFirstPartyPresetPlugins{
     return !found.empty();
 }
 
-[[nodiscard]] bool iequals(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (ascii_lower(a[i]) != ascii_lower(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 [[nodiscard]] bool should_skip_dir(std::string_view name) noexcept {
     if (name.empty()) {
         return false;
@@ -72,8 +60,7 @@ constexpr std::array<std::string_view, 7> kFirstPartyPresetPlugins{
 }
 
 [[nodiscard]] bool has_wav_extension(const std::filesystem::path& path) {
-    const std::string ext = path.extension().string();
-    return iequals(ext, ".wav");
+    return core::is_supported_audio_file(path); // M16: WAV, MP3, FLAC, Ogg Vorbis
 }
 
 [[nodiscard]] const char* plugin_badge(const plugins::PluginDescriptor& pd) noexcept {
@@ -303,7 +290,7 @@ void BrowserPanel::draw_samples_tab() {
             selected_sample_idx_ = i;
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 add_sample_as_clip(entry);
-            } else if (auto buf = core::load_wav_file(entry.path)) {
+            } else if (auto buf = core::load_audio_file(entry.path)) {
                 engine_.start_audition(std::move(buf), 0.85F);
             }
         }
@@ -418,7 +405,7 @@ void BrowserPanel::draw_presets_tab() {
 }
 
 void BrowserPanel::add_sample_as_clip(const SampleEntry& entry) const {
-    auto buf = core::load_wav_file(entry.path);
+    auto buf = core::load_audio_file(entry.path);
     if (buf == nullptr || buf->frame_count() == 0U) {
         return;
     }

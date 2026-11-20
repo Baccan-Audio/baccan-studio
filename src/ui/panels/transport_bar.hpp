@@ -1,8 +1,12 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/recording_session.hpp"
 #include "core/command_bus.hpp"
 #include "ui/panel.hpp"
+
+#include <filesystem>
+#include <functional>
 
 namespace baccan::ui {
 
@@ -21,9 +25,25 @@ public:
     void draw_toolbar() override;
     void draw() override;
 
+    /// M17: shared recording session (also used by MCP) and where takes are written.
+    void set_recording_context(audio::RecordingSession* session,
+                               std::function<std::filesystem::path()> recordings_dir) {
+        session_ = session;
+        recordings_dir_ = std::move(recordings_dir);
+    }
+    /// Count-in / punch toggles (persisted by the owner via the getters).
+    bool count_in = false;
+    bool punch = false;
+
 private:
+    void toggle_record();
+    void stop_and_commit();
+
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
+    audio::RecordingSession own_session_;
+    audio::RecordingSession* session_ = &own_session_;
+    std::function<std::filesystem::path()> recordings_dir_;
 };
 
 } // namespace baccan::ui

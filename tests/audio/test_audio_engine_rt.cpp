@@ -6,6 +6,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -83,9 +84,15 @@ TEST_CASE("AudioEngine live PipeWire/JACK thread runs callbacks with 0 RT alloca
     engine.submit_command(EngineCommand::make_note_on(1, 64, 0.85F));
     engine.submit_command(EngineCommand::make_note_on(1, 67, 0.85F));
 
-    // Wait up to 400 ms for at least 4 real-time audio callbacks to complete.
-    for (int attempt = 0; attempt < 80 && engine.telemetry().callbacks_processed.load() < 4;
-         ++attempt) {
+    // Wait (up to 2 s) for at least 4 callbacks AND audible output: with PipeWire the quantum
+    // depends on other clients (it can be 64 frames), so a fixed callback count may end before
+    // the synth attack — and the server can be slow to schedule a new client under load.
+    float peak = 0.0F;
+    for (int attempt = 0; attempt < 400; ++attempt) {
+        peak = std::max(peak, engine.graph().master_strip()->meter_snapshot().peak_l);
+        if (engine.telemetry().callbacks_processed.load() >= 4 && peak > 0.001F) {
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
@@ -94,7 +101,7 @@ TEST_CASE("AudioEngine live PipeWire/JACK thread runs callbacks with 0 RT alloca
 
     REQUIRE(callbacks >= 4);
     REQUIRE(rt_alloc_violations() == 0);
-    REQUIRE(engine.graph().master_strip()->meter_snapshot().peak_l > 0.001F);
+    REQUIRE(peak > 0.001F);
 }
 
 TEST_CASE("AudioEngine Browser sample audition plays and retires with 0 RT allocations",

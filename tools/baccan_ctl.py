@@ -234,6 +234,21 @@ def main() -> int:
         help="Disable automatic baccan.eq3 spectral shaping",
     )
 
+    p_rec = sub.add_parser("record", help="Start / stop recording all armed Audio tracks")
+    p_rec.add_argument("action", choices=["start", "stop"])
+    p_rec.add_argument("--count-in", action="store_true", help="One bar of clicks first")
+    p_rec.add_argument("--punch", action="store_true", help="Keep only the loop region")
+
+    p_arm = sub.add_parser("arm", help="Arm / disarm an Audio track: arm TRACK on|off")
+    p_arm.add_argument("track", type=int)
+    p_arm.add_argument("state", choices=["on", "off"])
+
+    p_input = sub.add_parser("input", help="Set an Audio track's input: input TRACK N [--mono]")
+    p_input.add_argument("track", type=int)
+    p_input.add_argument("first_input", type=int, help="1-based engine input (in_1..in_8)")
+    p_input.add_argument("--mono", action="store_true")
+    p_input.add_argument("--monitor", choices=["on", "off"], default=None)
+
     p_loop = sub.add_parser("loop", help="Show or set the loop region: loop [on|off] [START END]")
     p_loop.add_argument("state", nargs="?", choices=["on", "off"], help="Enable / disable looping")
     p_loop.add_argument("start", nargs="?", type=float, help="Loop start (beats)")
@@ -511,6 +526,28 @@ def main() -> int:
                     f"gain {old_db:+.2f} dB -> {new_db:+.2f} dB ({delta:+.2f} dB){eq_str}"
                 )
             return 0
+
+        if args.cmd == "record":
+            payload = {"action": args.action}
+            if args.action == "start":
+                payload.update({"count_in": args.count_in, "punch": args.punch})
+            res = client.call_tool("transport_record", payload)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "arm":
+            res = client.call_tool("track_arm", {"track_id": args.track, "armed": args.state == "on"})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "input":
+            payload = {"track_id": args.track, "first_input": args.first_input,
+                       "stereo": not args.mono}
+            if args.monitor is not None:
+                payload["monitor"] = args.monitor == "on"
+            res = client.call_tool("track_set_input", payload)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
 
         if args.cmd == "loop":
             if args.state is None and args.start is None:

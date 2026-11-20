@@ -42,7 +42,8 @@ struct ScheduledAudioClip {
     double start_beat = 0.0;
     double length_beats = 0.0;
     std::shared_ptr<const core::AudioClipBuffer> buffer;
-    double source_offset_beats = 0.0;
+    double source_offset_beats = 0.0; ///< offset inside `buffer`, in beats (see clip_read_params)
+    double read_rate = 1.0;           ///< varispeed factor (1 when pre-stretched)
 };
 
 /// Per-track timeline playback schedule compiled on the main thread.
@@ -70,6 +71,13 @@ struct ScheduledAutomationLane {
 
 /// Immutable execution plan compiled on the main thread and swapped atomically into the RT thread
 /// (SPEC RT-5, RT-7, §6.3 GR-1..GR-3).
+/// M17: live input monitoring of an Audio track (input → track FX / fader / sends).
+struct MonitorRoute {
+    ChannelStrip* strip = nullptr;
+    std::uint8_t first_input = 0;
+    bool stereo = true;
+};
+
 struct GraphPlan {
     std::vector<ChannelStrip*> sources;
     std::vector<ChannelStrip*> auxes;
@@ -91,6 +99,7 @@ struct GraphPlan {
             }
         }
     }
+    std::vector<MonitorRoute> monitors; ///< M17 input monitoring
 };
 
 /// 3-stage DSP routing graph: Stage 1 (Sources) → Stage 2 (Aux) → Stage 3 (Master)
@@ -180,6 +189,9 @@ public:
     /// RT thread: schedules timeline MIDI notes and RAM audio clips for the current block when
     /// `transport.is_playing()` is true.
     void schedule_timeline_rt(const Transport& transport, std::uint32_t nframes) noexcept;
+    /// RT (M17): adds monitored engine inputs into their tracks before Stage 1 processing.
+    void mix_monitor_inputs_rt(const float* const* inputs, std::uint32_t num_inputs,
+                               std::uint32_t nframes) noexcept;
 
     /// RT thread: executes Stage 1 (Sources) → Stage 2 (Aux) → Stage 3 (Master) into `out_l/r`.
     void process_rt(float* out_l, float* out_r, std::uint32_t nframes, double sample_rate,
@@ -205,6 +217,7 @@ private:
     std::unique_ptr<ChannelStrip> master_;
     std::vector<std::unique_ptr<ChannelStrip>> strips_;
     std::vector<TrackSchedule> staged_schedules_;
+    std::vector<MonitorRoute> staged_monitors_;
     std::vector<ScheduledAutomationLane> staged_automation_lanes_;
     // ---- Async plugin loading (M15) ---------------------------------------------------------
     struct LoadResult {

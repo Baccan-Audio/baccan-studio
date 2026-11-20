@@ -49,7 +49,20 @@ FetchContent_Declare(clap
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SYSTEM)
 
-FetchContent_MakeAvailable(SDL3 nlohmann_json imgui clap)
+# M16: single-header audio decoders (MP3 / FLAC: dr_libs, Ogg Vorbis: stb_vorbis), pinned commits.
+FetchContent_Declare(dr_libs
+    URL https://github.com/mackron/dr_libs/archive/7f032b984ae5dd3ab8a58721375aca9200f91965.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_Declare(stb
+    URL https://github.com/nothings/stb/archive/033efa1bcb750136ac98e997d53833b758e0089b.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+FetchContent_MakeAvailable(SDL3 nlohmann_json imgui clap dr_libs stb)
+
+# Decoder implementations compiled once, without our -Werror (third-party code).
+add_library(baccan_audio_decoders STATIC ${CMAKE_CURRENT_LIST_DIR}/audio_decoders_impl.c)
+target_include_directories(baccan_audio_decoders SYSTEM PUBLIC ${dr_libs_SOURCE_DIR} ${stb_SOURCE_DIR})
+set_target_properties(baccan_audio_decoders PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(baccan_clap_headers INTERFACE)
 add_library(baccan::clap_headers ALIAS baccan_clap_headers)
@@ -58,6 +71,7 @@ target_include_directories(baccan_clap_headers SYSTEM INTERFACE ${clap_SOURCE_DI
 find_package(OpenGL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JACK REQUIRED IMPORTED_TARGET jack)
+pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa) # M18 direct ALSA backend
 
 # On Debian/Ubuntu with PipeWire, pipewire-jack installs its drop-in libjack.so.0 under
 # /usr/lib/<arch>/pipewire-0.3/jack (or ~/.local/lib/pipewire-jack). Adding it to RPATH lets

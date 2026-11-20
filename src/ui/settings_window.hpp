@@ -90,6 +90,8 @@ private:
     std::vector<audio::AudioEngine::PortInfo> playback_ports_;
     std::vector<audio::AudioEngine::PortInfo> capture_ports_;
     std::vector<audio::AudioEngine::PortInfo> midi_ports_;
+    std::vector<std::pair<std::string, std::string>> alsa_play_;
+    std::vector<std::pair<std::string, std::string>> alsa_cap_;
     bool ports_loaded_ = false;
 
     // Folder dialog (SDL callbacks may run on another thread)

@@ -7,6 +7,41 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.3.0-alpha.8] - 2026-11-20
+
+### Added
+
+- **Native Wayland (M19):** `video_driver = wayland` verified with the Vulkan and OpenGL renderers. Panels that cannot be detached as OS windows (ImGui SDL3 backend has no viewports on Wayland) become floating windows inside the main window (*Float*). Plugin editors are hosted in X11 windows created on XWayland, so CLAP/VST3 and yabridge/Wine editors keep working; without XWayland they refuse to open instead of receiving a bogus parent id. See [docs/UI_WINDOWING.md](docs/UI_WINDOWING.md).
+
+### Documentation
+
+- Wine 10 + yabridge 5.1.1 mouse offset on XWayland (reFX Nexus): cause, fix (yabridge master containing PR #462) and build recipe in [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md); decision D-011. Optional yabridge installer step added to M20.
+
+## [0.3.0-alpha.7] - 2026-11-19
+
+### Added
+
+- **Direct ALSA backend (M18):** PCM playback and capture (`libasound`, float/S32/S16, up to 8 capture channels) plus ALSA sequencer MIDI input (`src/audio/alsa_backend.*`). Used automatically when no JACK/PipeWire server answers, or selectable in Settings → Audio (`auto` / `jack` / `alsa`) with device, rate, period size and period count controls.
+
+## [0.3.0-alpha.6] - 2026-11-19
+
+### Added
+
+- **Multi-source recording (M17):** 8 mono engine inputs (`in_1..in_8`, mapped in Settings → Audio); per-track input (mono / stereo pair), record arm, input monitoring and input meter in the Mixer; record every armed Audio track simultaneously; engine count-in (**Count**) and punch in/out on the loop region (**Punch**); takes saved as WAV in `<project> Recordings/`. MCP `track_arm`, `track_set_input`, `transport_record`; CLI `baccan_ctl.py arm|input|record`. See [docs/RECORDING.md](docs/RECORDING.md).
+
+### Fixed
+
+- Recording: capture queue enlarged (~5.5 s of slack) and dropped frames are counted and reported (transport bar, MCP `transport_record`) instead of being lost silently.
+- Flaky tests: the live-audio test now waits for audible output (PipeWire quanta can be 64 frames); MCP HTTP tests bind ephemeral ports (`start_http_server(0)`).
+
+## [0.3.0-alpha.5] - 2026-11-19
+
+### Added
+
+- **FL Studio import, part 2 (M16):** automation clips → Automation Lanes (channel / insert volume and pan); FL tempo-stretched audio clips keep their timing (`playback_rate` from the item window, WSOLA time-stretch or varispeed); Sampler notes transposed per key; playlist track names and disabled tracks.
+- **MP3 / FLAC / Ogg Vorbis** samples everywhere (projects, Browser, Timeline drop, MCP `clip_create_audio`, FLP import) via dr_mp3 / dr_flac / stb_vorbis.
+- **Audio clip playback rate:** `playback_rate` + `preserve_pitch` on audio clips (time-stretch rendered once and cached, or varispeed in the engine); MCP `clip_create_audio` accepts both.
+
 ## [0.3.0-alpha.4] - 2026-11-19
 
 ### Changed

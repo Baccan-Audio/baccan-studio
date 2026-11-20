@@ -72,7 +72,8 @@ PanelState panel_from_json(const json& j) {
     return p;
 }
 
-void read_strings(const json& obj, const char* key, std::vector<std::string>& out) {
+void read_strings(const json& obj, const char* key, std::vector<std::string>& out,
+                  bool keep_empty = false) {
     if (!obj.is_object()) {
         return;
     }
@@ -82,7 +83,7 @@ void read_strings(const json& obj, const char* key, std::vector<std::string>& ou
     }
     out.clear();
     for (const auto& v : *it) {
-        if (v.is_string() && !v.get<std::string>().empty()) {
+        if (v.is_string() && (keep_empty || !v.get<std::string>().empty())) {
             out.push_back(v.get<std::string>());
         }
     }
@@ -115,6 +116,10 @@ void sanitize(AppSettings& s) {
         }
         a.requested_buffer_size = p;
     }
+    if (a.backend != "auto" && a.backend != "jack" && a.backend != "alsa") {
+        a.backend = "auto";
+    }
+    a.alsa_periods = std::clamp(a.alsa_periods, 2U, 8U);
     if (a.requested_sample_rate != 0U &&
         (a.requested_sample_rate < 8000U || a.requested_sample_rate > 384000U)) {
         a.requested_sample_rate = 0;
@@ -142,6 +147,10 @@ std::string to_json(const AppSettings& settings) {
         {"browser_dirs", settings.browser_dirs},
         {"audio",
          {
+             {"backend", settings.audio.backend},
+             {"alsa_playback", settings.audio.alsa_playback},
+             {"alsa_capture", settings.audio.alsa_capture},
+             {"alsa_periods", settings.audio.alsa_periods},
              {"requested_buffer_size", settings.audio.requested_buffer_size},
              {"requested_sample_rate", settings.audio.requested_sample_rate},
              {"output_ports", settings.audio.output_ports},
@@ -191,10 +200,15 @@ AppSettings settings_from_json(std::string_view text) {
     read_strings(doc, "browser_dirs", settings.browser_dirs);
 
     const json& audio = section(doc, "audio");
+    read_if(audio, "backend", settings.audio.backend);
+    read_if(audio, "alsa_playback", settings.audio.alsa_playback);
+    read_if(audio, "alsa_capture", settings.audio.alsa_capture);
+    read_if(audio, "alsa_periods", settings.audio.alsa_periods);
     read_if(audio, "requested_buffer_size", settings.audio.requested_buffer_size);
     read_if(audio, "requested_sample_rate", settings.audio.requested_sample_rate);
     read_strings(audio, "output_ports", settings.audio.output_ports);
-    read_strings(audio, "input_ports", settings.audio.input_ports);
+    // Positions matter (entry i feeds engine input i+1): keep empty placeholders.
+    read_strings(audio, "input_ports", settings.audio.input_ports, true);
     read_if(audio, "auto_connect_inputs", settings.audio.auto_connect_inputs);
 
     const json& midi = section(doc, "midi");

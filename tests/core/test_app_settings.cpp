@@ -75,10 +75,14 @@ TEST_CASE("M12 settings sections round-trip (audio, MIDI, plugins, MCP, UI, libr
           "[settings][m12]") {
     AppSettings s;
     s.ui_scale = 1.25F;
+    s.audio.backend = "alsa";
+    s.audio.alsa_playback = "plughw:1,0";
+    s.audio.alsa_capture = "plughw:1,0";
+    s.audio.alsa_periods = 3;
     s.audio.requested_buffer_size = 256;
     s.audio.requested_sample_rate = 96000;
     s.audio.output_ports = {"system:playback_1", "system:playback_2"};
-    s.audio.input_ports = {"system:capture_1"};
+    s.audio.input_ports = {"", "system:capture_1", "", "system:capture_4"}; // positions kept
     s.audio.auto_connect_inputs = false;
     s.midi.connect_all_inputs = false;
     s.midi.enabled_inputs = {"a2j:KeyStep [24] (capture): KeyStep MIDI 1"};

@@ -90,6 +90,10 @@ void PanelHost::draw_all(ImGuiID dockspace_id) {
     }
 }
 
+bool PanelHost::supports_os_windows() {
+    return (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_PlatformHasViewports) != 0;
+}
+
 void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
     core::PanelState& state = *entry.state;
     if (!state.visible) {
@@ -104,6 +108,13 @@ void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
         if (state.has_detached_geometry) {
             pos = ImVec2(state.detached_x, state.detached_y);
             size = ImVec2(state.detached_w, state.detached_h);
+        }
+        if (!supports_os_windows()) {
+            // Geometry saved on X11 is in desktop coordinates and may lie outside the main window.
+            size.x = std::min(size.x, main_vp->Size.x);
+            size.y = std::min(size.y, main_vp->Size.y);
+            pos.x  = std::clamp(pos.x, main_vp->Pos.x, main_vp->Pos.x + main_vp->Size.x - size.x);
+            pos.y  = std::clamp(pos.y, main_vp->Pos.y, main_vp->Pos.y + main_vp->Size.y - size.y);
         }
         ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
         ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
@@ -135,8 +146,11 @@ void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
     if (entry.sync_grace_frames > 0) {
         --entry.sync_grace_frames;
     } else {
+        // Without platform viewports (native Wayland: ImGui's SDL3 backend cannot create extra OS
+        // windows there) a "detached" panel is a floating window inside the main window.
         const bool own_os_window =
-            !docked && ImGui::GetWindowViewport() != ImGui::GetMainViewport();
+            !docked && (!supports_os_windows() ||
+                        ImGui::GetWindowViewport() != ImGui::GetMainViewport());
         if (own_os_window != state.detached) {
             state.detached = own_os_window;
             dirty_ = true;
@@ -181,7 +195,8 @@ void PanelHost::draw_header(Entry& entry) {
     entry.panel->draw_toolbar();
     ImGui::EndGroup();
 
-    const char* label = state.detached ? "Dock" : "Detach";
+    const bool os_windows = supports_os_windows();
+    const char* label     = state.detached ? "Dock" : (os_windows ? "Detach" : "Float");
     const float button_w = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0F;
     ImGui::SameLine();
     const float target_x = start_x + avail - button_w;
@@ -192,7 +207,9 @@ void PanelHost::draw_header(Entry& entry) {
         set_detached(entry.panel->id(), !state.detached);
     }
     ImGui::SetItemTooltip(state.detached ? "Dock back into the main window"
-                                         : "Detached (Independent Window)");
+                          : os_windows   ? "Detached (Independent Window)"
+                                         : "Floating window (this video driver cannot create "
+                                           "independent OS windows)");
     ImGui::Separator();
     ImGui::PopID();
 }

@@ -27,6 +27,8 @@ constexpr std::uint8_t kSlotIndex = 98;
 constexpr std::uint8_t kArrangementNew = 99;
 constexpr std::uint8_t kChanRoutedWord = 104; // FL >= 25: target mixer insert (u16)
 constexpr std::uint8_t kChanColor = 128;
+constexpr std::uint8_t kChanRootNote = 135;
+constexpr std::uint8_t kChanParameters = 215;
 constexpr std::uint8_t kTimeMarkerPosition = 148;
 constexpr std::uint8_t kTimeMarkerName = 205;
 constexpr std::uint8_t kInsertOutput = 147; // last event of every mixer insert
@@ -42,9 +44,13 @@ constexpr std::uint8_t kPluginName = 203;
 constexpr std::uint8_t kInsertName = 204;
 constexpr std::uint8_t kChanLevels = 219;
 constexpr std::uint8_t kPatNotes = 224;
+constexpr std::uint8_t kRemoteController = 227;
+constexpr std::uint8_t kAutomationData = 234;
 constexpr std::uint8_t kMixerParams = 225;
 constexpr std::uint8_t kPlaylist = 233;
 constexpr std::uint8_t kInsertFlags = 236;
+constexpr std::uint8_t kTrackData = 238;
+constexpr std::uint8_t kTrackName = 239;
 
 constexpr std::uint16_t kPatternBase = 20480;
 
@@ -195,6 +201,18 @@ public:
             ctx_ = Context::Arrangement;
             ++arrangements_;
             return;
+        case kTrackData:
+            if (arrangements_ <= 1 && data.size() >= 13U) {
+                PlaylistTrack t;
+                t.enabled = data[12] != 0U;
+                p_.playlist_tracks.push_back(std::move(t));
+            }
+            return;
+        case kTrackName:
+            if (arrangements_ <= 1 && !p_.playlist_tracks.empty()) {
+                p_.playlist_tracks.back().name = decode_text(data, utf16_);
+            }
+            return;
         case kTimeMarkerPosition:
             if (arrangements_ <= 1) {
                 TimeMarker m;
@@ -233,6 +251,15 @@ public:
             return;
         case kMixerParams:
             parse_mixer_params(data);
+            return;
+        case kRemoteController:
+            if (data.size() >= 12U) {
+                RemoteController rc;
+                rc.source_channel = rd_u16(&data[2]);
+                rc.parameter = rd_u16(&data[8]);
+                rc.destination = rd_u16(&data[10]);
+                p_.remotes.push_back(rc);
+            }
             return;
         case kPlaylist:
             if (p_.playlist.empty()) {
@@ -290,6 +317,19 @@ public:
             break;
         case kSamplePath:
             chan().sample_path = decode_text(data, utf16_);
+            break;
+        case kAutomationData:
+            parse_automation(data, chan());
+            break;
+        case kChanRootNote:
+            if (value <= 127U) {
+                chan().root_note = static_cast<int>(value);
+            }
+            break;
+        case kChanParameters:
+            if (data.size() >= 112U) {
+                chan().stretch_mode = static_cast<std::int32_t>(rd_u32(&data[108]));
+            }
             break;
         case kChanLevels:
             if (data.size() >= 8U) {
@@ -351,6 +391,32 @@ private:
         if (ctx_ != Context::Mixer) {
             ctx_ = Context::Mixer;
             insert_idx_ = 0;
+        }
+    }
+
+    /// Header (17 bytes: u32, i32 LFO amount, u8, u16, u16, u32), u32 point count, then
+    /// 24-byte points: f64 delta-beats from the previous point, f64 value, f32 tension, u32.
+    static void parse_automation(std::span<const std::uint8_t> data, Channel& ch) {
+        if (data.size() < 21U) {
+            return;
+        }
+        const std::uint32_t count = rd_u32(&data[17]);
+        double beat = 0.0;
+        ch.automation_points.clear();
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::size_t off = 21U + static_cast<std::size_t>(i) * 24U;
+            if (off + 16U > data.size()) {
+                break;
+            }
+            double delta = 0.0;
+            double value = 0.0;
+            std::memcpy(&delta, &data[off], sizeof(double));
+            std::memcpy(&value, &data[off + 8U], sizeof(double));
+            if (!std::isfinite(delta) || !std::isfinite(value)) {
+                break;
+            }
+            beat += std::max(0.0, delta);
+            ch.automation_points.emplace_back(beat, std::clamp(value, 0.0, 1.0));
         }
     }
 

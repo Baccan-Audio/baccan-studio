@@ -158,6 +158,74 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
     }
     draw_slot_btn(0, "+ FX 1");
 
+    // M17: recording input, arm, monitoring and input level (Audio tracks)
+    if (kind == audio::TrackKind::Audio) {
+        if (const core::TrackModel* tm = bus_.model().find_track(tid); tm != nullptr) {
+            const core::TrackInputModel in = tm->input;
+            const bool armed = tm->armed;
+            char label[32];
+            if (in.stereo) {
+                std::snprintf(label, sizeof(label), "In %d+%d", in.first_channel + 1,
+                              in.first_channel + 2);
+            } else {
+                std::snprintf(label, sizeof(label), "In %d", in.first_channel + 1);
+            }
+            ImGui::SetNextItemWidth(inner_w);
+            if (ImGui::BeginCombo("##input", label, ImGuiComboFlags_HeightLarge)) {
+                ImGui::TextDisabled("Stereo");
+                for (int c = 0; c + 1 < static_cast<int>(audio::AudioEngine::kMaxInputs); c += 2) {
+                    char item[32];
+                    std::snprintf(item, sizeof(item), "In %d+%d", c + 1, c + 2);
+                    if (ImGui::Selectable(item, in.stereo && in.first_channel == c)) {
+                        (void)bus_.set_track_input(tid, c, true, in.monitor);
+                    }
+                }
+                ImGui::TextDisabled("Mono");
+                for (int c = 0; c < static_cast<int>(audio::AudioEngine::kMaxInputs); ++c) {
+                    char item[32];
+                    std::snprintf(item, sizeof(item), "In %d", c + 1);
+                    if (ImGui::Selectable(item, !in.stereo && in.first_channel == c)) {
+                        (void)bus_.set_track_input(tid, c, false, in.monitor);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Recording input (engine inputs in_1..in_8 are connected in "
+                                  "Settings > Audio)");
+            }
+            const float bw = (inner_w - 2.0F * scale) * 0.5F;
+            if (small_toggle("R", armed, IM_COL32(190, 45, 45, 255), ImVec2(bw, 0.0F))) {
+                (void)bus_.set_track_armed(tid, !armed);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Record arm");
+            }
+            ImGui::SameLine(0.0F, 2.0F * scale);
+            if (small_toggle("IN", in.monitor, palette::kAccentDim, ImVec2(bw, 0.0F))) {
+                (void)bus_.set_track_input(tid, in.first_channel, in.stereo, !in.monitor);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Input monitoring: hear the input through this track");
+            }
+            // Input level meter
+            float peak = engine_.input_peak(static_cast<std::size_t>(in.first_channel));
+            if (in.stereo) {
+                peak = std::max(peak, engine_.input_peak(static_cast<std::size_t>(in.first_channel) + 1U));
+            }
+            const ImVec2 m0 = ImGui::GetCursorScreenPos();
+            const float mh = 4.0F * scale;
+            ImDrawList* mdl = ImGui::GetWindowDrawList();
+            mdl->AddRectFilled(m0, ImVec2(m0.x + inner_w, m0.y + mh), IM_COL32(30, 32, 38, 255));
+            const float frac = std::clamp(peak, 0.0F, 1.0F);
+            const ImU32 col = frac > 0.89F   ? IM_COL32(230, 60, 60, 255)
+                              : armed        ? IM_COL32(230, 120, 60, 255)
+                                             : IM_COL32(80, 190, 110, 255);
+            mdl->AddRectFilled(m0, ImVec2(m0.x + inner_w * frac, m0.y + mh), col);
+            ImGui::Dummy(ImVec2(inner_w, mh));
+        }
+    }
+
     if (is_source) {
         for (std::uint8_t s_idx = 0; s_idx < 2; ++s_idx) {
             const audio::SendSlot& slot = strip.send(s_idx);

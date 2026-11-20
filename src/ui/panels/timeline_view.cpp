@@ -1,5 +1,6 @@
 #include "ui/panels/timeline_view.hpp"
 
+#include "core/audio_stretch.hpp"
 #include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "ui/theme.hpp"
@@ -215,7 +216,7 @@ void TimelineView::draw() {
                          static_cast<double>(pixels_per_beat_)));
         if (const ImGuiPayload* wav_payload = ImGui::AcceptDragDropPayload("BACCAN_WAV_PATH")) {
             const std::filesystem::path wav_path(static_cast<const char*>(wav_payload->Data));
-            if (auto buf = core::load_wav_file(wav_path); buf != nullptr && buf->frame_count() > 0) {
+            if (auto buf = core::load_audio_file(wav_path); buf != nullptr && buf->frame_count() > 0) {
                 std::uint32_t target_tid = 0;
                 if (const core::TrackModel* sel = proj.find_track(selected_track_id_);
                     sel != nullptr && sel->kind == core::TrackCategory::Audio) {
@@ -619,8 +620,9 @@ void TimelineView::draw() {
                     const float px = draw_x0 + static_cast<float>(c) * 2.0F;
                     const double rel = std::clamp(
                         static_cast<double>((px - cx0) / std::max(1.0F, cx1 - cx0)), 0.0, 1.0);
+                    const core::ClipReadParams rp = core::clip_read_params(clip);
                     const double src_beat =
-                        clip.source_offset_beats + rel * clip.length_beats;
+                        rp.offset_beats_in_buffer + rel * clip.length_beats * rp.read_rate;
                     const auto f_pos = static_cast<std::size_t>(
                         std::max(0.0, src_beat * frames_per_beat));
                     if (f_pos >= n_frames) {

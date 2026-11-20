@@ -402,6 +402,8 @@ std::optional<json> build_resource_track_detail(
             {"notes", std::move(notes_arr)},
             {"audio_path", clip.audio_path},
             {"source_offset_beats", clip.source_offset_beats},
+            {"playback_rate", clip.playback_rate},
+            {"preserve_pitch", clip.preserve_pitch},
         });
     }
 
@@ -780,6 +782,54 @@ json build_tools_list() {
                         {"start_beat", {{"type", "number"}}},
                         {"length_beats", {{"type", "number"}}},
                         {"source_offset_beats", {{"type", "number"}}},
+                        {"playback_rate", {{"type", "number"},
+                                           {"description", "Source speed (1 = original, 2 = twice as fast)"}}},
+                        {"preserve_pitch", {{"type", "boolean"},
+                                            {"description", "true: time-stretch; false: varispeed"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "track_arm"},
+                {"description", "Arms / disarms an Audio track for recording."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "armed"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"armed", {{"type", "boolean"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "track_set_input"},
+                {"description",
+                 "Sets the recording input of an Audio track: first_input (1-based engine input "
+                 "in_1..in_8), stereo pair or mono, and input monitoring."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"first_input", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8}}},
+                        {"stereo", {{"type", "boolean"}}},
+                        {"monitor", {{"type", "boolean"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "transport_record"},
+                {"description",
+                 "Starts or stops recording every armed Audio track from its own input. On stop, "
+                 "each take becomes a WAV next to the project and an audio clip (undoable)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"action"})},
+                    {"properties", {
+                        {"action", {{"type", "string"}, {"enum", json::array({"start", "stop"})}}},
+                        {"count_in", {{"type", "boolean"}}},
+                        {"punch", {{"type", "boolean"},
+                                   {"description", "keep only the part inside the loop region"}}},
                     }},
                 }},
             },
@@ -1300,7 +1350,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const double start_beat      = std::max(0.0, args.value("start_beat", 0.0));
             const double offset_beats    = std::max(0.0, args.value("source_offset_beats", 0.0));
             std::shared_ptr<core::AudioClipBuffer> buf =
-                audio_path.empty() ? nullptr : core::load_wav_file(audio_path);
+                audio_path.empty() ? nullptr : core::load_audio_file(audio_path);
             if (buf == nullptr || buf->frame_count() == 0) {
                 return make_jsonrpc_result(id, make_tool_response(
                     {{"error", "Cannot read WAV file: " + audio_path}}, true)).dump();
@@ -1308,14 +1358,16 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const double bpm = std::max(1.0, bus_.model().transport.bpm);
             const double file_beats = static_cast<double>(buf->frame_count()) /
                                       static_cast<double>(buf->sample_rate) * (bpm / 60.0);
+            const double rate = std::clamp(args.value("playback_rate", 1.0), 0.25, 4.0);
             const double length_beats =
                 args.contains("length_beats") && args["length_beats"].is_number()
                     ? args["length_beats"].get<double>()
-                    : std::max(0.25, file_beats - offset_beats);
+                    : std::max(0.25, (file_beats - offset_beats) / rate);
             const std::string name = args.value(
                 "name", std::filesystem::path(audio_path).stem().string());
             const std::uint32_t clip_id = bus_.create_audio_clip(
-                track_id, name, start_beat, length_beats, audio_path, std::move(buf), offset_beats);
+                track_id, name, start_beat, length_beats, audio_path, std::move(buf), offset_beats,
+                rate, args.value("preserve_pitch", true));
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", clip_id != 0U},
                 {"clip_id", clip_id},
@@ -1323,6 +1375,49 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"length_beats", length_beats},
                 {"file_length_beats", file_beats},
             }, clip_id == 0U)).dump();
+        }
+
+        if (tool_name == "track_arm") {
+            const bool ok = bus_.set_track_armed(args.value("track_id", 0U),
+                                                 args.value("armed", true));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "track_set_input") {
+            const std::uint32_t tid = args.value("track_id", 0U);
+            const core::TrackModel* t = bus_.model().find_track(tid);
+            if (t == nullptr || t->kind != core::TrackCategory::Audio) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"error", "track_id must be an Audio track"}}, true)).dump();
+            }
+            const int first = args.contains("first_input")
+                                  ? std::clamp(args.value("first_input", 1), 1, 8) - 1
+                                  : t->input.first_channel;
+            (void)bus_.set_track_input(tid, first, args.value("stereo", t->input.stereo),
+                                       args.value("monitor", t->input.monitor));
+            const core::TrackInputModel& in = bus_.model().find_track(tid)->input;
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", true}, {"first_input", in.first_channel + 1}, {"stereo", in.stereo},
+                {"monitor", in.monitor},
+            })).dump();
+        }
+
+        if (tool_name == "transport_record") {
+            const std::string action = args.value("action", std::string{"start"});
+            if (action == "start") {
+                const std::size_t n = audio::start_recording(
+                    engine_, bus_, *recording_session_,
+                    audio::RecordOptions{args.value("count_in", false), args.value("punch", false)});
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", n > 0U}, {"recording_tracks", n}}, n == 0U)).dump();
+            }
+            const std::filesystem::path dir =
+                recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings";
+            const std::size_t clips =
+                audio::stop_recording_and_commit(engine_, bus_, *recording_session_, dir);
+            return make_jsonrpc_result(id, make_tool_response(
+                {{"ok", true}, {"clips_created", clips}, {"directory", dir.string()},
+                 {"dropped_frames", recording_session_->dropped_frames}})).dump();
         }
 
         if (tool_name == "transport_set_loop") {
@@ -1883,7 +1978,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
 
             std::shared_ptr<const core::AudioClipBuffer> buf = src_clip->audio_buffer;
             if (buf == nullptr && !src_clip->audio_path.empty()) {
-                buf = core::load_wav_file(src_clip->audio_path);
+                buf = core::load_audio_file(src_clip->audio_path);
             }
             if (buf == nullptr || buf->frame_count() == 0U) {
                 return make_jsonrpc_result(id, make_tool_response({
@@ -1954,7 +2049,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
 
             std::shared_ptr<const core::AudioClipBuffer> buf = src_clip->audio_buffer;
             if (buf == nullptr && !src_clip->audio_path.empty()) {
-                buf = core::load_wav_file(src_clip->audio_path);
+                buf = core::load_audio_file(src_clip->audio_path);
             }
             if (buf == nullptr || buf->frame_count() == 0U) {
                 return make_jsonrpc_result(id, make_tool_response({

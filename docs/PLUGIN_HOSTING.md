@@ -84,3 +84,24 @@ flowchart LR
 | **Control** | Unix domain socket | Binary loading, state save/restore, GUI open/resize |
 | **Audio data** | POSIX shared memory (`shm_open` + `mmap`) | float32 multichannel buffers, MIDI/parameter events of the block |
 | **Sync** | Lightweight semaphores / futex with **timeout** | If the worker does not answer in time → automatic slot bypass, playback continues |
+
+## Wine 10 + yabridge 5.1.1: mouse offset (XWayland)
+
+**Symptom:** a Windows plugin editor (e.g. reFX Nexus) opens and draws correctly, but clicks and hover land at the wrong place as soon as the editor window is not in the top-left corner of the screen.
+
+**Cause:** regression in Wine ≥ 9.22 combined with yabridge 5.1.1 on XWayland ([Wine #57603](https://bugs.winehq.org/show_bug.cgi?id=57603)). It cannot be fixed from the host: Baccan sending correct synthetic `ConfigureNotify` events to the Wine window has no effect.
+
+**Fix:** use a yabridge build that includes [PR #462](https://github.com/robbert-vdh/yabridge/pull/462) (merged 2026-01-11, verified with master `7529c2d`). Only `libyabridge-vst3.so`, `yabridge-host.exe` and `yabridge-host.exe.so` need replacing:
+
+```bash
+sudo apt install meson wine64-tools libwine-dev
+git clone https://github.com/robbert-vdh/yabridge && cd yabridge
+git checkout 7529c2d
+meson setup build --buildtype=release --cross-file=cross-wine.conf -Dbitbridge=false -Dclap=false
+ninja -C build
+cp -a ~/.local/share/yabridge ~/.local/share/yabridge.bak          # backup
+cp build/libyabridge-vst3.so build/yabridge-host.exe build/yabridge-host.exe.so ~/.local/share/yabridge/
+```
+
+The optional installer step (ROADMAP M20, D-011) automates this. Re-check after `yabridgectl` updates, which may restore the old files.
+

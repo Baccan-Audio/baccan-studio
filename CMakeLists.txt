@@ -46,6 +46,7 @@ add_library(baccan_core STATIC
     src/core/wav_io.cpp
     src/core/project_io.cpp
     src/core/base64.cpp
+    src/core/audio_stretch.cpp
     src/core/flp_reader.cpp
     src/core/flp_import.cpp
 )
@@ -56,7 +57,8 @@ target_include_directories(baccan_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/baccan-drums/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json PRIVATE baccan::warnings)
+target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json
+                                  PRIVATE baccan_audio_decoders baccan::warnings)
 
 # --------------------------------------------------------------------------------------------
 # baccan_audio — real-time DSP engine, graph, built-in devices, CLAP/VST3 host, MCP & Extensions
@@ -80,6 +82,8 @@ set(BACCAN_AUDIO_RT_SOURCES
 add_library(baccan_audio STATIC
     ${BACCAN_AUDIO_RT_SOURCES}
     src/plugins/sandbox_host.cpp
+    src/audio/recording_session.cpp
+    src/audio/alsa_backend.cpp
     src/plugins/vst3_host.cpp
     src/plugins/plugin_scanner.cpp
     src/plugins/wine_plugins.cpp
@@ -92,7 +96,7 @@ target_compile_options(baccan_audio PRIVATE -fno-rtti)
 set_source_files_properties(${BACCAN_AUDIO_RT_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-exceptions")
 target_link_libraries(baccan_audio
     PUBLIC  baccan_core baccan::clap_headers
-    PRIVATE PkgConfig::JACK ${CMAKE_DL_LIBS} baccan::warnings)
+    PRIVATE PkgConfig::JACK PkgConfig::ALSA ${CMAKE_DL_LIBS} baccan::warnings)
 
 # --------------------------------------------------------------------------------------------
 # baccan_ui — SDL3 + OpenGL + Dear ImGui shell and panels

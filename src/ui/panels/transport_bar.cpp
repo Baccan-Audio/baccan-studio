@@ -26,39 +26,25 @@ bool toggle_button(const char* label, bool active, ImU32 active_color) {
     return pressed;
 }
 
-void commit_recorded_take(audio::AudioEngine& engine, core::CommandBus& bus) {
-    auto take = engine.stop_recording_capture();
-    if (!take.has_value() || take->buffer == nullptr || take->buffer->frame_count() == 0) {
-        return;
-    }
-
-    const std::filesystem::path rec_dir = core::config_dir() / "recordings";
-    std::error_code ec;
-    std::filesystem::create_directories(rec_dir, ec);
-
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
-    const std::filesystem::path wav_path = rec_dir / ("rec_" + std::to_string(now_ms) + ".wav");
-
-    const std::size_t frames = take->buffer->frame_count();
-    const std::uint32_t sample_rate =
-        take->buffer->sample_rate > 0 ? take->buffer->sample_rate : 48000U;
-    (void)core::write_wav_file(wav_path, take->buffer->samples_l.data(),
-                               take->buffer->samples_r.data(), frames, sample_rate);
-
-    const double dur_sec =
-        static_cast<double>(frames) / std::max(1.0, static_cast<double>(sample_rate));
-    const double dur_beats = std::max(0.25, dur_sec * (bus.model().transport.bpm / 60.0));
-    (void)bus.create_audio_clip(take->track_id, wav_path.stem().string(), take->start_beat,
-                                dur_beats, wav_path.string(), take->buffer);
-}
-
 } // namespace
 
 TransportBar::TransportBar(audio::AudioEngine& engine, core::CommandBus& command_bus) noexcept
     : engine_(engine)
     , bus_(command_bus) {
+}
+
+void TransportBar::toggle_record() {
+    if (engine_.is_capturing_audio()) {
+        stop_and_commit();
+        return;
+    }
+    (void)audio::start_recording(engine_, bus_, *session_, audio::RecordOptions{count_in, punch});
+}
+
+void TransportBar::stop_and_commit() {
+    const std::filesystem::path dir =
+        recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings";
+    (void)audio::stop_recording_and_commit(engine_, bus_, *session_, dir);
 }
 
 void TransportBar::draw_toolbar() {
@@ -73,41 +59,39 @@ void TransportBar::draw_toolbar() {
     if (ImGui::Button("Stop", ImVec2(ImGui::GetFrameHeight() * 2.4F, 0.0F))) {
         engine_.submit_command(audio::EngineCommand::make_stop());
         if (engine_.is_capturing_audio()) {
-            commit_recorded_take(engine_, bus_);
+            stop_and_commit();
         }
     }
     ImGui::SameLine();
-    if (toggle_button("Rec", recording, IM_COL32(170, 40, 40, 255))) {
-        if (!recording) {
-            std::uint32_t tid = 0;
-            const auto& tracks = bus_.model().tracks;
-            for (const core::TrackModel& trk : tracks) {
-                if (trk.kind == core::TrackCategory::Audio && trk.armed) {
-                    tid = trk.track_id;
-                    break;
-                }
-            }
-            if (tid == 0) {
-                for (const core::TrackModel& trk : tracks) {
-                    if (trk.kind == core::TrackCategory::Audio) {
-                        tid = trk.track_id;
-                        break;
-                    }
-                }
-            }
-            if (tid == 0) {
-                tid = bus_.create_track(core::TrackCategory::Audio, "Rec Audio", 0xD45555FF);
-                if (tid != 0) {
-                    (void)bus_.set_track_armed(tid, true);
-                }
-            }
-            if (tid != 0) {
-                (void)engine_.begin_recording_capture(tid, tp.beat_position());
-            }
-            engine_.submit_command(audio::EngineCommand::make_recording(true));
-        } else {
-            engine_.submit_command(audio::EngineCommand::make_recording(false));
-            commit_recorded_take(engine_, bus_);
+    const bool capturing = engine_.is_capturing_audio();
+    const bool counting = engine_.is_counting_in();
+    if (toggle_button(counting ? "1..2.." : "Rec", recording || capturing,
+                      IM_COL32(170, 40, 40, 255))) {
+        toggle_record();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Record every armed Audio track from its own input (R)");
+    }
+    ImGui::SameLine();
+    if (toggle_button("Count", count_in, palette::kAccentDim)) {
+        count_in = !count_in;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Count-in: one bar of clicks before recording starts");
+    }
+    ImGui::SameLine();
+    if (toggle_button("Punch", punch, palette::kAccentDim)) {
+        punch = !punch;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Punch in/out: keep only what is recorded inside the loop region");
+    }
+    if (session_->dropped_frames > 0U && !capturing) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.95F, 0.35F, 0.35F, 1.0F), "Rec lost %llu frames",
+                           static_cast<unsigned long long>(session_->dropped_frames));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("The disk/collector thread could not keep up during the last take.");
         }
     }
 

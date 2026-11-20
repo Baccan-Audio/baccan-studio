@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/recording_session.hpp"
 #include "core/command_bus.hpp"
 
 #include <atomic>
@@ -72,6 +73,7 @@ public:
     ///  - Streamable HTTP: `POST /mcp` with a JSON-RPC body → JSON response (202 for notifications)
     ///  - Legacy SSE: `GET /sse` event stream + `POST /messages?session_id=…`
     /// Requests whose Host/Origin is not loopback are rejected (DNS-rebinding protection).
+    /// `port` 0 binds an ephemeral port (see http_port()).
     bool start_http_server(std::uint16_t port);
     void stop_http_server();
     [[nodiscard]] bool is_http_running() const noexcept {
@@ -82,6 +84,14 @@ public:
     /// Settings bridge used by the `baccan://settings` resource and the `settings_set` tool.
     /// `getter` returns the settings JSON; `setter` validates and schedules a JSON merge-patch
     /// (it must not stop the MCP server synchronously), returning false with an error message.
+    /// M17: recording session shared with the transport bar and where takes are written
+    /// (defaults: an internal session and `<config>/recordings`).
+    void set_recording_context(audio::RecordingSession* session,
+                               std::function<std::filesystem::path()> recordings_dir) {
+        recording_session_ = session;
+        recordings_dir_ = std::move(recordings_dir);
+    }
+
     using SettingsGetter = std::function<std::string()>;
     using SettingsSetter = std::function<bool(const std::string& patch_json, std::string& error)>;
     void set_settings_handlers(SettingsGetter getter, SettingsSetter setter);
@@ -121,6 +131,9 @@ private:
     std::thread           http_thread_;
 
     std::function<void()> wake_;
+    audio::RecordingSession own_recording_session_;
+    audio::RecordingSession* recording_session_ = &own_recording_session_;
+    std::function<std::filesystem::path()> recordings_dir_;
     SettingsGetter settings_getter_;
     SettingsSetter settings_setter_;
 

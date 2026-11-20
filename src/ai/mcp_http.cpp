@@ -205,6 +205,13 @@ bool McpServer::start_http_server(std::uint16_t port) {
         ::close(fd);
         return false;
     }
+    if (port == 0) { // ephemeral port (tests): report the one the kernel picked
+        sockaddr_in bound{};
+        socklen_t len = sizeof(bound);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) == 0) {
+            port = ntohs(bound.sin_port);
+        }
+    }
     http_fd_ = fd;
     http_port_ = port;
     http_running_.store(true, std::memory_order_release);

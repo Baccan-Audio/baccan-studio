@@ -1,5 +1,6 @@
 #include "ui/settings_window.hpp"
 
+#include "audio/alsa_backend.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "ui/renderer.hpp"
 #include "ui/theme.hpp"
@@ -275,6 +276,14 @@ void SettingsWindow::refresh_ports() {
     playback_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::AudioPlayback);
     capture_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::AudioCapture);
     midi_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::MidiSource);
+    alsa_play_.clear();
+    for (const auto& d : audio::AlsaBackend::list_pcm_devices(false)) {
+        alsa_play_.emplace_back(d.name, d.description);
+    }
+    alsa_cap_.clear();
+    for (const auto& d : audio::AlsaBackend::list_pcm_devices(true)) {
+        alsa_cap_.emplace_back(d.name, d.description);
+    }
     ports_loaded_ = true;
 }
 
@@ -291,9 +300,9 @@ void SettingsWindow::draw_audio() {
     }
 
     ImGui::SeparatorText("Engine status");
-    const bool connected = tel.jack_connected.load();
+    const bool live = tel.jack_connected.load() || host_.engine.is_alsa();
     ImGui::Text("Backend: %s", host_.engine.backend_name().c_str());
-    if (connected) {
+    if (live) {
         ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "Running");
     } else {
         ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F),
@@ -311,6 +320,49 @@ void SettingsWindow::draw_audio() {
                 sr > 0U ? 1000.0 * buf / sr : 0.0);
     ImGui::Text("CPU load: %.1f %%   Xruns: %u", static_cast<double>(tel.cpu_load_percent.load()),
                 tel.xrun_count.load());
+
+    ImGui::SeparatorText("Backend");
+    {
+        static constexpr std::array<const char*, 3> kKeys{"auto", "jack", "alsa"};
+        static constexpr std::array<const char*, 3> kNames{
+            "Automatic (JACK / PipeWire, fallback ALSA)", "JACK / PipeWire", "Direct ALSA"};
+        int cur = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (audio_edit_.backend == kKeys[static_cast<std::size_t>(i)]) {
+                cur = i;
+            }
+        }
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18.0F);
+        if (ImGui::Combo("Audio backend", &cur, kNames.data(), static_cast<int>(kNames.size()))) {
+            audio_edit_.backend = kKeys[static_cast<std::size_t>(cur)];
+        }
+        if (audio_edit_.backend != "jack") {
+            const auto alsa_combo = [](const char* lbl, std::string& val, bool allow_none,
+                                       const std::vector<std::pair<std::string, std::string>>& list) {
+                ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
+                const char* prev = val.empty() ? (allow_none ? "None" : "default") : val.c_str();
+                if (ImGui::BeginCombo(lbl, prev)) {
+                    if (allow_none && ImGui::Selectable("None", val.empty())) {
+                        val.clear();
+                    }
+                    for (const auto& [name, desc] : list) {
+                        std::string item = desc.empty() ? name : name + "  —  " + desc;
+                        if (ImGui::Selectable(item.c_str(), val == name)) {
+                            val = name;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            };
+            alsa_combo("ALSA output", audio_edit_.alsa_playback, false, alsa_play_);
+            alsa_combo("ALSA input", audio_edit_.alsa_capture, true, alsa_cap_);
+            int periods = static_cast<int>(audio_edit_.alsa_periods);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0F);
+            if (ImGui::SliderInt("ALSA periods", &periods, 2, 4)) {
+                audio_edit_.alsa_periods = static_cast<std::uint32_t>(periods);
+            }
+        }
+    }
 
     ImGui::SeparatorText("Requested format");
     {
@@ -375,15 +427,30 @@ void SettingsWindow::draw_audio() {
         set_pair(audio_edit_.output_ports, out_l, out_r);
     }
     ImGui::Checkbox("Connect recording inputs", &audio_edit_.auto_connect_inputs);
+    help_marker("Baccan has 8 mono inputs (in_1..in_8). Tracks record from one input or a "
+                "stereo pair (Mixer > input selector). Automatic = physical capture ports in order.");
     if (audio_edit_.auto_connect_inputs) {
-        std::string in_l = ports_pair(audio_edit_.input_ports, 0);
-        std::string in_r = ports_pair(audio_edit_.input_ports, 1);
-        ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
-        bool in_changed = port_combo("Input L", in_l, capture_ports_);
-        ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
-        in_changed |= port_combo("Input R", in_r, capture_ports_);
+        bool in_changed = false;
+        std::array<std::string, audio::AudioEngine::kMaxInputs> ins{};
+        for (std::size_t i = 0; i < ins.size(); ++i) {
+            ins[i] = i < audio_edit_.input_ports.size() ? audio_edit_.input_ports[i] : std::string{};
+        }
+        for (std::size_t i = 0; i < ins.size(); ++i) {
+            char lbl[32];
+            std::snprintf(lbl, sizeof(lbl), "Input %zu", i + 1);
+            ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
+            in_changed |= port_combo(lbl, ins[i], capture_ports_);
+        }
         if (in_changed) {
-            set_pair(audio_edit_.input_ports, in_l, in_r);
+            audio_edit_.input_ports.clear();
+            std::size_t last = 0;
+            for (std::size_t i = 0; i < ins.size(); ++i) {
+                if (!ins[i].empty()) {
+                    last = i + 1;
+                }
+            }
+            // Keep explicit entries up to the last one set (empty = not connected).
+            audio_edit_.input_ports.assign(ins.begin(), ins.begin() + static_cast<std::ptrdiff_t>(last));
         }
     }
 
@@ -834,8 +901,9 @@ void SettingsWindow::draw_interface() {
         s.video_driver = static_cast<core::VideoDriverPreference>(driver);
         host_.mark_dirty();
     }
-    help_marker("Applied at the next start. Plugin windows need X11, which is why XWayland is "
-                "the default on Wayland sessions.");
+    help_marker("Applied at the next start. XWayland stays the default on Wayland sessions. On native "
+                "Wayland, detached panels float inside the main window and plugin editors open "
+                "on XWayland.");
     ImGui::SeparatorText("Renderer");
     if (host_.renderer_description) {
         ImGui::Text("Active: %s", host_.renderer_description().c_str());

@@ -206,6 +206,8 @@ struct AppShell::Impl {
     PianoRollView* piano_roll = nullptr;
     BrowserPanel* browser_panel = nullptr;
     TimelineView* timeline = nullptr;
+    TransportBar* transport_bar = nullptr;
+    audio::RecordingSession recording_session; ///< M17, shared by transport bar and MCP
     std::unique_ptr<SettingsWindow> settings_window;
     /// Settings changed through MCP `settings_set`: applied (diffed) on the next frame.
     std::optional<core::AppSettings> settings_before_external_change;
@@ -451,6 +453,12 @@ void AppShell::Impl::export_wav_to_disk(const std::filesystem::path& path) {
 
 audio::AudioEngine::BackendConfig AppShell::Impl::backend_config() const {
     audio::AudioEngine::BackendConfig cfg;
+    cfg.backend = settings.audio.backend == "alsa"   ? audio::AudioEngine::Backend::Alsa
+                  : settings.audio.backend == "jack" ? audio::AudioEngine::Backend::Jack
+                                                     : audio::AudioEngine::Backend::Auto;
+    cfg.alsa_playback = settings.audio.alsa_playback;
+    cfg.alsa_capture = settings.audio.alsa_capture;
+    cfg.alsa_periods = settings.audio.alsa_periods;
     cfg.requested_buffer_size = settings.audio.requested_buffer_size;
     cfg.requested_sample_rate = settings.audio.requested_sample_rate;
     cfg.output_ports = settings.audio.output_ports;
@@ -1214,7 +1222,14 @@ int AppShell::run() {
     dev_panel->set_plugin_window_manager(&s.plugin_windows);
     s.device_panel = dev_panel.get();
 
-    s.panels.add(std::make_unique<TransportBar>(s.audio_engine, s.command_bus));
+    auto transport = std::make_unique<TransportBar>(s.audio_engine, s.command_bus);
+    s.transport_bar = transport.get();
+    const auto recordings_dir = [&s]() {
+        return audio::recordings_directory(s.active_project_path, s.config_dir);
+    };
+    s.transport_bar->set_recording_context(&s.recording_session, recordings_dir);
+    s.mcp_server.set_recording_context(&s.recording_session, recordings_dir);
+    s.panels.add(std::move(transport));
     auto browser = std::make_unique<BrowserPanel>(s.audio_engine, s.command_bus);
     s.browser_panel = browser.get();
     s.panels.add(std::move(browser));
@@ -1270,6 +1285,7 @@ int AppShell::run() {
             }
         }
         s.last_frame_start = std::chrono::steady_clock::now();
+        s.plugin_windows.poll_x11_events();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type != SDL_EVENT_USER) {

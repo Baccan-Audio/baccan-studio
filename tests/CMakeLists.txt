@@ -60,6 +60,7 @@ add_executable(baccan_tests
     audio/test_first_playable.cpp
     audio/test_automation_m6.cpp
     audio/test_async_loading.cpp
+    audio/test_recording_m17.cpp
     plugins/test_plugins_m4.cpp
     plugins/test_wine_plugins.cpp
     ai/test_mcp_and_extensions_m5.cpp
@@ -70,7 +71,8 @@ target_compile_definitions(baccan_tests PRIVATE
     BACCAN_TEST_PLUGINS_DIR="${BACCAN_TEST_PLUGINS_OUTPUT_DIR}"
     BACCAN_TEST_WORKER_EXE="$<TARGET_FILE:baccan-plugin-worker>"
     BACCAN_HELLO_EXT_SO="$<TARGET_FILE:hello_baccan_ext>"
-    BACCAN_MCP_CLIENT_SCRIPT="${CMAKE_SOURCE_DIR}/tools/test_mcp_client.py")
+    BACCAN_MCP_CLIENT_SCRIPT="${CMAKE_SOURCE_DIR}/tools/test_mcp_client.py"
+    BACCAN_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data")
 target_link_libraries(baccan_tests PRIVATE baccan_core baccan_audio Catch2::Catch2WithMain baccan::warnings)
 add_dependencies(baccan_tests
     baccan-plugin-worker

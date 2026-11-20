@@ -41,7 +41,14 @@ SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11"); // configurable via settings / enviro
 ```
 
 This guarantees absolute multi-monitor positioning and plugin GUI embedding via XID (`clap_gui->set_parent()`, `IPlugView::attached()`).
-Native Wayland support is in the post-0.1 backlog.
+
+### Native Wayland (M19, opt-in)
+
+Select **Native Wayland** in Settings → Interface (or `BACCAN_VIDEO_DRIVER=wayland`, `--renderer=vulkan|opengl`; applied at next start). X11/XWayland stays the default on Wayland sessions. Verified with both renderers (Vulkan and OpenGL). Limitations:
+
+- **Detached panels:** ImGui's SDL3 backend does not support platform viewports on Wayland (no global mouse state, no client-side window positioning). A "detached" panel therefore becomes a **floating window inside the main window** (button reads *Float*); state and geometry are still persisted, and the panel becomes a real OS window again when running on X11.
+- **Plugin editors:** they need an X11 parent window. Under native Wayland Baccan creates the editor host window itself on **XWayland** (libX11 loaded at runtime; close and resize are handled), so CLAP/VST3 and yabridge/Wine editors keep working. If no XWayland display is available the editor refuses to open (clear message on stderr) instead of handing the plugin a bogus parent id.
+- Windows plugins additionally need a yabridge build with the XWayland mouse-offset fix, see [PLUGIN_HOSTING.md](PLUGIN_HOSTING.md#wine-10--yabridge-511-mouse-offset-xwayland).
 
 ## Panels
 

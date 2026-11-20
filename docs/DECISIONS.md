@@ -74,3 +74,21 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
   - Vulkan support is optional at build time (`find_package(Vulkan)`); without it a stub keeps OpenGL-only builds working.
   - Present mode: FIFO with VSync, MAILBOX/IMMEDIATE without (swapchain rebuilt at runtime). The main swapchain has `TRANSFER_SRC` usage so `--screenshot` works on both backends.
 - **Consequences:** both backends render the same ImGui draw data, including detached panels (multi-viewport, backend-managed swapchains). Plugin editor windows are plain X11/SDL windows and are unaffected.
+
+## D-011 — Windows plugin editors: yabridge from source, X11-only embedding (M19/M20)
+
+- **Status:** Accepted (2026-11-20)
+- **Context:** with Wine 10.0 and yabridge 5.1.1 under XWayland (GNOME/mutter), embedded Windows editors (reFX Nexus) registered mouse input as if the window were at screen position (0,0). Verified with real pointer events (`/dev/uinput`): moving the editor window made clicks land at the wrong widget. Synthetic `ConfigureNotify` events sent from Baccan (to the host window and every descendant, incl. the Wine window) reached Wine with correct root coordinates but were ignored, and `editor_coordinate_hack` / `editor_xembed` did not help, so the defect is not fixable host-side. Upstream: Wine regression since 9.22 ([Wine #57603](https://bugs.winehq.org/show_bug.cgi?id=57603)); fixed in yabridge master by [PR #462](https://github.com/robbert-vdh/yabridge/pull/462) (merged 2026-01-11), not yet part of a release (latest is 5.1.1, 2024-11-04).
+- **Decision:**
+  - No workaround code in Baccan. Windows plugin support requires a yabridge build containing PR #462 (verified with master `7529c2d`).
+  - The (optional) installer builds a pinned yabridge commit from source on the user's machine (GPL-3: no binaries are redistributed), with backup/restore of `~/.local/share/yabridge`, a dependency check and no implicit `sudo`. It prefers an official release newer than 5.1.1 when available.
+  - Native Wayland (M19) does not change this: Wine/yabridge editors are X11 windows embedded by reparenting into an X11 parent, so plugin windows stay on XWayland.
+- **Consequences:** Windows plugins work on Wayland sessions through XWayland; a pure-Wayland build must provide an XWayland path for plugin windows or refuse to open them.
+
+## D-012 — Native Wayland: floating panels instead of detached OS windows (M19)
+
+- **Status:** Accepted (2026-11-20)
+- **Context:** M19 asked for native Wayland "with detached panels". ImGui's SDL3 backend does not enable platform viewports on Wayland (no global mouse state, clients cannot position windows), so no extra OS windows can be created (verified: one viewport only, with Vulkan and OpenGL).
+- **Decision:** reduced acceptance. On drivers without platform viewports a "detached" panel is a **floating window inside the main window** (button *Float*); the persisted `detached` flag means "not docked" there, geometry saved on X11 is clamped into the main window. Plugin editors are unaffected: they use X11 windows created on XWayland (D-011). X11/XWayland remains the default.
+- **Consequences:** real detached OS windows on native Wayland would require a patched SDL3 backend with virtual viewport positions (compositor-managed windows, per-window mouse coordinates). Tracked as a possible follow-up, not part of `v0.3.0`.
+

@@ -25,6 +25,7 @@ enum class EngineCommandType : std::uint8_t {
     SetSendEnabled,
     SetSendPreFader,
     SetDeviceParam,
+    StartCountIn, ///< M17: metronome-only bar(s) before the transport starts (float_a = beats)
 };
 
 /// Fixed-size, trivially-copyable command packet for the UI → Audio SPSC queue (SPEC RT-5).
@@ -80,6 +81,14 @@ struct EngineCommand {
         cmd.u8_a = enabled ? 1U : 0U;
         cmd.float_a = start_beats;
         cmd.float_b = end_beats;
+        return cmd;
+    }
+
+    static constexpr EngineCommand make_count_in(float beats, bool record) noexcept {
+        EngineCommand cmd;
+        cmd.type = EngineCommandType::StartCountIn;
+        cmd.float_a = beats;
+        cmd.u8_a = record ? 1U : 0U;
         return cmd;
     }
 

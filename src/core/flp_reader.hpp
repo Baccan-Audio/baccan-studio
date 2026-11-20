@@ -37,6 +37,22 @@ struct Channel {
     std::uint32_t color_bgr = 0x5F5F5F;
     bool has_color = false;
     bool enabled = true;
+    /// Sampler / audio clip: time-stretch mode (event 215 @108; 0 = resample, -2 = unknown).
+    int stretch_mode = -2;
+    int root_note = 60; ///< Sampler root key (event 135), FL default C5 = MIDI 60
+    /// Automation clip channels (type 5): (beat, value 0..1) points, beats from clip start.
+    std::vector<std::pair<double, double>> automation_points;
+};
+
+/// Link between an automation clip channel and the parameter it drives (event 227).
+/// `destination` upper nibble: 0 = channel (low 12 bits = channel iid), 2 = mixer
+/// (bits 6-11 insert, bits 0-5 slot), 4 = global (tempo…). `parameter`: 0x8000|n = plugin
+/// parameter n; mixer: 0x1F00|id (0xC0 volume, 0xC1 pan, 0x01 slot mix, 0x00 slot state);
+/// channel: 0 volume, 1 pan; global: 5 tempo.
+struct RemoteController {
+    int source_channel = -1;
+    std::uint16_t parameter = 0;
+    std::uint16_t destination = 0;
 };
 
 struct Note {
@@ -88,6 +104,12 @@ struct TimeMarker {
     std::string name;
 };
 
+/// Playlist track header (events 238 / 239), first arrangement only.
+struct PlaylistTrack {
+    std::string name;
+    bool enabled = true;
+};
+
 struct Project {
     std::string fl_version; ///< e.g. "26.1.6.5639"
     int fl_major = 0;
@@ -101,6 +123,8 @@ struct Project {
     std::vector<PlaylistItem> playlist;
     std::vector<Insert> inserts; ///< index 0 = Master
     std::vector<TimeMarker> markers; ///< First arrangement only
+    std::vector<RemoteController> remotes;
+    std::vector<PlaylistTrack> playlist_tracks; ///< index = PlaylistItem::track
     std::size_t event_count = 0;
 
     [[nodiscard]] const Channel* find_channel(int iid) const noexcept;
