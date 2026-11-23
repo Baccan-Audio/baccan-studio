@@ -7,8 +7,7 @@
 namespace baccan::audio {
 
 void Transport::set_bpm(double bpm) noexcept {
-    const double clamped = std::clamp(bpm, kMinBpm, kMaxBpm);
-    bpm_.store(clamped, std::memory_order_release);
+    ui_map_ = core::TempoMap(std::clamp(bpm, kMinBpm, kMaxBpm));
 }
 
 void Transport::set_sample_rate(double sample_rate) noexcept {
@@ -38,16 +37,17 @@ void Transport::stop_and_rewind() noexcept {
     sample_pos_.store(0, std::memory_order_release);
 }
 
-void Transport::advance(std::uint32_t nframes) noexcept {
+void Transport::advance(std::uint32_t nframes, const core::TempoMap& map) noexcept {
     if (!playing_.load(std::memory_order_acquire)) {
         return;
     }
     std::uint64_t next_pos = sample_pos_.load(std::memory_order_relaxed) + nframes;
     if (loop_enabled_.load(std::memory_order_acquire)) {
+        const double sr = sample_rate_.load(std::memory_order_acquire);
         const std::uint64_t loop_end =
-            beats_to_samples(loop_end_beats_.load(std::memory_order_relaxed));
+            map.samples_at(loop_end_beats_.load(std::memory_order_relaxed), sr);
         const std::uint64_t loop_start =
-            beats_to_samples(loop_start_beats_.load(std::memory_order_relaxed));
+            map.samples_at(loop_start_beats_.load(std::memory_order_relaxed), sr);
         if (loop_end > loop_start && next_pos >= loop_end) {
             const std::uint64_t span = loop_end - loop_start;
             next_pos = loop_start + ((next_pos - loop_start) % span);
@@ -56,43 +56,32 @@ void Transport::advance(std::uint32_t nframes) noexcept {
     sample_pos_.store(next_pos, std::memory_order_release);
 }
 
-double Transport::samples_to_beats(std::uint64_t samples) const noexcept {
-    const double sr = sample_rate_.load(std::memory_order_acquire);
-    const double current_bpm = bpm_.load(std::memory_order_acquire);
-    if (sr <= 0.0) {
-        return 0.0;
-    }
-    return (static_cast<double>(samples) / sr) * (current_bpm / 60.0);
+double Transport::samples_to_beats(std::uint64_t samples, const core::TempoMap& map) const noexcept {
+    return map.beat_at_samples(samples, sample_rate_.load(std::memory_order_acquire));
 }
 
-std::uint64_t Transport::beats_to_samples(double beats) const noexcept {
-    if (beats <= 0.0) {
-        return 0;
-    }
-    const double sr = sample_rate_.load(std::memory_order_acquire);
-    const double current_bpm = bpm_.load(std::memory_order_acquire);
-    if (current_bpm <= 0.0) {
-        return 0;
-    }
-    return static_cast<std::uint64_t>(std::llround((beats * 60.0 / current_bpm) * sr));
+std::uint64_t Transport::beats_to_samples(double beats, const core::TempoMap& map) const noexcept {
+    return map.samples_at(beats, sample_rate_.load(std::memory_order_acquire));
 }
 
-double Transport::beat_position() const noexcept {
-    return samples_to_beats(sample_pos_.load(std::memory_order_acquire));
+double Transport::beat_position(const core::TempoMap& map) const noexcept {
+    return samples_to_beats(sample_pos_.load(std::memory_order_acquire), map);
 }
 
 void Transport::format_bar_beat_tick(char* buf, std::size_t buf_size) const noexcept {
     if (buf == nullptr || buf_size == 0) {
         return;
     }
+    // Main thread (display): bars follow the signature changes of the map; a beat is the
+    // denominator's note value (4/4: quarter, 6/8: eighth); ticks are 1/960 of a beat.
     const double beats = std::max(0.0, beat_position());
-    const int beats_per_bar = std::max(1, static_cast<int>(time_sig_numerator()));
-    const int total_whole_beats = static_cast<int>(std::floor(beats));
-    const int bar = (total_whole_beats / beats_per_bar) + 1;
-    const int beat_in_bar = (total_whole_beats % beats_per_bar) + 1;
-    const double frac = beats - std::floor(beats);
+    const auto pos = ui_map_.bar_at(beats);
+    const double beat_units = 4.0 / static_cast<double>(std::max<std::uint8_t>(1, pos.den));
+    const double in_bar = pos.beat_in_bar / beat_units;
+    const int beat_in_bar = static_cast<int>(std::floor(in_bar + 1e-9));
+    const double frac = std::max(0.0, in_bar - std::floor(in_bar + 1e-9));
     const int tick = std::clamp(static_cast<int>(frac * kTicksPerBeat), 0, kTicksPerBeat - 1);
-    std::snprintf(buf, buf_size, "%d.%d.%03d", bar, beat_in_bar, tick);
+    std::snprintf(buf, buf_size, "%d.%d.%03d", pos.bar, beat_in_bar + 1, tick);
 }
 
 } // namespace baccan::audio

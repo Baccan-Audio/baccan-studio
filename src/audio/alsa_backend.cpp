@@ -293,6 +293,13 @@ void AlsaBackend::thread_main() {
                            static_cast<std::uint8_t>(ev->data.control.param & 0x7F),
                            static_cast<std::uint8_t>(ev->data.control.value & 0x7F)};
                     len = 3;
+                } else if (ev->type == SND_SEQ_EVENT_PITCHBEND) {
+                    // ALSA delivers the bend as -8192..8191; MIDI wire format is 14-bit, centre 8192.
+                    const int raw = std::clamp(ev->data.control.value + 8192, 0, 16383);
+                    msg = {static_cast<std::uint8_t>(0xE0U | (ev->data.control.channel & 0x0FU)),
+                           static_cast<std::uint8_t>(raw & 0x7F),
+                           static_cast<std::uint8_t>((raw >> 7) & 0x7F)};
+                    len = 3;
                 }
                 if (len > 0) {
                     midi_(msg.data(), len);

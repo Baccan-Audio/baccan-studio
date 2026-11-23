@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/channel_strip.hpp"
+#include "audio/delay_line.hpp"
 #include "audio/engine_command.hpp"
 #include "audio/graveyard.hpp"
 #include "audio/rt_thread_pool.hpp"
@@ -27,6 +28,8 @@ struct ResolvedSend {
     ChannelStrip* source = nullptr;
     ChannelStrip* target_aux = nullptr;
     std::size_t send_index = 0;
+    std::size_t routed_index = 0; ///< index of `source` in `GraphPlan::routed` (mute / solo lookup)
+    DelayLine* delay = nullptr;   ///< M24 PDC: aligns this send with the Aux's slowest input
 };
 
 /// Pre-sorted timeline MIDI note event inside an immutable `GraphPlan` (SPEC CL-1).
@@ -44,6 +47,9 @@ struct ScheduledAudioClip {
     std::shared_ptr<const core::AudioClipBuffer> buffer;
     double source_offset_beats = 0.0; ///< offset inside `buffer`, in beats (see clip_read_params)
     double read_rate = 1.0;           ///< varispeed factor (1 when pre-stretched)
+    float gain = 1.0F;                ///< linear clip gain (M22)
+    double fade_in_beats = 0.0;       ///< linear fades in timeline beats (M22)
+    double fade_out_beats = 0.0;
 };
 
 /// Per-track timeline playback schedule compiled on the main thread.
@@ -52,6 +58,9 @@ struct TrackSchedule {
     ChannelStrip* strip = nullptr;
     std::vector<ScheduledMidiEvent> midi_events;
     std::vector<ScheduledAudioClip> audio_clips;
+    /// M25: controllers this track's lanes drive, with the value to restore when playback stops or
+    /// jumps (pitch bend centre, mod wheel 0, sustain off, ...). Only `type`, `key`, `velocity` are used.
+    std::vector<ScheduledMidiEvent> controller_resets;
 };
 
 /// Pre-sorted automation breakpoint inside an immutable `GraphPlan` (M6).
@@ -62,6 +71,7 @@ struct ScheduledAutomationPoint {
 
 /// Pre-compiled automation lane evaluated lock-free on the RT thread (M6).
 struct ScheduledAutomationLane {
+    std::uint32_t lane_id = 0; ///< M25: lets recording suspend the lane (`set_lane_override_rt`)
     ChannelStrip* strip = nullptr;
     core::AutomationTargetKind target_kind = core::AutomationTargetKind::StripGain;
     int slot_index = -1;
@@ -78,14 +88,35 @@ struct MonitorRoute {
     bool stereo = true;
 };
 
+/// M24: a Source or Group strip together with where its output goes (D-016).
+struct RoutedStrip {
+    ChannelStrip* strip = nullptr;
+    int parent = -1; ///< index into `GraphPlan::routed` of the Group it feeds; -1 = Master
+    DelayLine* out_delay = nullptr; ///< M24 PDC: aligns this output with its destination's slowest input
+};
+
 struct GraphPlan {
+    /// Source strips ordered by sidechain dependency: a strip keyed from another Source comes after
+    /// it. `source_wave_ends` marks the end index of each wave (strips of one wave are
+    /// independent and run in parallel; waves run one after another).
     std::vector<ChannelStrip*> sources;
+    std::vector<std::size_t> source_wave_ends;
+    std::vector<ChannelStrip*> groups; ///< topological order: a Group follows every strip feeding it
     std::vector<ChannelStrip*> auxes;
+    std::vector<DelayLine*> aux_out_delay; ///< M24 PDC, parallel to `auxes` (Aux -> Master)
+    std::uint32_t total_latency_samples = 0; ///< M24: latency of the whole mix at the Master output
+    /// Sources followed by `groups`, with output routing. RT scratch below is sized to match.
+    std::vector<RoutedStrip> routed;
+    std::vector<std::uint8_t> audible_scratch; ///< RT: per `routed` entry, mute / solo result
+    std::vector<std::uint8_t> solo_below_scratch;
     std::vector<ChannelStrip*> all_strips;
     ChannelStrip* master = nullptr;
-    std::vector<ResolvedSend> sends;
+    std::vector<ResolvedSend> sends;       ///< sends of Source strips
+    std::vector<ResolvedSend> group_sends; ///< sends of Group strips, in `groups` order
     std::vector<TrackSchedule> schedules;
     std::vector<ScheduledAutomationLane> automation_lanes;
+    /// M25: tempo / signature map the audio thread converts with (D-017); immutable once compiled.
+    core::TempoMap tempo{120.0};
 
     /// Objects removed in this topology revision; pushed to the Graveyard by the RT thread as soon
     /// as this plan replaces the previous plan.
@@ -130,10 +161,29 @@ public:
     /// Main thread: installs plugins finished by loader threads; returns true if any changed.
     bool poll_async_loads();
 
+    /// Main thread (M24 PDC): lets plugins that announced a latency change re-read it and
+    /// recompiles the plan (new delay compensation) if any strip's latency differs from the one the
+    /// current plan was compiled with. Returns true if the plan was republished.
+    bool poll_latency_changes();
+    /// Main thread: latency (samples) of the signal at `track_id`'s output (after its own devices
+    /// and everything feeding it); 0 = Master. Used to align stems with the timeline.
+    [[nodiscard]] std::uint32_t output_latency_of(std::uint32_t track_id) const {
+        const auto it = out_latency_by_id_.find(track_id);
+        return it != out_latency_by_id_.end() ? it->second : 0U;
+    }
+    /// Latency (samples) the whole mix has at the Master output with the current compensation.
+    [[nodiscard]] std::uint32_t total_latency_samples() const noexcept {
+        return total_latency_.load(std::memory_order_acquire);
+    }
+
     /// Main thread: true while the plugin for (`track_id`, `slot_index`) is being created
     /// (`slot_index` -1 = instrument, 0..3 = inserts; track 0 = Master).
     [[nodiscard]] bool is_slot_loading(std::uint32_t track_id, int slot_index) const;
     [[nodiscard]] std::size_t loading_count() const noexcept { return loading_.size(); }
+
+    /// Non-RT: live state streams (base64) of the devices on `track_id`: slot -1 = instrument,
+    /// 0..3 = inserts. Used to duplicate a track with the plugins' current settings.
+    [[nodiscard]] std::vector<std::pair<int, std::string>> capture_track_plugin_states(std::uint32_t track_id) const;
 
     /// Non-RT: captures live plugin state streams (CLAP/VST3) into `project` as Base64 blobs
     /// before saving a `.baccan` file (SPEC §12 PS-4, Issue #48).
@@ -157,9 +207,9 @@ public:
         return strips_;
     }
 
-    /// Non-RT: configures a Send from `source_track_id` to `target_aux_id` (`0` = disconnect).
-    /// Enforces RO-2 and RO-3 (rejects sends from Aux/Master or to non-Aux tracks, and rejects
-    /// cycles). Publishes an updated execution plan on success.
+    /// Non-RT: configures a Send from `source_track_id` (a Source or Group track) to
+    /// `target_aux_id` (`0` = disconnect). Enforces RO-2 and RO-3 (rejects sends from Aux/Master or
+    /// to non-Aux tracks, and rejects cycles). Publishes an updated execution plan on success.
     bool configure_send(std::uint32_t source_track_id, std::size_t send_index,
                         std::uint32_t target_aux_id, float gain_db = -6.0F, bool pre_fader = false,
                         bool enabled = true);
@@ -196,8 +246,19 @@ public:
     /// RT thread: executes Stage 1 (Sources) → Stage 2 (Aux) → Stage 3 (Master) into `out_l/r`.
     void process_rt(float* out_l, float* out_r, std::uint32_t nframes, double sample_rate,
                     double bpm, Graveyard& graveyard) noexcept;
+    // `bpm` is the tempo at the start of the block (handed to plugins as host tempo).
 
     [[nodiscard]] const GraphPlan* active_plan_rt() const noexcept { return active_plan_; }
+
+    /// RT (M25): suspends (or resumes) the playback of automation lane `lane_id` so a recording pass
+    /// can drive the parameter itself. Up to `kMaxOverrides` lanes at once.
+    void set_lane_override_rt(std::uint32_t lane_id, bool suspended) noexcept;
+    [[nodiscard]] bool lane_overridden_rt(std::uint32_t lane_id) const noexcept;
+    static constexpr std::size_t kMaxOverrides = 32;
+    /// RT: tempo map of the active plan (a constant 120 BPM map before the first plan).
+    [[nodiscard]] const core::TempoMap& rt_tempo_map() const noexcept {
+        return active_plan_ != nullptr ? active_plan_->tempo : default_tempo_;
+    }
 
     /// Non-RT: enables or disables lock-free multi-core Stage 1 execution (M10).
     void set_multicore_enabled(bool enabled, std::size_t worker_count = 2U);
@@ -206,19 +267,40 @@ public:
 private:
     [[nodiscard]] ChannelStrip* find_strip_rt(std::uint32_t track_id) const noexcept;
     GraphPlan* compile_plan();
-    void schedule_segment_rt(double beat_start, double beat_end, double sample_rate, double bpm,
-                             std::uint32_t frame_offset, std::uint32_t seg_frames) noexcept;
+    void schedule_segment_rt(const core::TempoMap& map, std::uint64_t start_sample,
+                             double sample_rate, std::uint32_t frame_offset,
+                             std::uint32_t seg_frames) noexcept;
     void emit_all_notes_off_rt(std::uint32_t sample_offset) noexcept;
 
     double sample_rate_ = 48000.0;
     std::uint32_t max_frames_ = ChannelStrip::kDefaultMaxFrames;
     std::uint32_t next_track_id_ = 1;
 
+    /// M24 output routing (track id -> Group id, absent = Master), set by `sync_from_project`.
+    std::map<std::uint32_t, std::uint32_t> outputs_;
+
+    /// M24 PDC: persistent compensation delays, one per routing edge that needs one. Kept across
+    /// plan recompiles (so a fader move does not flush them); replaced ones go to the graveyard.
+    struct EdgeKey {
+        std::uint32_t src = 0;
+        std::uint32_t dst = 0; ///< 0 = Master
+        std::uint8_t kind = 0; ///< 0 output, 1 send, 2 aux -> master
+        std::uint8_t index = 0;
+        auto operator<=>(const EdgeKey&) const = default;
+    };
+    std::map<EdgeKey, std::unique_ptr<DelayLine>> delay_lines_;
+    std::atomic<std::uint32_t> total_latency_{0};
+    std::map<std::uint32_t, std::uint32_t> out_latency_by_id_; ///< see `output_latency_of`
+    std::map<std::uint32_t, std::uint32_t> compiled_latencies_; ///< strip id -> own latency in the live plan
+    DelayLine* delay_for_edge(const EdgeKey& key, std::uint32_t samples, std::vector<EdgeKey>& used);
+
     std::unique_ptr<ChannelStrip> master_;
     std::vector<std::unique_ptr<ChannelStrip>> strips_;
     std::vector<TrackSchedule> staged_schedules_;
     std::vector<MonitorRoute> staged_monitors_;
     std::vector<ScheduledAutomationLane> staged_automation_lanes_;
+    core::TempoMap staged_tempo_{120.0};
+    const core::TempoMap default_tempo_{120.0};
     // ---- Async plugin loading (M15) ---------------------------------------------------------
     struct LoadResult {
         std::uint64_t ticket = 0;
@@ -249,6 +331,7 @@ private:
 
     GraphPlan* active_plan_ = nullptr;
     std::atomic<GraphPlan*> pending_plan_{nullptr};
+    std::array<std::atomic<std::uint32_t>, kMaxOverrides> lane_overrides_{};
     bool was_playing_rt_ = false;
     std::uint64_t expected_sample_pos_rt_ = 0;
 };

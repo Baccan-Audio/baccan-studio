@@ -24,15 +24,19 @@ struct RecordingSession {
     double punch_end = 0.0;
     bool restore_loop = false; ///< looping was disabled while punch-recording
     std::uint64_t dropped_frames = 0; ///< set by stop_recording_and_commit (0 = clean take)
+    std::uint32_t midi_track = 0;      ///< M22: Instrument track whose played notes are recorded
 };
 
-/// Starts recording all armed Audio tracks (arms / creates "Audio 1" if none is armed).
+/// Starts recording all armed Audio tracks (arms / creates "Audio 1" if none is armed) and, since
+/// M22, the notes played live on an armed Instrument track (the live MIDI target when it is armed,
+/// otherwise the first armed one; an armed Instrument track alone gives a MIDI-only take).
 /// Returns the number of tracks being recorded (0 = not started).
 std::size_t start_recording(AudioEngine& engine, core::CommandBus& bus, RecordingSession& session,
                             const RecordOptions& options);
 
 /// Stops recording and turns each take into a WAV file in `directory` plus an audio clip on its
-/// track (one undo step per take). Applies punch trimming. Returns the number of clips created.
+/// track (one undo step per take), and the played MIDI notes into a MIDI clip. Applies punch
+/// trimming. Returns the number of clips created.
 std::size_t stop_recording_and_commit(AudioEngine& engine, core::CommandBus& bus,
                                       RecordingSession& session,
                                       const std::filesystem::path& directory);

@@ -131,7 +131,8 @@ private:
 };
 
 // Single-object VST3 Component + AudioProcessor + EditController
-class DummyVst3Plugin final : public IComponent, public IAudioProcessor, public IEditController {
+class DummyVst3Plugin final : public IComponent, public IAudioProcessor, public IEditController,
+                              public IMidiMapping {
 public:
     tresult queryInterface(const TUID iid, void** obj) override {
         if (obj == nullptr) {
@@ -152,8 +153,31 @@ public:
             *obj = static_cast<IEditController*>(this);
             return kResultOk;
         }
+        if (tuid_equal(iid, kIMidiMappingIid)) {
+            addRef();
+            *obj = static_cast<IMidiMapping*>(this);
+            return kResultOk;
+        }
         *obj = nullptr;
         return kNoInterface;
+    }
+
+    // ---- IMidiMapping: mod wheel -> "color", sustain -> hidden 100, pitch bend -> hidden 101 ----
+    tresult getMidiControllerAssignment(int32 /*bus*/, int16 /*channel*/, int16 controller,
+                                        ParamID& id) override {
+        if (controller == 1) {
+            id = 1U;
+            return kResultOk;
+        }
+        if (controller == 64) {
+            id = 100U;
+            return kResultOk;
+        }
+        if (controller == kMidiCtrlPitchBend) {
+            id = 101U;
+            return kResultOk;
+        }
+        return kResultFalse;
     }
 
     uint32 addRef() override { return ++ref_count_; }
@@ -287,6 +311,14 @@ public:
                             gain_ = val;
                         } else if (q->getParameterId() == 1U) {
                             color_ = val;
+                        } else if (q->getParameterId() == 100U) {
+                            sustain_ = val >= 0.5;
+                            if (!sustain_ && release_pending_) {
+                                note_on_ = false;
+                                release_pending_ = false;
+                            }
+                        } else if (q->getParameterId() == 101U) {
+                            bend_ = val;
                         }
                     }
                 }
@@ -301,7 +333,11 @@ public:
                     if (ev.type == 0U) { // kNoteOnEvent
                         note_on_ = (ev.note_on.velocity > 0.0F);
                     } else if (ev.type == 1U) { // kNoteOffEvent
-                        note_on_ = false;
+                        if (sustain_) {
+                            release_pending_ = true; // held by the pedal
+                        } else {
+                            note_on_ = false;
+                        }
                     }
                 }
             }
@@ -312,7 +348,7 @@ public:
             data.outputs[0].num_channels >= 2) {
             float* out_l = data.outputs[0].channel_buffers32[0];
             float* out_r = data.outputs[0].channel_buffers32[1];
-            const double freq = 220.0 + color_ * 440.0;
+            const double freq = (220.0 + color_ * 440.0) * std::pow(2.0, (bend_ * 2.0 - 1.0) * 2.0 / 12.0);
             const double inc  = (2.0 * std::numbers::pi * freq) / sample_rate_;
             for (int32 f = 0; f < data.num_samples; ++f) {
                 float s = 0.0F;
@@ -332,13 +368,20 @@ public:
     // ---- IEditController ----------------------------------------------------
     tresult setComponentState(IBStream* /*state*/) override { return kResultOk; }
 
-    int32 getParameterCount() override { return 2; }
+    int32 getParameterCount() override { return 4; } // 2 visible + 2 hidden controller targets
 
     tresult getParameterInfo(int32 param_index, ParameterInfo& info) override {
-        if (param_index < 0 || param_index >= 2) {
+        if (param_index < 0 || param_index >= 4) {
             return kInvalidArgument;
         }
         info = {};
+        if (param_index >= 2) { // hidden targets of the MIDI mapping: sustain (100), pitch bend (101)
+            info.id = param_index == 2 ? 100U : 101U;
+            info.flags = 1 | 16; // kCanAutomate | kIsHidden
+            ascii_to_utf16(param_index == 2 ? "Sustain" : "Pitch Bend", info.title, 128);
+            info.default_normalized_value = param_index == 2 ? 0.0 : 0.5;
+            return kResultOk;
+        }
         info.id    = static_cast<ParamID>(param_index);
         info.flags = 1; // kCanAutomate
         if (param_index == 0) {
@@ -419,6 +462,9 @@ private:
     double              color_{0.5};
     std::uint32_t       patch_id_{99U};
     bool                note_on_{false};
+    bool                sustain_{false};
+    bool                release_pending_{false};
+    double              bend_{0.5};
     double              phase_{0.0};
 };
 

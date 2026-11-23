@@ -47,11 +47,19 @@ public:
     [[nodiscard]] audio::ParamInfo param_info(std::uint32_t index) const noexcept override;
     [[nodiscard]] float get_param_normalized(std::uint32_t param_id) const noexcept override;
     void set_param_normalized(std::uint32_t param_id, float value) noexcept override;
+    bool parse_param_text(std::uint32_t param_id, const char* text,
+                          float& normalized_out) const noexcept override;
     void format_param(std::uint32_t param_id, float normalized, char* buf,
                       std::size_t buf_size) const noexcept override;
 
     // ---- State & X11 GUI (SPEC PL-4, PL-5, PS-4) ----------------------------------------------
     [[nodiscard]] bool has_state_stream() const noexcept override { return component_ != nullptr; }
+    [[nodiscard]] std::uint32_t latency_samples() const noexcept override {
+        return latency_.load(std::memory_order_acquire);
+    }
+    void refresh_latency() noexcept override;
+    /// M24: true when the plugin has an auxiliary (sidechain) audio input bus at index 1.
+    [[nodiscard]] bool supports_sidechain() const noexcept override { return sidechain_bus_; }
     [[nodiscard]] std::size_t save_state_to_buffer(std::uint8_t* dst,
                                                    std::size_t capacity) const noexcept override;
     bool load_state_from_buffer(const std::uint8_t* src, std::size_t size) noexcept override;
@@ -94,6 +102,12 @@ private:
     vst3::IAudioProcessor* processor_ = nullptr;
     vst3::IEditController* controller_ = nullptr;
     bool controller_is_separate_ = false;
+    /// M22: IMidiMapping of the controller (null if the plugin has none): pitch bend, mod wheel,
+    /// sustain, … become parameter changes. Resolved once at load, read-only on the RT thread.
+    vst3::IMidiMapping* midi_mapping_ = nullptr;
+    std::array<vst3::ParamID, vst3::kMidiCtrlCount> midi_param_{};
+    std::array<bool, vst3::kMidiCtrlCount> midi_param_valid_{};
+    void resolve_midi_mapping() noexcept;
     vst3::IConnectionPoint* component_cp_ = nullptr;  ///< set when component ↔ controller connected
     vst3::IConnectionPoint* controller_cp_ = nullptr;
     vst3::IPlugView* view_ = nullptr;
@@ -126,6 +140,9 @@ private:
     mutable int has_gui_cached_ = -1;
 
     std::size_t num_in_buses_ = 0;
+    std::atomic<std::uint32_t> latency_{0};
+    std::atomic<bool> latency_dirty_{true};
+    bool sidechain_bus_ = false; ///< input bus 1 is a kAux bus with 1..2 channels (activated)
     std::size_t num_out_buses_ = 0;
     std::array<vst3::AudioBusBuffers, kMaxBuses> in_buses_{};
     std::array<vst3::AudioBusBuffers, kMaxBuses> out_buses_{};

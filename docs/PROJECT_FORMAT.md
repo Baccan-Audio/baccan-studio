@@ -48,6 +48,7 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
 - Audio referenced by `audio_path`: an embedded entry name in a container, otherwise a path (relative to the project folder or absolute, `SPEC PS-3`); preloaded into RAM (`AudioClipBuffer`) on load (`SPEC CL-2`).
 - Built-in device parameters stored as `{ "id": <param_id>, "value": <normalized_0_to_1> }` arrays; external plugin state stored as `state_b64` blobs (`SPEC PS-4`).
 - Audio clips (M16, optional): `playback_rate` (source seconds per timeline second) and `preserve_pitch` (time-stretch vs varispeed); `source_offset_beats` is the offset into the source file.
+- Audio clips (M22, optional): `gain_db` (-60..+24), `fade_in_beats`, `fade_out_beats` (linear, timeline beats); absent = 0.
 - Audio tracks (M17, optional): `input` = `{first_channel (0-based engine input), stereo, monitor}`; `armed`.
 - `markers` (M14, optional): Timeline section markers sorted by `beat`; `color` is `0xRRGGBBAA` as an integer. Files without markers load unchanged.
 - UI layout is **not** stored in the project but per user in `~/.config/baccan-studio/` (`SPEC PS-5`).

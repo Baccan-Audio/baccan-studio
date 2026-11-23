@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -87,6 +89,9 @@ inline constexpr auto kIPlugFrameIid =
     make_tuid(0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3);
 inline constexpr auto kIHostApplicationIid =
     make_tuid(0x58E595CC, 0xDB2D4969, 0x8B6AAF8C, 0x36A664E5);
+// Steinberg::Vst::IMidiMapping (ivsteditcontroller.h): maps MIDI controllers to parameters.
+inline constexpr auto kIMidiMappingIid =
+    make_tuid(0xDF0FF9F7, 0x49B74669, 0xB63AB732, 0x7ADBF5E5);
 inline constexpr auto kIConnectionPointIid =
     make_tuid(0x70A4156F, 0x6E6E4026, 0x989148BF, 0xAA60D8D1);
 // Steinberg::Linux::IRunLoop (pluginterfaces/gui/iplugview.h). A wrong IID here makes
@@ -416,6 +421,47 @@ public:
     virtual tresult canResize() = 0;
     virtual tresult checkSizeConstraint(ViewRect* rect) = 0;
 };
+
+/// Steinberg::Vst::IMidiMapping, implemented by the plugin's edit controller. Controller numbers
+/// 0..127 are MIDI CCs, 128 = channel aftertouch, 129 = pitch bend (Vst::ControllerNumbers).
+class IMidiMapping : public FUnknown {
+public:
+    virtual tresult getMidiControllerAssignment(int32 bus_index, int16 channel,
+                                                int16 midi_controller_number, ParamID& id) = 0;
+};
+
+/// Vst::ParameterInfo::ParameterFlags
+inline constexpr int32 kParamIsHidden = 1 << 4;
+
+inline constexpr int kMidiCtrlAfterTouch = 128;
+inline constexpr int kMidiCtrlPitchBend = 129;
+inline constexpr int kMidiCtrlCount = 130;
+
+/// Filters the answers of IMidiMapping::getMidiControllerAssignment. An assignment is trusted only
+/// if its id names a parameter the controller really has and no other controller shares it: some
+/// plugins (reFX Nexus through yabridge) answer "ok" for every controller with meaningless ids.
+/// `answered[cc]` = the plugin returned kResultOk, `ids[cc]` = the id it reported.
+inline void trusted_midi_assignments(const std::vector<ParamID>& known_params,
+                                     const std::array<ParamID, kMidiCtrlCount>& ids,
+                                     const std::array<bool, kMidiCtrlCount>& answered,
+                                     std::array<bool, kMidiCtrlCount>& trusted) {
+    std::array<bool, kMidiCtrlCount> candidate{};
+    for (std::size_t cc = 0; cc < candidate.size(); ++cc) {
+        candidate[cc] = answered[cc] && std::find(known_params.begin(), known_params.end(), ids[cc]) !=
+                                            known_params.end();
+    }
+    for (std::size_t cc = 0; cc < trusted.size(); ++cc) {
+        trusted[cc] = false;
+        if (!candidate[cc]) {
+            continue;
+        }
+        int shared = 0;
+        for (std::size_t other = 0; other < candidate.size(); ++other) {
+            shared += (candidate[other] && ids[other] == ids[cc]) ? 1 : 0;
+        }
+        trusted[cc] = shared == 1;
+    }
+}
 
 class IEditController : public IPluginBase {
 public:

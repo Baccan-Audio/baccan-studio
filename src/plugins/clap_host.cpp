@@ -79,6 +79,8 @@ ClapHost::ClapHost() noexcept {
     host_.request_process = &ClapHost::host_request_process;
     host_.request_callback = &ClapHost::host_request_callback;
 
+    host_latency_ext_.changed = &ClapHost::host_latency_changed;
+
     host_timer_ext_.register_timer = &ClapHost::host_register_timer;
     host_timer_ext_.unregister_timer = &ClapHost::host_unregister_timer;
 
@@ -197,10 +199,28 @@ bool ClapHost::init_plugin(std::string_view binary_path, std::string_view plugin
             plugin_->get_extension(plugin_, CLAP_EXT_TIMER_SUPPORT));
         ext_fd_ = static_cast<const clap_plugin_posix_fd_support_t*>(
             plugin_->get_extension(plugin_, CLAP_EXT_POSIX_FD_SUPPORT));
+        ext_latency_ = static_cast<const clap_plugin_latency_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_LATENCY));
+    }
+
+    // M24: an effect with a second, non-main input audio port has a sidechain input.
+    sidechain_port_ = false;
+    if (kind_ == audio::DeviceKind::AudioEffect && plugin_->get_extension != nullptr) {
+        const auto* ports = static_cast<const clap_plugin_audio_ports_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS));
+        if (ports != nullptr && ports->count != nullptr && ports->get != nullptr &&
+            ports->count(plugin_, true) >= 2U) {
+            clap_audio_port_info_t info{};
+            if (ports->get(plugin_, 1, true, &info) && (info.flags & CLAP_AUDIO_PORT_IS_MAIN) == 0U &&
+                (info.channel_count == 1U || info.channel_count == 2U)) {
+                sidechain_port_ = true;
+                sidechain_channels_ = info.channel_count;
+            }
+        }
     }
 
     cache_parameters();
-    activate(48000.0, 1024);
+    activate(48000.0, 1024); // also reads the plugin's latency
     return true;
 }
 
@@ -253,6 +273,8 @@ void ClapHost::activate(double sample_rate, std::uint32_t max_frames) noexcept {
         } else {
             processing_ = true;
         }
+        latency_dirty_.store(true, std::memory_order_release); // sample rate may change the latency
+        refresh_latency();
     }
 }
 
@@ -309,6 +331,25 @@ void ClapHost::set_param_normalized(std::uint32_t param_id, float value) noexcep
     param_queue_.try_push(QueuedParamChange{cp.clap_param_id, plain});
 }
 
+bool ClapHost::parse_param_text(std::uint32_t param_id, const char* text,
+                                float& normalized_out) const noexcept {
+    if (text == nullptr || ext_params_ == nullptr || ext_params_->text_to_value == nullptr ||
+        param_id >= param_count_) {
+        return false;
+    }
+    const CachedParam& cp = params_[param_id];
+    double plain = 0.0;
+    if (!ext_params_->text_to_value(plugin_, cp.clap_param_id, text, &plain)) {
+        return false;
+    }
+    const float span = cp.max_plain - cp.min_plain;
+    if (span <= 1e-7F) {
+        return false;
+    }
+    normalized_out = std::clamp((static_cast<float>(plain) - cp.min_plain) / span, 0.0F, 1.0F);
+    return true;
+}
+
 void ClapHost::format_param(std::uint32_t param_id, float normalized, char* buf,
                             std::size_t buf_size) const noexcept {
     if (buf == nullptr || buf_size == 0) {
@@ -359,6 +400,44 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
 
     for (std::uint32_t i = 0; i < ctx.note_event_count && rt_event_count_ < kMaxBlockEvents; ++i) {
         const audio::NoteEvent& nev = ctx.note_events[i];
+        if (nev.type == audio::NoteEventType::PitchBend ||
+            nev.type == audio::NoteEventType::ControlChange) {
+            // M22: forwarded as raw MIDI (pitch bend 0xE0, controller 0xB0) on port 0.
+            clap_event_midi_t& mev = rt_events_[rt_event_count_++].midi;
+            mev = {};
+            mev.header.size = sizeof(clap_event_midi_t);
+            mev.header.time = std::min(nev.sample_offset, nframes - 1);
+            mev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            mev.header.type = CLAP_EVENT_MIDI;
+            mev.port_index = 0;
+            if (nev.type == audio::NoteEventType::PitchBend) {
+                const int raw = std::clamp(static_cast<int>((nev.velocity + 1.0F) * 8192.0F), 0, 16383);
+                mev.data[0] = static_cast<std::uint8_t>(0xE0U | (nev.channel & 0x0FU));
+                mev.data[1] = static_cast<std::uint8_t>(raw & 0x7F);
+                mev.data[2] = static_cast<std::uint8_t>((raw >> 7) & 0x7F);
+            } else {
+                mev.data[0] = static_cast<std::uint8_t>(0xB0U | (nev.channel & 0x0FU));
+                mev.data[1] = static_cast<std::uint8_t>(nev.key & 0x7FU);
+                mev.data[2] = static_cast<std::uint8_t>(std::clamp(nev.velocity, 0.0F, 1.0F) * 127.0F);
+            }
+            continue;
+        }
+        if (nev.type == audio::NoteEventType::NoteTuning) {
+            // M23 glide notes: per-note tuning in semitones for the voices of that key.
+            clap_event_note_expression_t& xev = rt_events_[rt_event_count_++].expression;
+            xev = {};
+            xev.header.size = sizeof(clap_event_note_expression_t);
+            xev.header.time = std::min(nev.sample_offset, nframes - 1);
+            xev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            xev.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+            xev.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
+            xev.note_id = -1;
+            xev.port_index = 0;
+            xev.channel = static_cast<std::int16_t>(nev.channel);
+            xev.key = static_cast<std::int16_t>(nev.key);
+            xev.value = static_cast<double>(nev.velocity);
+            continue;
+        }
         clap_event_note_t& cev = rt_events_[rt_event_count_++].note;
         cev = {};
         cev.header.size = sizeof(clap_event_note_t);
@@ -414,6 +493,24 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
     out_buf.data32 = out_ch.data();
     out_buf.channel_count = 2;
 
+    // M24: second input port = sidechain key (silence when the strip has no key assigned)
+    std::array<clap_audio_buffer_t, 2> in_bufs{};
+    in_bufs[0] = in_buf;
+    std::array<float*, 2> sc_ch{{scratch_sc_l_.data(), scratch_sc_r_.data()}};
+    std::uint32_t in_count = 1;
+    if (sidechain_port_) {
+        if (ctx.sidechain_l != nullptr && ctx.sidechain_r != nullptr) {
+            std::copy_n(ctx.sidechain_l, nframes, scratch_sc_l_.data());
+            std::copy_n(ctx.sidechain_r, nframes, scratch_sc_r_.data());
+        } else {
+            std::fill_n(scratch_sc_l_.data(), nframes, 0.0F);
+            std::fill_n(scratch_sc_r_.data(), nframes, 0.0F);
+        }
+        in_bufs[1].data32 = sc_ch.data();
+        in_bufs[1].channel_count = sidechain_channels_;
+        in_count = 2;
+    }
+
     clap_event_transport_t tp{};
     tp.header.size = sizeof(clap_event_transport_t);
     tp.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
@@ -425,8 +522,8 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
     proc.steady_time = steady_time_;
     proc.frames_count = nframes;
     proc.transport = &tp;
-    proc.audio_inputs = &in_buf;
-    proc.audio_inputs_count = 1;
+    proc.audio_inputs = in_bufs.data();
+    proc.audio_inputs_count = in_count;
     proc.audio_outputs = &out_buf;
     proc.audio_outputs_count = 1;
     proc.in_events = &in_events;
@@ -552,7 +649,27 @@ const void* ClapHost::host_get_extension(const clap_host_t* host, const char* ex
     if (id == CLAP_EXT_POSIX_FD_SUPPORT) {
         return &self->host_fd_ext_;
     }
+    if (id == CLAP_EXT_LATENCY) {
+        return &self->host_latency_ext_;
+    }
     return nullptr;
+}
+
+void ClapHost::host_latency_changed(const clap_host_t* host) noexcept {
+    if (host != nullptr) {
+        if (auto* self = static_cast<ClapHost*>(host->host_data)) {
+            self->latency_dirty_.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void ClapHost::refresh_latency() noexcept {
+    if (ext_latency_ == nullptr || ext_latency_->get == nullptr || plugin_ == nullptr) {
+        return;
+    }
+    if (latency_dirty_.exchange(false, std::memory_order_acq_rel)) {
+        latency_.store(ext_latency_->get(plugin_), std::memory_order_release);
+    }
 }
 
 void ClapHost::host_request_restart(const clap_host_t* /*host*/) noexcept {}

@@ -212,6 +212,20 @@ public:
         queues[static_cast<std::size_t>(index)].id = id;
         return &queues[static_cast<std::size_t>(index)];
     }
+    /// Sets the (single) value of parameter `id` for this block, reusing its queue if present.
+    void set_value(vst3::ParamID id, vst3::ParamValue value) noexcept {
+        for (vst3::int32 i = 0; i < count; ++i) {
+            if (queues[static_cast<std::size_t>(i)].id == id) {
+                queues[static_cast<std::size_t>(i)].value = value;
+                return;
+            }
+        }
+        vst3::int32 idx = 0;
+        if (vst3::IParamValueQueue* q = addParameterData(id, idx); q != nullptr) {
+            vst3::int32 pt = 0;
+            q->addPoint(0, value, pt);
+        }
+    }
 };
 
 /// Stack-allocated RT IEventList implementation (zero heap allocations).
@@ -389,7 +403,14 @@ struct Vst3Host::HostFrameAndRunLoop final : public vst3::IPlugFrame,
         return vst3::kResultOk;
     }
     vst3::tresult endEdit(vst3::ParamID /*id*/) override { return vst3::kResultOk; }
-    vst3::tresult restartComponent(vst3::int32 /*flags*/) override { return vst3::kResultOk; }
+    vst3::tresult restartComponent(vst3::int32 flags) override {
+        constexpr vst3::int32 kReloadComponent = 1;
+        constexpr vst3::int32 kLatencyChanged = 8;
+        if (owner != nullptr && (flags & (kReloadComponent | kLatencyChanged)) != 0) {
+            owner->latency_dirty_.store(true, std::memory_order_release);
+        }
+        return vst3::kResultOk;
+    }
 };
 
 std::filesystem::path Vst3Host::resolve_vst3_binary(const std::filesystem::path& bundle_or_so) {
@@ -413,6 +434,41 @@ std::filesystem::path Vst3Host::resolve_vst3_binary(const std::filesystem::path&
 Vst3Host::Vst3Host() noexcept
     : host_frame_(std::make_unique<HostFrameAndRunLoop>(this)) {}
 
+void Vst3Host::resolve_midi_mapping() noexcept {
+    void* raw = nullptr;
+    if (controller_ == nullptr ||
+        controller_->queryInterface(vst3::kIMidiMappingIid.data(), &raw) != vst3::kResultOk ||
+        raw == nullptr) {
+        return;
+    }
+    midi_mapping_ = static_cast<vst3::IMidiMapping*>(raw);
+    midi_param_valid_.fill(false);
+
+    // A mapping is only trusted if it names a parameter the controller really has (all parameters,
+    // hidden ones included: that is where plugins keep controller targets) and no other controller
+    // shares it. Some plugins (reFX Nexus through yabridge) answer "ok" for every controller with
+    // meaningless ids; accepting those would turn a mod wheel move into a random parameter change.
+    std::vector<vst3::ParamID> known;
+    const vst3::int32 total = controller_->getParameterCount();
+    for (vst3::int32 i = 0; i < total; ++i) {
+        vst3::ParameterInfo pinfo{};
+        if (controller_->getParameterInfo(i, pinfo) == vst3::kResultOk) {
+            known.push_back(pinfo.id);
+        }
+    }
+    std::array<vst3::ParamID, vst3::kMidiCtrlCount> ids{};
+    std::array<bool, vst3::kMidiCtrlCount> answered{};
+    for (int cc = 0; cc < vst3::kMidiCtrlCount; ++cc) {
+        vst3::ParamID id = 0;
+        answered[static_cast<std::size_t>(cc)] =
+            midi_mapping_->getMidiControllerAssignment(0, 0, static_cast<vst3::int16>(cc), id) ==
+            vst3::kResultOk;
+        ids[static_cast<std::size_t>(cc)] = id;
+    }
+    vst3::trusted_midi_assignments(known, ids, answered, midi_param_valid_);
+    midi_param_ = ids;
+}
+
 Vst3Host::~Vst3Host() {
     // VST3 teardown order matters: the host context / component handler (host_frame_) must
     // outlive every plugin object, because plugins (and yabridge proxies) release the handler
@@ -434,6 +490,10 @@ Vst3Host::~Vst3Host() {
         controller_cp_ = nullptr;
     }
 
+    if (midi_mapping_ != nullptr) {
+        midi_mapping_->release();
+        midi_mapping_ = nullptr;
+    }
     if (controller_ != nullptr) {
         controller_->setComponentHandler(nullptr);
         if (controller_is_separate_) {
@@ -637,6 +697,7 @@ bool Vst3Host::init_plugin(std::string_view bundle_or_so_path, std::string_view 
     setup_buses();
 
     cache_parameters();
+    resolve_midi_mapping(); // needs the controller's final parameter list
     activate(48000.0, 1024);
     return true;
 }
@@ -696,11 +757,28 @@ void Vst3Host::setup_buses() {
     if (num_in_buses_ > 0U) {
         component_->activateBus(vst3::kAudio, vst3::kInput, 0, 1);
     }
+    // M24: an auxiliary input bus is the sidechain: activate it (silence when no key is assigned).
+    sidechain_bus_ = false;
+    if (kind_ == audio::DeviceKind::AudioEffect && num_in_buses_ >= 2U && in_ch[1] >= 1 &&
+        in_ch[1] <= 2) {
+        vst3::BusInfo info{};
+        if (component_->getBusInfo(vst3::kAudio, vst3::kInput, 1, info) == vst3::kResultOk &&
+            info.bus_type == vst3::kAux) {
+            sidechain_bus_ = component_->activateBus(vst3::kAudio, vst3::kInput, 1, 1) ==
+                             vst3::kResultOk;
+        }
+    }
     if (num_out_buses_ > 0U) {
         component_->activateBus(vst3::kAudio, vst3::kOutput, 0, 1);
     }
     if (component_->getBusCount(vst3::kEvent, vst3::kInput) > 0) {
         component_->activateBus(vst3::kEvent, vst3::kInput, 0, 1);
+    }
+}
+
+void Vst3Host::refresh_latency() noexcept {
+    if (processor_ != nullptr && latency_dirty_.exchange(false, std::memory_order_acq_rel)) {
+        latency_.store(processor_->getLatencySamples(), std::memory_order_release);
     }
 }
 
@@ -715,6 +793,9 @@ void Vst3Host::cache_parameters() noexcept {
         vst3::ParameterInfo pinfo{};
         if (controller_->getParameterInfo(i, pinfo) != vst3::kResultOk) {
             continue;
+        }
+        if ((pinfo.flags & vst3::kParamIsHidden) != 0) {
+            continue; // not meant to be shown or automated (controller targets, internals)
         }
         CachedParam& cp = params_[param_count_];
         cp.vst_id = pinfo.id;
@@ -753,6 +834,8 @@ void Vst3Host::activate(double sample_rate, std::uint32_t max_frames) noexcept {
     active_ = true;
     processor_->setProcessing(1);
     processing_ = true;
+    latency_dirty_.store(true, std::memory_order_release); // read once the plugin is active
+    refresh_latency();
 }
 
 void Vst3Host::deactivate() noexcept {
@@ -798,6 +881,24 @@ void Vst3Host::set_param_normalized(std::uint32_t param_id, float value) noexcep
         controller_->setParamNormalized(cp.vst_id, static_cast<double>(norm));
     }
     param_queue_.try_push(QueuedParamChange{cp.vst_id, static_cast<double>(norm)});
+}
+
+bool Vst3Host::parse_param_text(std::uint32_t param_id, const char* text,
+                                float& normalized_out) const noexcept {
+    if (text == nullptr || controller_ == nullptr || param_id >= param_count_) {
+        return false;
+    }
+    vst3::char16 u16[128]{};
+    std::size_t n = 0;
+    for (; text[n] != '\0' && n < 127; ++n) {
+        u16[n] = static_cast<vst3::char16>(static_cast<unsigned char>(text[n])); // typed text is ASCII / Latin-1
+    }
+    vst3::ParamValue value = 0.0;
+    if (controller_->getParamValueByString(params_[param_id].vst_id, u16, value) != vst3::kResultOk) {
+        return false;
+    }
+    normalized_out = std::clamp(static_cast<float>(value), 0.0F, 1.0F);
+    return true;
 }
 
 void Vst3Host::format_param(std::uint32_t param_id, float normalized, char* buf,
@@ -848,6 +949,26 @@ void Vst3Host::process(const audio::ProcessContext& ctx) noexcept {
     StaticEventList event_list;
     for (std::uint32_t i = 0; i < ctx.note_event_count; ++i) {
         const audio::NoteEvent& nev = ctx.note_events[i];
+        if (nev.type == audio::NoteEventType::PitchBend ||
+            nev.type == audio::NoteEventType::ControlChange) {
+            // M22: VST3 has no MIDI controller events: they go through the controller's
+            // IMidiMapping as parameter changes (the last value in the block wins).
+            const int ctl = nev.type == audio::NoteEventType::PitchBend ? vst3::kMidiCtrlPitchBend
+                                                                        : static_cast<int>(nev.key);
+            if (ctl >= 0 && ctl < vst3::kMidiCtrlCount && midi_param_valid_[static_cast<std::size_t>(ctl)]) {
+                const vst3::ParamID pid = midi_param_[static_cast<std::size_t>(ctl)];
+                // pitch bend: [-1, 1] -> [0, 1] (centre 0.5); controllers are already [0, 1]
+                const double norm = nev.type == audio::NoteEventType::PitchBend
+                                        ? (static_cast<double>(std::clamp(nev.velocity, -1.0F, 1.0F)) + 1.0) * 0.5
+                                        : static_cast<double>(std::clamp(nev.velocity, 0.0F, 1.0F));
+                param_changes.set_value(pid, norm);
+            }
+            continue;
+        }
+        if (nev.type != audio::NoteEventType::NoteOn && nev.type != audio::NoteEventType::NoteOff &&
+            nev.type != audio::NoteEventType::AllNotesOff) {
+            continue;
+        }
         vst3::Event vev{};
         vev.bus_index = 0;
         vev.sample_offset = static_cast<vst3::int32>(std::min(nev.sample_offset, nframes - 1));
@@ -876,6 +997,9 @@ void Vst3Host::process(const audio::ProcessContext& ctx) noexcept {
             float* dst = bus.channel_buffers32[c];
             if (b == 0 && c < 2) {
                 std::copy_n(c == 0 ? src_l : src_r, nframes, dst);
+            } else if (b == 1 && sidechain_bus_ && c < 2 && ctx.sidechain_l != nullptr &&
+                       ctx.sidechain_r != nullptr) {
+                std::copy_n(c == 0 ? ctx.sidechain_l : ctx.sidechain_r, nframes, dst);
             } else {
                 std::fill_n(dst, nframes, 0.0F);
             }

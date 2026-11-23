@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/track_render.hpp"
 #include "core/app_settings.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_session.hpp"
@@ -56,6 +57,9 @@ public:
     void save();
     void save_as();
     void request_export();
+    void request_export_stems();
+    void request_import_midi();
+    void request_export_midi();
 
     /// Called at startup after `--project` was loaded: tracks `file` as the current project.
     void adopt_loaded_project(const std::filesystem::path& file);
@@ -93,6 +97,13 @@ private:
     [[nodiscard]] std::string dialog_start_dir(bool for_export) const;
     void draw_unsaved_modal();
     void draw_export_modal();
+    void draw_stems_modal();
+    void do_export_stems(const std::filesystem::path& directory);
+    static void SDLCALL on_stems_chosen(void* userdata, const char* const* files, int filter);
+    static void SDLCALL on_midi_import_chosen(void* userdata, const char* const* files, int filter);
+    static void SDLCALL on_midi_export_chosen(void* userdata, const char* const* files, int filter);
+    void do_import_midi(const std::filesystem::path& file);
+    void do_export_midi(const std::filesystem::path& file);
     void draw_recovery_modal();
 
     static void SDLCALL on_open_chosen(void* userdata, const char* const* files, int filter);
@@ -110,6 +121,12 @@ private:
     Pending pending_;               ///< waiting behind the unsaved-changes prompt
     bool open_unsaved_popup_ = false;
     bool open_export_popup_ = false;
+    bool open_stems_popup_ = false;
+    audio::StemOptions stem_options_;
+    std::optional<std::filesystem::path> dialog_stems_;
+    std::optional<std::filesystem::path> dialog_midi_import_;
+    std::optional<std::filesystem::path> dialog_midi_export_;
+    SDL_DialogFileFilter midi_filter_{"MIDI files", "mid;midi"};
     bool open_recovery_popup_ = false;
     bool save_then_perform_ = false; ///< "Save" chosen in the prompt: continue after the save
 

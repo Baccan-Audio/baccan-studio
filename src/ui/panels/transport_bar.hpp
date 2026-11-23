@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/automation_recorder.hpp"
 #include "audio/recording_session.hpp"
 #include "core/command_bus.hpp"
 #include "ui/panel.hpp"
@@ -31,6 +32,8 @@ public:
         session_ = session;
         recordings_dir_ = std::move(recordings_dir);
     }
+    /// M25: automation recording (the "Auto" button cycles Off / Write / Touch).
+    void set_automation_recorder(audio::AutomationRecorder* recorder) { automation_ = recorder; }
     /// Count-in / punch toggles (persisted by the owner via the getters).
     bool count_in = false;
     bool punch = false;
@@ -42,6 +45,7 @@ private:
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
     audio::RecordingSession own_session_;
+    audio::AutomationRecorder* automation_ = nullptr;
     audio::RecordingSession* session_ = &own_session_;
     std::function<std::filesystem::path()> recordings_dir_;
 };

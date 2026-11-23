@@ -29,6 +29,15 @@ enum class NoteEventType : std::uint8_t {
     NoteOn,
     NoteOff,
     AllNotesOff,
+    /// M22: `velocity` carries the bend in [-1, 1] (a device maps it to its bend range).
+    PitchBend,
+    /// M22: `key` is the controller number (1 = mod wheel, 64 = sustain pedal, …), `velocity` the
+    /// value in [0, 1].
+    ControlChange,
+    /// M23 (glide notes): per-note tuning. `key` is the sounding note, `velocity` carries the
+    /// offset in semitones (not normalized, +-48) from that note's pitch; it applies to the voices
+    /// currently playing that key on `channel` and is reset by the next NoteOn of the key.
+    NoteTuning,
 };
 
 struct NoteEvent {
@@ -50,6 +59,10 @@ struct ProcessContext {
     double bpm = 120.0;
     const NoteEvent* note_events = nullptr;
     std::uint32_t note_event_count = 0;
+    /// M24 sidechain: key signal (another track's pre-fader audio) or null. Only set for devices
+    /// whose `supports_sidechain()` is true; valid for `nframes` frames, read-only.
+    const float* sidechain_l = nullptr;
+    const float* sidechain_r = nullptr;
 };
 
 /// One-pole low-pass parameter smoother for zipper-free RT parameter modulation (SPEC DV-3).
@@ -116,6 +129,16 @@ public:
     /// Real-time audio processing callback (SPEC §4.1: zero allocations, locks, I/O or exceptions).
     virtual void process(const ProcessContext& ctx) noexcept = 0;
 
+    /// M24 plugin delay compensation: samples of latency the device adds (look-ahead, FFT, ...).
+    /// Must be cheap and RT-safe to call (a cached value).
+    [[nodiscard]] virtual std::uint32_t latency_samples() const noexcept { return 0; }
+    /// Main thread: re-reads the latency from the plugin if it announced a change.
+    virtual void refresh_latency() noexcept {}
+
+    /// M24: true if the device reads `ProcessContext::sidechain_l/r` (an external key input). The
+    /// engine only passes key buffers to such devices.
+    [[nodiscard]] virtual bool supports_sidechain() const noexcept { return false; }
+
     [[nodiscard]] virtual std::uint32_t param_count() const noexcept = 0;
     [[nodiscard]] virtual ParamInfo param_info(std::uint32_t index) const noexcept = 0;
     [[nodiscard]] virtual float get_param_normalized(std::uint32_t param_id) const noexcept = 0;
@@ -124,6 +147,14 @@ public:
     /// Formats a parameter's value at `normalized` into `buf` without heap allocation (SPEC DV-2).
     virtual void format_param(std::uint32_t param_id, float normalized, char* buf,
                               std::size_t buf_size) const noexcept = 0;
+
+    /// "Type value" (M23): asks the device itself to interpret text typed for a parameter (VST3
+    /// `getParamValueByString`, CLAP `text_to_value`). False = not supported, the caller falls back
+    /// to `core::parse_param_text` over `format_param`. Main thread only.
+    virtual bool parse_param_text(std::uint32_t /*param_id*/, const char* /*text*/,
+                                  float& /*normalized_out*/) const noexcept {
+        return false;
+    }
 
     // ---- Factory Presets (First-Party Plugin Contract for UI, MCP & CLI) ----------------------
     [[nodiscard]] virtual std::uint32_t preset_count() const noexcept { return 0; }

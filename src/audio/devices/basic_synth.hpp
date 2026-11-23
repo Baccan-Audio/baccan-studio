@@ -106,6 +106,9 @@ private:
         std::uint8_t                          channel{0};
         float                                 velocity{0.0F};
         float                                 current_key{60.0F};
+        float                                 tuning{0.0F};        ///< M23 glide offset in semitones (smoothed)
+        float                                 tuning_target{0.0F};
+        bool                                  tuning_fresh{true};
         std::uint64_t                         start_order{0};
         std::array<float, kMaxUnisonVoices>   osc1_phases{};
         std::array<float, kMaxUnisonVoices>   osc2_phases{};
@@ -118,7 +121,14 @@ private:
         float                                 svf_l_ic2eq{0.0F};
         float                                 svf_r_ic1eq{0.0F};
         float                                 svf_r_ic2eq{0.0F};
+        bool                                  held_by_pedal{false}; ///< note-off arrived while sustain was down
     };
+
+    // M22 performance controllers (RT thread only)
+    float bend_semitones_{0.0F};  ///< pitch bend, +-kBendRangeSemitones
+    float mod_wheel_{0.0F};       ///< CC1: adds vibrato depth
+    bool  sustain_down_{false};   ///< CC64
+    static constexpr float kBendRangeSemitones = 2.0F;
 
     void handle_note_event(const NoteEvent& ev) noexcept;
     void note_on(std::uint8_t channel, std::uint8_t key, float velocity) noexcept;

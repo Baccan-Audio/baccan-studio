@@ -19,6 +19,20 @@ enum class TrackKind : std::uint8_t {
     Audio = 1,
     Aux = 2,
     Master = 3,
+    Group = 4, ///< M24: receives only through output assignment (D-016)
+};
+
+/// M24 offline capture of one strip's signal (stems, bounce, freeze): when attached with
+/// `ChannelStrip::set_capture()`, every `process_post_fader()` copies the block's pre-fader (after
+/// inserts) and post-fader signal here. Sized by the creator for the engine's maximum block size.
+struct StripCapture {
+    explicit StripCapture(std::uint32_t max_frames)
+        : pre_l(max_frames, 0.0F), pre_r(max_frames, 0.0F), post_l(max_frames, 0.0F), post_r(max_frames, 0.0F) {}
+    std::vector<float> pre_l;
+    std::vector<float> pre_r;
+    std::vector<float> post_l;
+    std::vector<float> post_r;
+    std::uint32_t frames = 0; ///< valid frames of the last block
 };
 
 /// Send slot on a Source Track targeting an Aux Track (SPEC §6.2, SN-1..SN-3).
@@ -92,6 +106,51 @@ public:
     /// Look up device by slot index: -1 = instrument, 0..kMaxInserts-1 = insert.
     [[nodiscard]] AudioDevice* device_at_slot(int slot_index) const noexcept;
 
+    /// M24 PDC: total latency (samples) of the instrument and all inserts of this strip.
+    [[nodiscard]] std::uint32_t own_latency_samples() const noexcept {
+        if (is_frozen()) {
+            return 0U;
+        }
+        std::uint32_t total = instrument_ != nullptr ? instrument_->latency_samples() : 0U;
+        for (const auto& ins : inserts_) {
+            if (ins != nullptr) {
+                total += ins->latency_samples();
+            }
+        }
+        return total;
+    }
+    /// M24 freeze: a frozen strip plays pre-rendered audio, so its instrument and inserts are
+    /// bypassed (no CPU, no latency).
+    void set_frozen(bool frozen) noexcept { frozen_.store(frozen, std::memory_order_release); }
+    [[nodiscard]] bool is_frozen() const noexcept { return frozen_.load(std::memory_order_acquire); }
+
+    /// M24 offline capture (see `StripCapture`); nullptr detaches. The caller owns the capture.
+    void set_capture(StripCapture* capture) noexcept { capture_.store(capture, std::memory_order_release); }
+
+    /// Main thread: lets every device re-read a latency it announced a change of.
+    void refresh_device_latencies() noexcept {
+        if (instrument_ != nullptr) {
+            instrument_->refresh_latency();
+        }
+        for (const auto& ins : inserts_) {
+            if (ins != nullptr) {
+                ins->refresh_latency();
+            }
+        }
+    }
+
+    /// M24: keys FX insert `slot_index` from `key`'s pre-fader signal (nullptr = own input). The key
+    /// strip must be processed earlier in the block (the graph orders Source strips accordingly).
+    void set_sidechain(std::size_t slot_index, const ChannelStrip* key) noexcept {
+        if (slot_index < kMaxInserts) {
+            sidechain_[slot_index].store(key, std::memory_order_release);
+        }
+    }
+    [[nodiscard]] const ChannelStrip* sidechain_source(std::size_t slot_index) const noexcept {
+        return slot_index < kMaxInserts ? sidechain_[slot_index].load(std::memory_order_acquire)
+                                        : nullptr;
+    }
+
     // ---- Sends --------------------------------------------------------------------------------
     [[nodiscard]] SendSlot& send(std::size_t index) noexcept { return sends_[index]; }
     [[nodiscard]] const SendSlot& send(std::size_t index) const noexcept { return sends_[index]; }
@@ -157,12 +216,15 @@ private:
     std::atomic<float> pan_{0.0F};
     std::atomic<bool> mute_{false};
     std::atomic<bool> solo_{false};
+    std::atomic<bool> frozen_{false};
+    std::atomic<StripCapture*> capture_{nullptr};
 
     OnePoleSmoother gain_smoother_{1.0F};
     OnePoleSmoother pan_smoother_{0.0F};
 
     std::unique_ptr<AudioDevice> instrument_;
     std::array<std::unique_ptr<AudioDevice>, kMaxInserts> inserts_{};
+    std::array<std::atomic<const ChannelStrip*>, kMaxInserts> sidechain_{};
     std::array<SendSlot, kMaxSends> sends_{};
 
     std::array<NoteEvent, kMaxNotesPerBlock> block_notes_{};

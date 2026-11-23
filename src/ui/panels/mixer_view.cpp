@@ -1,10 +1,14 @@
 #include "ui/panels/mixer_view.hpp"
+#include "ui/midi_learn_menu.hpp"
 
 #include "ui/theme.hpp"
+#include "core/param_text.hpp"
 #include "ui/widgets.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <string_view>
 
 namespace baccan::ui {
 
@@ -26,6 +30,8 @@ const char* kind_badge(audio::TrackKind kind) noexcept {
         return "AUDIO";
     case audio::TrackKind::Aux:
         return "AUX";
+    case audio::TrackKind::Group:
+        return "GROUP";
     case audio::TrackKind::Master:
         return "MASTER";
     }
@@ -78,6 +84,13 @@ void MixerView::draw() {
     }
 
     for (audio::ChannelStrip* s : strip_snapshot_) {
+        if (s->kind() == audio::TrackKind::Group) {
+            draw_strip(*s, strip_w, avail_h);
+            ImGui::SameLine();
+        }
+    }
+
+    for (audio::ChannelStrip* s : strip_snapshot_) {
         if (s->kind() == audio::TrackKind::Aux) {
             draw_strip(*s, strip_w, avail_h);
             ImGui::SameLine();
@@ -95,6 +108,7 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
     const audio::TrackKind kind = strip.kind();
     const bool is_source =
         (kind == audio::TrackKind::Instrument || kind == audio::TrackKind::Audio);
+    const bool can_send = is_source || kind == audio::TrackKind::Group; // M24
     const bool is_active_midi =
         (kind == audio::TrackKind::Instrument && engine_.active_midi_track_id() == tid);
 
@@ -131,6 +145,18 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
         }
     }
 
+    if (kind == audio::TrackKind::Master) {
+        if (const std::uint32_t pdc = engine_.graph().total_latency_samples(); pdc > 0U) {
+            const double sr = std::max(1.0, engine_.transport().sample_rate());
+            ImGui::TextDisabled("PDC %u smp (%.1f ms)", static_cast<unsigned>(pdc),
+                                1000.0 * static_cast<double>(pdc) / sr);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Plugin delay compensation: the whole mix is delayed by the "
+                                  "slowest plugin path so every track stays in time");
+            }
+        }
+    }
+
     const auto draw_slot_btn = [&](int slot_idx, const char* empty_label) {
         const audio::AudioDevice* dev = strip.device_at_slot(slot_idx);
         const bool selected = (device_panel_.selected_track_id() == tid &&
@@ -157,6 +183,36 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
         draw_slot_btn(-1, "+ Instrument");
     }
     draw_slot_btn(0, "+ FX 1");
+
+    // M24: output routing (Source and Group strips): Master or a Group (D-016)
+    if (can_send) {
+        if (const core::TrackModel* tm = bus_.model().find_track(tid); tm != nullptr) {
+            const core::ProjectModel& proj = bus_.model();
+            const core::TrackModel* cur = proj.find_track(tm->output_track_id);
+            const std::string label =
+                "Out: " + (tm->output_track_id != 0 && cur != nullptr ? cur->name : "Master");
+            ImGui::SetNextItemWidth(inner_w);
+            if (ImGui::BeginCombo("##output", label.c_str())) {
+                if (ImGui::Selectable("Master", tm->output_track_id == 0)) {
+                    (void)bus_.set_track_output(tid, 0);
+                }
+                for (const core::TrackModel& g : proj.tracks) {
+                    if (g.kind == core::TrackCategory::Group &&
+                        proj.can_route_to(tid, g.track_id)) {
+                        ImGui::PushID(static_cast<int>(g.track_id));
+                        if (ImGui::Selectable(g.name.c_str(), tm->output_track_id == g.track_id)) {
+                            (void)bus_.set_track_output(tid, g.track_id);
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Where this strip's output goes: the Master or a Group track");
+            }
+        }
+    }
 
     // M17: recording input, arm, monitoring and input level (Audio tracks)
     if (kind == audio::TrackKind::Audio) {
@@ -226,7 +282,7 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
         }
     }
 
-    if (is_source) {
+    if (can_send) {
         for (std::uint8_t s_idx = 0; s_idx < 2; ++s_idx) {
             const audio::SendSlot& slot = strip.send(s_idx);
             if (slot.target_aux_id == 0) {
@@ -267,6 +323,19 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 bus_.break_coalescing();
             }
+            {
+                auto hooks = widgets::number_hooks("%.1f dB");
+                hooks.menu_extra = midi_learn_menu(
+                    midi_learn_, bus_, {core::AutomationTargetKind::SendGain, tid, static_cast<int>(s_idx), 0});
+                if (widgets::value_context_menu("##send_ctx", &send_db,
+                                                audio::ChannelStrip::kMinGainDb,
+                                                audio::ChannelStrip::kMaxGainDb, 0.0F, &hooks)) {
+                    bus_.break_coalescing();
+                    bus_.configure_send(tid, s_idx, slot.target_aux_id, send_db, pre, en, false);
+                    engine_.submit_command(
+                        audio::EngineCommand::make_send_gain_db(tid, s_idx, send_db));
+                }
+            }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Send to %s: %.1f dB (%s)", aux_name,
                                   static_cast<double>(send_db), pre ? "Pre-Fader" : "Post-Fader");
@@ -276,8 +345,39 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
     }
 
     float pan = strip.pan();
-    if (widgets::knob("Pan", &pan, -1.0F, 1.0F, 0.0F, "%.2f", 30.0F * scale)) {
-        bus_.set_strip_pan(tid, pan, true);
+    widgets::KnobExtras pan_extras;
+    pan_extras.hooks.format = [](float v, char* buf, std::size_t size) {
+        const int pct = static_cast<int>(std::lround(std::fabs(static_cast<double>(v)) * 100.0));
+        if (pct == 0) {
+            std::snprintf(buf, size, "C");
+        } else {
+            std::snprintf(buf, size, "%d%% %c", pct, v < 0.0F ? 'L' : 'R');
+        }
+    };
+    pan_extras.hooks.parse = [](const char* text, float* out) {
+        double v = 0.0;
+        std::string_view sv(text);
+        if (!core::param_text_number(sv, v)) {
+            return false;
+        }
+        const bool left = sv.find_first_of("lL") != std::string_view::npos;
+        const bool pct = sv.find('%') != std::string_view::npos || std::fabs(v) > 1.0;
+        if (pct) {
+            v /= 100.0;
+        }
+        *out = static_cast<float>(left ? -std::fabs(v) : v);
+        return true;
+    };
+    pan_extras.hooks.menu_extra = midi_learn_menu(
+        midi_learn_, bus_, {core::AutomationTargetKind::StripPan, tid, -1, 0});
+    if (widgets::knob("Pan", &pan, -1.0F, 1.0F, 0.0F, "%.2f", 30.0F * scale, &pan_extras)) {
+        if (pan_extras.committed) {
+            bus_.break_coalescing();
+        }
+        bus_.set_strip_pan(tid, pan, !pan_extras.committed);
+        if (pan_extras.committed) {
+            bus_.break_coalescing();
+        }
         engine_.submit_command(audio::EngineCommand::make_strip_pan(tid, pan));
     }
 
@@ -313,6 +413,17 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
         gain_db = 0.0F;
         bus_.set_strip_gain_db(tid, 0.0F, false);
         engine_.submit_command(audio::EngineCommand::make_strip_gain_db(tid, 0.0F));
+    }
+    {
+        auto hooks = widgets::number_hooks("%.1f dB");
+        hooks.menu_extra = midi_learn_menu(
+            midi_learn_, bus_, {core::AutomationTargetKind::StripGain, tid, -1, 0});
+        if (widgets::value_context_menu("##fader_ctx", &gain_db, audio::ChannelStrip::kMinGainDb,
+                                        audio::ChannelStrip::kMaxGainDb, 0.0F, &hooks)) {
+            bus_.break_coalescing();
+            bus_.set_strip_gain_db(tid, gain_db, false);
+            engine_.submit_command(audio::EngineCommand::make_strip_gain_db(tid, gain_db));
+        }
     }
     ImGui::SetItemTooltip("%.1f dB", static_cast<double>(gain_db));
 

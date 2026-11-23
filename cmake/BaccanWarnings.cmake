@@ -8,6 +8,9 @@ target_compile_options(baccan_warnings INTERFACE
 
 if(BACCAN_SANITIZER)
     list(JOIN BACCAN_SANITIZER "," _baccan_san)
-    target_compile_options(baccan_warnings INTERFACE -fsanitize=${_baccan_san} -fno-omit-frame-pointer)
+    # vptr checks need RTTI, which the RT audio code is built without (-fno-rtti): they would
+    # reference typeinfo that does not exist.
+    target_compile_options(baccan_warnings INTERFACE -fsanitize=${_baccan_san} -fno-sanitize=vptr
+                                                    -fno-omit-frame-pointer)
     target_link_options(baccan_warnings INTERFACE -fsanitize=${_baccan_san})
 endif()

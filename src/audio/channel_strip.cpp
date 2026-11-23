@@ -144,6 +144,11 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
                                      double bpm) noexcept {
     const std::uint32_t count = std::min(nframes, max_frames_);
 
+    if (is_frozen()) {
+        block_note_count_ = 0; // pre-rendered audio only: no instrument, no inserts
+        return;
+    }
+
     if (kind_ == TrackKind::Instrument && instrument_ != nullptr) {
         ProcessContext ctx;
         ctx.out_l = pre_fader_l_.data();
@@ -158,7 +163,8 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
         instrument_->process(ctx);
     }
 
-    for (auto& ins : inserts_) {
+    for (std::size_t slot = 0; slot < kMaxInserts; ++slot) {
+        AudioDevice* ins = inserts_[slot].get();
         if (ins != nullptr) {
             ProcessContext ctx;
             ctx.out_l = pre_fader_l_.data();
@@ -168,6 +174,12 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
             ctx.nframes = count;
             ctx.sample_rate = sample_rate;
             ctx.bpm = bpm;
+            if (ins->supports_sidechain()) {
+                if (const ChannelStrip* key = sidechain_[slot].load(std::memory_order_acquire)) {
+                    ctx.sidechain_l = key->pre_fader_l();
+                    ctx.sidechain_r = key->pre_fader_r();
+                }
+            }
             ins->process(ctx);
         }
     }
@@ -179,6 +191,12 @@ void ChannelStrip::process_post_fader(std::uint32_t nframes, bool audible) noexc
     const std::uint32_t count = std::min(nframes, max_frames_);
     if (count == 0) {
         return;
+    }
+
+    StripCapture* capture = capture_.load(std::memory_order_acquire);
+    if (capture != nullptr && capture->pre_l.size() >= count) {
+        std::copy_n(pre_fader_l_.data(), count, capture->pre_l.data());
+        std::copy_n(pre_fader_r_.data(), count, capture->pre_r.data());
     }
 
     const float target_gain =
@@ -251,6 +269,12 @@ void ChannelStrip::process_post_fader(std::uint32_t nframes, bool audible) noexc
     const float band_mid_db = linear_to_db(std::sqrt(sum_sq_mid * inv_n));
     const float band_high_db = linear_to_db(std::sqrt(sum_sq_high * inv_n));
     analyzer_.update(lufs_momentary, true_peak_db, band_low_db, band_mid_db, band_high_db);
+
+    if (capture != nullptr && capture->post_l.size() >= count) {
+        std::copy_n(post_fader_l_.data(), count, capture->post_l.data());
+        std::copy_n(post_fader_r_.data(), count, capture->post_r.data());
+        capture->frames = count;
+    }
 }
 
 float ChannelStrip::db_to_linear(float db) noexcept {

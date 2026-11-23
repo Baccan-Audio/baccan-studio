@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/midi_learn.hpp"
 #include "core/command_bus.hpp"
 #include "ui/panel.hpp"
 #include "ui/panels/plugin_window.hpp"
@@ -20,6 +21,7 @@ public:
 
     /// Replaces the synchronous "Scan Plugins" action (Settings → Plugins background scan).
     void set_scan_handler(std::function<void()> handler) { scan_handler_ = std::move(handler); }
+    void set_midi_learn(audio::MidiLearn* learn) noexcept { midi_learn_ = learn; }
     void set_plugin_window_manager(panels::PluginWindowManager* mgr) noexcept {
         plugin_windows_ = mgr;
     }
@@ -50,9 +52,14 @@ private:
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
+    audio::MidiLearn* midi_learn_ = nullptr;
     panels::PluginWindowManager* plugin_windows_ = nullptr;
     std::uint32_t selected_track_id_ = 1;
     int selected_slot_index_ = -1; // -1 = Instrument, 0..3 = FX Insert
+    // M22 user presets
+    std::array<char, 64> preset_name_buf_{};
+    bool open_save_preset_popup_ = false;
+    [[nodiscard]] std::string current_plugin_id(const audio::ChannelStrip& strip) const;
     int base_octave_ = 4;
     int mouse_held_key_ = -1;
     std::array<bool, 128> key_down_{};

@@ -48,10 +48,16 @@ add_library(baccan_core STATIC
     src/core/video_driver.cpp
     src/core/project_model.cpp
     src/core/command_bus.cpp
+    src/core/command_bus_edit.cpp
     src/core/wav_io.cpp
     src/core/project_io.cpp
     src/core/project_session.cpp
     src/core/project_container.cpp
+    src/core/param_text.cpp
+    src/core/loudness.cpp
+    src/core/tempo_map.cpp
+    src/core/midi_file.cpp
+    src/core/user_presets.cpp
     src/core/zip_archive.cpp
     src/core/asset_cache.cpp
     src/core/audio_codecs.cpp
@@ -97,6 +103,11 @@ add_library(baccan_audio STATIC
     ${BACCAN_AUDIO_RT_SOURCES}
     src/plugins/sandbox_host.cpp
     src/audio/recording_session.cpp
+    src/audio/track_render.cpp
+    src/audio/master_analysis.cpp
+    src/audio/automation_recorder.cpp
+    src/audio/midi_learn.cpp
+    src/audio/device_presets.cpp
     src/audio/alsa_backend.cpp
     src/plugins/vst3_host.cpp
     src/plugins/plugin_scanner.cpp
@@ -125,6 +136,7 @@ add_library(baccan_ui STATIC
     src/ui/panels/transport_bar.cpp
     src/ui/panels/timeline_view.cpp
     src/ui/panels/mixer_view.cpp
+    src/ui/panels/loudness_panel.cpp
     src/ui/panels/device_panel.cpp
     src/ui/panels/piano_roll_view.cpp
     src/ui/panels/plugin_window.cpp
@@ -149,6 +161,7 @@ target_link_libraries(baccan-studio PRIVATE baccan_ui baccan::warnings)
 
 add_executable(baccan-plugin-worker worker/plugin_worker_main.cpp)
 target_link_libraries(baccan-plugin-worker PRIVATE baccan_audio baccan::warnings)
+target_compile_options(baccan-plugin-worker PRIVATE -fno-rtti) # same ABI as baccan_audio (no typeinfo for its classes)
 
 add_library(hello_baccan_ext MODULE
     extensions/examples/hello_baccan_ext/hello_baccan_ext.cpp)

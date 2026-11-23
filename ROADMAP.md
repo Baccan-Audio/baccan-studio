@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-20 · **Current milestone:** **M22 — Everyday editing** (`v0.4.0-alpha.2`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
+**Last updated:** 2026-11-20 · **Current milestone:** **M23 — Expressive editing** (`v0.4.0-alpha.4`); M22 done (`v0.4.0-alpha.2`), VST3 controllers on `main` (`v0.4.0-alpha.3`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
 
 ## Legend
 
@@ -73,7 +73,8 @@ flowchart LR
 | M19 — Native Wayland | `v0.3.0-alpha.8` | 🟢 done |
 | M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | 🟢 done (CI unverified) |
 | M21 — Containers & codecs: `.baccan` archive with embedded audio, wide audio input, more export formats | `v0.4.0-alpha.1` | 🟢 done |
-| M22 — Everyday editing: clip split/copy/trim/fades, tracks, quantize, MIDI input & recording, user presets | `v0.4.0-alpha.2` | 🟡 next |
+| M22 — Everyday editing: clip split/copy/trim/fades, tracks, quantize, MIDI input & recording, user presets | `v0.4.0-alpha.2` | 🟢 done |
+| M23 — Expressive editing: glide (slide) notes, "Reset" and "Type value" on every control, merge clips | `v0.4.0-alpha.4` | 🟡 current (implemented, release checks pending) |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -503,16 +504,60 @@ input must cover the formats people actually have. See D-014 in [docs/DECISIONS.
 
 Every new `CommandBus` command gets an MCP tool and a `baccan_ctl.py` command (AI-control pillar, and the deterministic test path).
 
-- [ ] Clips: split, copy / cut / paste, duplicate, rename, left-edge trim (updates `source_offset_beats` with `playback_rate`), audio clip gain and fade in/out (applied identically in live playback and offline export; new fields default so old projects load unchanged); splitting a MIDI clip truncates notes crossing the cut
-- [ ] Tracks: reorder, duplicate, colour; remove the demo "+ Audio Clip" button
-- [ ] Piano roll: quantize (grid, strength) for the selection
-- [ ] MIDI input: pitch bend, mod wheel (CC1) and sustain (CC64) through RT-safe engine commands, implemented by the built-in synth, passed to CLAP plugins as MIDI events (VST3 needs `IMidiMapping`: documented gap unless done)
-- [ ] MIDI recording into a clip on armed Instrument tracks (RT timestamps through an SPSC queue; reuses count-in and punch)
-- [ ] User presets (save / load / delete) for every plugin, built-in and third-party, listed with the factory presets
+- [x] Clips: split, copy / cut / paste, duplicate, rename, left-edge trim (updates `source_offset_beats` with `playback_rate`), audio clip gain and fade in/out (applied identically in live playback and offline export; new fields default so old projects load unchanged); splitting a MIDI clip truncates notes crossing the cut
+- [x] Tracks: reorder, duplicate, colour; remove the demo "+ Audio Clip" button
+- [x] Piano roll: quantize (grid, strength) for the selection
+- [x] MIDI input: pitch bend, mod wheel (CC1) and sustain (CC64) through RT-safe engine commands, implemented by the built-in synth, passed to CLAP plugins as MIDI events (VST3 needs `IMidiMapping`: **documented gap**, events are skipped)
+- [x] MIDI recording into a clip on armed Instrument tracks (RT timestamps through an SPSC queue; reuses count-in and punch)
+- [x] User presets (save / load / delete) for every plugin, built-in and third-party, listed with the factory presets
 
 ### Acceptance — M22
 
-- [ ] Unit tests per command (undo/redo, persistence, MCP), clean build on all presets, docs updated
+- [x] Unit tests per command (undo/redo, persistence, MCP), clean build on all presets, docs updated
+
+## M23 — Expressive editing (`v0.4.0-alpha.4`)
+
+- [x] **"Reset" and "Type value"** in a right-click menu on knobs, sliders and faders (plugin parameters, mixer fader / pan / sends, BPM, clip gain and fades): *Reset to default* and *Type value…* as separate undo steps. Typed text is interpreted by the plugin itself where it can (VST3 `getParamValueByString`, CLAP `text_to_value`), by an inverse search over the formatter for built-in devices (units, `-inf dB`, pan L/C/R, enum names); round-trip test over every built-in parameter (`core/param_text.*`)
+- [x] **Glide (slide) notes:** a note carries a straight pitch curve in semitones (`bend_start` → `bend_end`, ±48) that survives split, left-trim and merge; played as per-note `NoteTuning` events (never a channel-wide bend, so chords stay in tune) by the built-in synth, the `baccan.synth` CLAP wrapper and CLAP plugins that support note-expression TUNING; same code path in playback and export; Piano Roll *Glide* mode (`Ctrl+G`) slants notes by dragging their left/right half, double-click flattens; MCP `midi_set_glide`, `clip_create_midi` glide keys, CLI `glide` — see D-015
+- [x] **Merge clips:** `Ctrl+J` / clip menu *Merge selected clips*, **Merge all clips** in the track context menu (right-click the track header). MIDI clips become one clip (a note cut by a split is healed); audio clips that are pieces of the same source (e.g. after a split) are rejoined seamlessly; one undo step; MCP `clip_merge` / `track_merge_clips`, CLI `clip merge|merge-all`
+- [ ] Follow-ups: glide for **VST3** instruments (note expressions with note ids; today the glide is ignored there), glide *hold* segment, merging **different** audio sources by bouncing them into one clip
+- [x] Full matrix (release, debug, asan, no-FFmpeg: all green) and a fresh-clone build using the local submodule commits; the `baccan-drums` and `baccan-synth` submodule commits must be pushed before `main`
+
+### Acceptance — M23
+
+- [x] Clean build on all presets and from a fresh clone, green tests, docs updated, CHANGELOG entry (tag `v0.4.0-alpha.4` after the pushes)
+
+## M24 — Mixing depth (`v0.4.0-alpha.5`)
+
+Five stages, each its own commit (green release + asan builds, tests, MCP / CLI, docs, PROGRESS). Stage 1 is the prerequisite of stages 2 and 3; see D-016.
+
+- [x] **Stage 1 — Group tracks and output routing.** New `Group` track kind (receives only through *output assignment*; Aux keeps receiving only through sends). `TrackModel::output_track_id` (0 = Master) on Source, Group and Aux strips; groups nest; sends may start at a group; the graph is compiled into topological waves (Sources → Groups by depth → Aux → Master) with sequential, bit-identical accumulation; defined solo / mute semantics; the CommandBus rejects cycles, reroutes children when a group is deleted (one undo step) and keeps routing on duplicate; mixer output selector, track menu, MCP `track_create kind=group` / `track_set_output`, `baccan://mixer/routing`, CLI
+- [x] **Stage 2 — Sidechain.** An effect insert can be keyed from another track (`DeviceInstanceModel::sidechain_track_id`); the dependency is a real graph edge (stage-1 waves, cycle check); `ProcessContext` gets optional sidechain buffers; built-in Compressor / Limiter gets a sidechain input; CLAP (extra audio-input port) and VST3 (aux input bus) carry the second input; the sandbox IPC and extensions do not yet (nothing hosts plugins out of process in production, see PLUGIN_HOSTING); VST3 sidechain is untested with a real plugin
+- [x] **Stage 3 — Plugin delay compensation.** `AudioDevice::latency_samples()` (VST3 `getLatencySamples`, CLAP latency extension, sandbox forwarding), compile-time delay lines at every summing node so parallel paths stay aligned, plan recompile on latency change
+- [x] **Stage 4 — Bounce in place, freeze, export stems.** Render a track (inserts included, pre-fader) into an audio clip as one undoable edit; freeze = bounce + devices bypassed, unfreeze restores; *Export stems* renders every track in one offline pass (post-fader, without master FX) to a folder; live and offline output must match
+- [x] **Stage 5 — Loudness and spectrum panels.** Master output copied into a lock-free ring on the RT thread; K-weighted momentary / short-term / integrated LUFS, true peak and an FFT spectrum computed off the RT thread, validated against EBU Tech 3341 signals
+- Out of scope: phase invert, trim, pan law, solo-safe, multi-output instruments, group folders in the Timeline. Known limits to document: timeline pre-roll for latent plugins, live input monitoring is not delay compensated.
+
+### Acceptance — M24
+
+- [x] Clean build on all presets (release, debug, asan, no-FFmpeg: 185 / 185 / 185 / 184 tests green) and from a fresh clone (local submodule commits), MCP / CLI for every feature, docs and CHANGELOG updated
+- [x] `baccan-fx` and `main` pushed, tag `v0.4.0-alpha.5`; still open: VST3 sidechain / latency untested with a real plugin, CI never run
+
+## M25 — Musical structure (`v0.4.0-alpha.6`)
+
+Five stages, each its own commit (green release + asan builds, tests, MCP / CLI, docs, PROGRESS). Stage 1 changes how beats map to time, so it comes first; see D-017.
+
+- [x] **Stage 1 — Tempo map and time-signature changes.** `core::TempoMap` (tempo points with optional linear ramps, exact beat <-> seconds <-> samples), time-signature changes on bar boundaries, `TransportModel` keeps `bpm` as the tempo at beat 0 so old projects are unchanged; the engine (transport, MIDI / audio scheduling, metronome, recording, offline export) uses the map; a tempo / signature lane in the Timeline ruler; MCP `tempo_set_point` / `tempo_delete_point` / `signature_set`, CLI
+- [x] **Stage 2 — MIDI import / export.** Standard MIDI File (SMF 0 / 1) writer and reader (tracks to Instrument tracks and clips, tempo and signature to the map, program / track names), File menu, MCP `midi_import` / `midi_export`
+- [x] **Stage 3 — Automation editor and recording.** Pick any parameter (strip, plugin, send, tempo) for a lane from a menu instead of the fixed cycle, curve editing (add, move, delete points), send-level lanes, automation recording (write / touch) from knob moves; curve shapes and latch are follow-ups
+- [x] **Stage 4 — CC and pitch-bend lanes** in MIDI clips (model, Piano Roll lanes, playback to every instrument, SMF round trip); aftertouch would need a new event type in every instrument and submodule, and recording controllers into lanes is a follow-up
+- [x] **Stage 5 — MIDI learn.** Right-click a knob or fader, move a hardware control, and it is mapped (stored in the project); mapping list and removal; MCP `midi_learn_*`
+- Out of scope: swing / groove / humanize, scale tools, warp markers, per-track MIDI input routing. Known limits to document: audio clips pre-stretched at import do not follow later tempo changes.
+
+### Acceptance — M25
+
+- [x] Clean build on all presets (release, debug, asan: 218 / 218, no-FFmpeg 217 / 217) and from a fresh clone (218 / 218), MCP / CLI for every feature, docs and CHANGELOG updated; the demo + split / varispeed audio-clip render is still bit-identical to the one made before the tempo-map change
+- [x] `main` pushed, tag `v0.4.0-alpha.6`; no submodule changed in M25
 
 ---
 

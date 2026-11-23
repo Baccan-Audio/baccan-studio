@@ -45,11 +45,19 @@ public:
     [[nodiscard]] audio::ParamInfo param_info(std::uint32_t index) const noexcept override;
     [[nodiscard]] float get_param_normalized(std::uint32_t param_id) const noexcept override;
     void set_param_normalized(std::uint32_t param_id, float value) noexcept override;
+    bool parse_param_text(std::uint32_t param_id, const char* text,
+                          float& normalized_out) const noexcept override;
     void format_param(std::uint32_t param_id, float normalized, char* buf,
                       std::size_t buf_size) const noexcept override;
 
     // ---- State & X11 GUI (SPEC PL-4, PL-5, PS-4) ----------------------------------------------
     [[nodiscard]] bool has_state_stream() const noexcept override { return ext_state_ != nullptr; }
+    [[nodiscard]] std::uint32_t latency_samples() const noexcept override {
+        return latency_.load(std::memory_order_acquire);
+    }
+    void refresh_latency() noexcept override;
+    /// M24: true when the plugin declares a second, non-main audio input port (the sidechain).
+    [[nodiscard]] bool supports_sidechain() const noexcept override { return sidechain_port_; }
     [[nodiscard]] std::size_t save_state_to_buffer(std::uint8_t* dst,
                                                    std::size_t capacity) const noexcept override;
     bool load_state_from_buffer(const std::uint8_t* src, std::size_t size) noexcept override;
@@ -79,6 +87,8 @@ private:
         clap_event_header_t header;
         clap_event_note_t note;
         clap_event_param_value_t param;
+        clap_event_midi_t midi;
+        clap_event_note_expression_t expression;
     };
 
     ClapHost() noexcept;
@@ -107,6 +117,11 @@ private:
     const clap_plugin_t* plugin_ = nullptr;
     clap_host_t host_{};
     clap_host_timer_support_t host_timer_ext_{};
+    clap_host_latency_t host_latency_ext_{};
+    const clap_plugin_latency_t* ext_latency_ = nullptr;
+    std::atomic<std::uint32_t> latency_{0};
+    std::atomic<bool> latency_dirty_{false};
+    static void host_latency_changed(const clap_host_t* host) noexcept;
     clap_host_posix_fd_support_t host_fd_ext_{};
 
     const clap_plugin_params_t* ext_params_ = nullptr;
@@ -134,6 +149,10 @@ private:
     // Pre-allocated RT event buffer and scratch channel buffers
     std::array<UnifiedEvent, kMaxBlockEvents> rt_events_{};
     std::uint32_t rt_event_count_ = 0;
+    bool sidechain_port_ = false;
+    std::uint32_t sidechain_channels_ = 2;
+    std::array<float, 4096> scratch_sc_l_{};
+    std::array<float, 4096> scratch_sc_r_{};
     std::array<float, 4096> scratch_in_l_{};
     std::array<float, 4096> scratch_in_r_{};
 

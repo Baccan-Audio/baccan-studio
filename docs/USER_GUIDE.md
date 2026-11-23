@@ -74,13 +74,94 @@ so nothing is left behind next to it.
    upper row `Q 2 W 3 E R 5 T 6 Y 7 U I`); `[` / `]` change the octave. The *Live MIDI Target* in the
    Device Rack selects the track that plays. USB/MIDI keyboards are connected automatically (Settings → MIDI).
 4. **Shape the sound:** the Device Rack shows the synth parameters and four effect slots; the
-   built-in effects include reverb, delay and chorus. Presets are under *Presets…*.
+   built-in effects include EQ, compressor, reverb, delay and chorus. Presets are under *Presets…*:
+   the factory presets, plus **your own** (*Save current settings as preset…*, right-click a preset
+   to delete it). User presets work for every plugin, third-party ones included (the plugin state is
+   stored), are shared between projects and live in `~/.local/share/baccan-studio/presets/`.
 5. **Mix:** faders, pan, mute/solo per strip; the sends on a Source track feed the Aux tracks
-   (pre- or post-fader). Everything is undoable with `Ctrl+Z`.
-6. **Loop and sections:** `Ctrl+L` toggles the loop region; `Ctrl+M` drops a named marker at the
+   (pre- or post-fader). **Group (bus) tracks** (*+ Group*) sum other tracks: pick *Out:* on a
+   mixer strip, or *Output ▸* / *Group into new bus* in the track menu (right-click the track
+   header). A Group has its own inserts, fader, pan and sends and can sit inside another Group;
+   muting a Group silences everything routed through it, soloing one plays all its tracks.
+   **Sidechain:** on an effect that has a key input (the Bus Compressor), pick *Key:* in the
+   Device Rack header: the effect then reacts to that track's signal instead of its own, e.g. a
+   compressor on the bass ducking on the kick. The key is taken before the key track's fader, so it
+   keeps working when that track is muted. **Loudness:** the *Loudness* tab (next to the Mixer)
+   shows momentary, short-term and integrated LUFS, loudness range, true peak, a history graph with
+   the -23 LUFS EBU target and a spectrum of the Master output; it restarts when you press Play
+   (switch off *Reset on play* to keep measuring). **Freeze and bounce:** right-click a track header:
+   *Freeze track* renders it (instrument and effects included, before the fader) and plays the audio
+   instead, which saves CPU; its clips and devices are locked until *Unfreeze track*. *Bounce to new
+   audio track* does the same render into a normal audio clip on a new track and mutes the original.
+   **File ▸ Export Stems…** writes one file per track (after its fader and pan), plus Group and Aux
+   returns and the master mix, all lined up with the timeline. **Plugin delay compensation** is automatic: plugins that
+   add latency (look-ahead limiters, linear-phase EQs) no longer shift a track against the others;
+   the Master strip shows the resulting *PDC* delay. Live input monitoring and live playing are
+   delayed by that amount too. Everything is undoable with `Ctrl+Z`.
+6. **Tempo and time signature:** the strip at the top of the Timeline ruler is the tempo map.
+   Double-click it to add a tempo change, drag a point to move it (sideways) or change its tempo
+   (up / down), right-click for the exact value, *Ramp to the next point* (the tempo then glides)
+   and the time signature from that bar on (3/4, 6/8, 7/8, …). The BPM field in the transport bar
+   is the tempo at the start of the song. Audio clips keep playing at their natural speed whatever
+   the tempo does; MIDI follows the map.
+   **MIDI files:** *File ▸ Import MIDI File…* adds one Instrument track with a MIDI clip per track
+   of a `.mid` file (and takes its tempo changes and time signatures); *Export MIDI File…* writes
+   the MIDI clips of the project, with the tempo map, to a `.mid` file.
+   **Automation:** click *A* on a track header to open its automation lane; *Target…* lists every
+   lane of the track and every parameter that can be automated (volume, pan, send levels, every
+   knob of the instrument and the effects). Click the lane to add a point, drag to move, right-click
+   a point to delete it. **Recording:** switch *Auto* in the transport bar to *Write* (records until
+   Stop) or *Touch* (records only while you move a control), press Play and move a fader, pan, send
+   or plugin knob; the move becomes a curve, as one undo step. While you record, that lane stands
+   aside so it does not fight your hand.
+   **Controller curves:** the label at the bottom-left of the Piano Roll (*Vel*) is a menu: switch the
+   lane to *Pitch bend*, *Mod wheel*, *Volume*, *Pan*, *Expression*, *Sustain* or any CC, click to
+   add a point, drag to move, right-click to delete. The curve plays with the clip, is kept by
+   split / trim / merge and travels in MIDI files.
+   **MIDI learn:** right-click a plugin knob, a mixer fader, a pan knob or a send level and choose
+   *MIDI learn*, then move a knob or fader on your controller: it is bound (the control shows
+   *CC n*). From then on the hardware control moves it, and the controller no longer goes to the
+   instrument. *Forget MIDI mapping* in the same menu unbinds it. Mappings are saved in the
+   project, and recorded by *Auto* like any other move.
+7. **Loop and sections:** `Ctrl+L` toggles the loop region; `Ctrl+M` drops a named marker at the
    playhead; `Ctrl+Left/Right` jump between markers.
 7. **Automation:** automation lanes (volume, pan, plugin parameters) are created from the CLI/MCP
    (`baccan_ctl.py set-automation`) and shown on the Timeline.
+
+### Editing clips and tracks
+
+Select clips with a click, `Ctrl`/`Shift`+click or a box (`Ctrl`/`Shift`+drag); right-click a clip
+for its menu.
+
+| Action | How |
+|--------|-----|
+| Move / resize | Drag the clip; drag the right edge to resize, the **left edge to trim** (audio stays aligned, MIDI notes are cut) |
+| **Split** | `Ctrl+B` at the playhead (every selected clip, or the clip under it on the selected track); *Split here* in the clip menu. MIDI notes crossing the cut are cut on the left and continue in the right clip |
+| Copy / cut / paste | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` (pastes at the playhead, onto the selected track when you copied from a single track) |
+| Duplicate | `Ctrl+D`: the copy goes right after the selection |
+| **Merge** | `Ctrl+J` joins the selected clips of a track into one; right-click the track header → **Merge all clips**. MIDI clips always merge; audio clips merge when they are pieces of the same file that touch each other (e.g. after a split) |
+| Rename | Clip menu |
+| **Gain and fades** (audio clips) | Drag the small white handles at the top corners of the clip, or use the sliders in the clip menu. Gain, fade-in and fade-out also apply to the exported file |
+| Reorder / duplicate / recolour a track | Right-click the track header: *Move up*, *Move down*, *Duplicate track* (instrument, effects with their settings, clips, sends), colour swatches |
+| **Glide** notes | In the Piano Roll click *Glide* (or `Ctrl+G`), then drag a note's **left half** (start) or **right half** (end) up or down: the pitch slides in a straight line, in whole semitones (`Shift` = free). Double-click a note to flatten it. No pitch-bend events or automation are needed, and chords stay in tune because each note is tuned on its own. Plays on the built-in synth and on CLAP instruments with note-expression tuning (VST3 not yet) |
+| **Quantize** MIDI | In the Piano Roll: *Quantize* (or `Ctrl+U`) moves the selected notes, or all notes, to the snap grid; `Shift`+click moves them half way |
+
+Every edit is one undo step and is also available as an MCP tool / `baccan_ctl.py` command
+(`clip split|merge|merge-all|duplicate|paste|rename|trim|params`, `track move|duplicate|color`, `quantize`, `glide`).
+
+**Reset / Type value:** right-click a knob, fader, pan, send, the BPM field or a clip slider for *Reset to default* or *Type value…* (type `1.2k`, `-6 dB`, `30% L`, a preset name…). Each is a separate undo step.
+
+### Playing and recording MIDI
+
+- Pitch bend (±2 semitones), the mod wheel (vibrato) and the sustain pedal of a MIDI keyboard work
+  with the built-in synth; CLAP plugins receive them as MIDI events and **VST3 plugins** (Windows
+  plugins through yabridge included) through their MIDI mapping: pitch bend, mod wheel, sustain and
+  every other controller the plugin maps to one of its parameters. A plugin without a MIDI mapping
+  receives notes only.
+- **Record MIDI:** arm an *Instrument* track with its **R** button, press **Rec** (optionally with
+  **Count** and **Punch**), play, then **Stop**: the notes become a MIDI clip on that track (one undo
+  step). Arm audio tracks as well to record audio at the same time. Timing is quantized to the audio
+  block (about 10–20 ms): use *Quantize* afterwards.
 
 ## 4. Plugins (CLAP, VST3, Windows plugins)
 
@@ -166,6 +247,11 @@ See [AI_LAYER.md](AI_LAYER.md) for the list of resources and tools.
 | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / Redo |
 | `Space` | Play / pause |
 | `Ctrl+L` | Toggle loop |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+D` | Timeline: copy / cut / paste / duplicate clips |
+| `Ctrl+B` | Timeline: split clips at the playhead |
+| `Ctrl+U` | Piano Roll: quantize notes to the grid |
+| `Ctrl+G` | Piano Roll: toggle glide mode |
+| `Ctrl+J` | Timeline: merge the selected clips |
 | `Ctrl+M`, `Ctrl+Left`, `Ctrl+Right` | Add marker, previous / next marker |
 | `Delete` / `Backspace` | Delete the selected clips or notes |
 | `Ctrl+,` | Settings |

@@ -17,6 +17,8 @@ enum class EngineCommandType : std::uint8_t {
     NoteOn,
     NoteOff,
     AllNotesOff,
+    PitchBend,      ///< M22: float_a = bend in [-1, 1]
+    ControlChange,  ///< M22: u8_a = controller number, float_a = value in [0, 1]
     SetStripGainDb,
     SetStripPan,
     SetStripMute,
@@ -25,6 +27,7 @@ enum class EngineCommandType : std::uint8_t {
     SetSendEnabled,
     SetSendPreFader,
     SetDeviceParam,
+    AutomationOverride, ///< M25: u32 = lane id (param_id), u8_a = 1 suspends that lane's playback (recording)
     StartCountIn, ///< M17: metronome-only bar(s) before the transport starts (float_a = beats)
 };
 
@@ -44,6 +47,14 @@ struct EngineCommand {
         EngineCommand cmd;
         cmd.type = EngineCommandType::Play;
         cmd.u8_a = playing ? 1U : 0U;
+        return cmd;
+    }
+
+    static constexpr EngineCommand make_automation_override(std::uint32_t lane_id, bool suspended) noexcept {
+        EngineCommand cmd;
+        cmd.type = EngineCommandType::AutomationOverride;
+        cmd.param_id = lane_id;
+        cmd.u8_a = suspended ? 1U : 0U;
         return cmd;
     }
 
@@ -117,6 +128,27 @@ struct EngineCommand {
         cmd.track_id = track_id;
         cmd.u8_a = key;
         cmd.u8_b = channel;
+        return cmd;
+    }
+
+    static constexpr EngineCommand make_pitch_bend(std::uint32_t track_id, float bend,
+                                                   std::uint8_t channel = 0) noexcept {
+        EngineCommand cmd;
+        cmd.type = EngineCommandType::PitchBend;
+        cmd.track_id = track_id;
+        cmd.u8_b = channel;
+        cmd.float_a = bend;
+        return cmd;
+    }
+
+    static constexpr EngineCommand make_control_change(std::uint32_t track_id, std::uint8_t cc,
+                                                       float value, std::uint8_t channel = 0) noexcept {
+        EngineCommand cmd;
+        cmd.type = EngineCommandType::ControlChange;
+        cmd.track_id = track_id;
+        cmd.u8_a = cc;
+        cmd.u8_b = channel;
+        cmd.float_a = value;
         return cmd;
     }
 

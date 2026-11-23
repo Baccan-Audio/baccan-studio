@@ -499,30 +499,62 @@ void AudioEngine::process_jack_midi_rt(std::uint32_t nframes) noexcept {
     }
 }
 
-void AudioEngine::handle_midi_message_rt(const std::uint8_t* data, std::size_t size) noexcept {
+bool AudioEngine::midi_message_to_command(const std::uint8_t* data, std::size_t size,
+                                          std::uint32_t target_track, EngineCommand& out) noexcept {
     if (data == nullptr || size < 1) {
-        return;
+        return false;
     }
-    const std::uint32_t target_track = active_midi_track_id_.load(std::memory_order_relaxed);
     const std::uint8_t status = data[0] & 0xF0U;
     const std::uint8_t ch = data[0] & 0x0FU;
     if (status == 0x90U && size >= 3) {
         const std::uint8_t key = data[1] & 0x7FU;
         const std::uint8_t vel = data[2] & 0x7FU;
-        if (vel > 0) {
-            graph_.apply_command_rt(EngineCommand::make_note_on(
-                target_track, key, static_cast<float>(vel) / 127.0F, ch));
-        } else {
-            graph_.apply_command_rt(EngineCommand::make_note_off(target_track, key, ch));
-        }
-    } else if (status == 0x80U && size >= 3) {
-        const std::uint8_t key = data[1] & 0x7FU;
-        graph_.apply_command_rt(EngineCommand::make_note_off(target_track, key, ch));
-    } else if (status == 0xB0U && size >= 3) {
+        out = vel > 0 ? EngineCommand::make_note_on(target_track, key, static_cast<float>(vel) / 127.0F, ch)
+                      : EngineCommand::make_note_off(target_track, key, ch);
+        return true;
+    }
+    if (status == 0x80U && size >= 3) {
+        out = EngineCommand::make_note_off(target_track, data[1] & 0x7FU, ch);
+        return true;
+    }
+    if (status == 0xB0U && size >= 3) {
         const std::uint8_t cc = data[1] & 0x7FU;
         if (cc == 120U || cc == 123U) {
-            graph_.apply_command_rt(EngineCommand::make_all_notes_off(target_track));
+            out = EngineCommand::make_all_notes_off(target_track);
+        } else {
+            // Mod wheel, sustain pedal, expression, ... go to the instrument as controller events.
+            out = EngineCommand::make_control_change(target_track, cc,
+                                                     static_cast<float>(data[2] & 0x7FU) / 127.0F, ch);
         }
+        return true;
+    }
+    if (status == 0xE0U && size >= 3) {
+        // 14-bit pitch bend, centre 8192 -> [-1, 1].
+        const int raw = (data[1] & 0x7F) | ((data[2] & 0x7F) << 7);
+        out = EngineCommand::make_pitch_bend(
+            target_track, std::clamp(static_cast<float>(raw - 8192) / 8192.0F, -1.0F, 1.0F), ch);
+        return true;
+    }
+    return false;
+}
+
+void AudioEngine::handle_midi_message_rt(const std::uint8_t* data, std::size_t size) noexcept {
+    // M25 MIDI learn: bound (or being learned) control changes go to the main thread, not the synth
+    if (data != nullptr && size >= 3 && (data[0] & 0xF0U) == 0xB0U && (data[1] & 0x7FU) < 120U) {
+        const std::uint8_t ch = data[0] & 0x0FU;
+        const std::uint8_t cc = data[1] & 0x7FU;
+        const std::uint32_t bits = midi_cc_map_[cc].load(std::memory_order_relaxed);
+        if (midi_learning_.load(std::memory_order_acquire) || (bits & ((1U << ch) | (1U << 16U))) != 0U) {
+            (void)midi_cc_queue_.try_push(MidiCcEvent{ch, cc, static_cast<std::uint8_t>(data[2] & 0x7FU)});
+            return;
+        }
+    }
+    EngineCommand cmd;
+    if (midi_message_to_command(data, size, active_midi_track_id_.load(std::memory_order_relaxed), cmd)) {
+        if (cmd.type == EngineCommandType::NoteOn || cmd.type == EngineCommandType::NoteOff) {
+            midi_capture_rt(cmd);
+        }
+        graph_.apply_command_rt(cmd);
     }
 }
 
@@ -537,7 +569,9 @@ void AudioEngine::drain_commands_rt() noexcept {
             transport_.stop_and_rewind();
             break;
         case EngineCommandType::StartCountIn: {
-            const double spb = 60.0 / std::max(1.0, transport_.bpm()) * transport_.sample_rate();
+            const core::TempoMap& map = graph_.rt_tempo_map();
+            const double spb = 60.0 / std::max(1.0, map.bpm_at(transport_.beat_position(map))) *
+                               transport_.sample_rate();
             count_in_remaining_ =
                 static_cast<std::uint64_t>(std::max(0.0, static_cast<double>(cmd.float_a)) * spb);
             count_in_elapsed_ = 0;
@@ -557,8 +591,11 @@ void AudioEngine::drain_commands_rt() noexcept {
                 transport_.set_playing(true);
             }
             break;
+        case EngineCommandType::AutomationOverride:
+            graph_.set_lane_override_rt(cmd.param_id, cmd.u8_a != 0);
+            break;
         case EngineCommandType::SetBpm:
-            transport_.set_bpm(static_cast<double>(cmd.float_a));
+            // Tempo travels in the plan's TempoMap (D-017); the command is kept for compatibility.
             break;
         case EngineCommandType::SeekSamples:
             transport_.set_sample_position(cmd.u64_a);
@@ -571,10 +608,78 @@ void AudioEngine::drain_commands_rt() noexcept {
             transport_.set_metronome_enabled(cmd.u8_a != 0);
             break;
         default:
+            if (cmd.type == EngineCommandType::NoteOn || cmd.type == EngineCommandType::NoteOff) {
+                midi_capture_rt(cmd);
+            }
             graph_.apply_command_rt(cmd);
             break;
         }
     }
+}
+
+void AudioEngine::midi_capture_rt(const EngineCommand& cmd) noexcept {
+    if (!midi_capture_active_.load(std::memory_order_acquire) || midi_capture_queue_ == nullptr ||
+        cmd.track_id != midi_capture_track_.load(std::memory_order_relaxed) ||
+        count_in_active_.load(std::memory_order_acquire) || !transport_.is_playing()) {
+        return;
+    }
+    MidiCaptureEvent ev;
+    ev.beat = midi_capture_elapsed_.load(std::memory_order_relaxed); // relative; made absolute at stop
+    ev.key = cmd.u8_a;
+    ev.on = cmd.type == EngineCommandType::NoteOn;
+    ev.velocity = ev.on ? cmd.float_a : 0.0F;
+    if (!midi_capture_queue_->try_push(ev)) {
+        midi_capture_dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void AudioEngine::midi_capture_advance_rt(std::uint32_t nframes, bool playing_at_block_start) noexcept {
+    if (!playing_at_block_start || !midi_capture_active_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const core::TempoMap& map = graph_.rt_tempo_map();
+    const std::uint64_t s0 = transport_.sample_position();
+    const double sr = std::max(1.0, transport_.sample_rate());
+    midi_capture_elapsed_.store(midi_capture_elapsed_.load(std::memory_order_relaxed) +
+                                    map.beat_at_samples(s0 + nframes, sr) - map.beat_at_samples(s0, sr),
+                                std::memory_order_relaxed);
+}
+
+bool AudioEngine::begin_midi_capture(std::uint32_t track_id) {
+    if (midi_capture_queue_ == nullptr) {
+        midi_capture_queue_ = std::make_unique<core::SpscQueue<MidiCaptureEvent, 4096>>();
+    }
+    if (midi_capture_active_.load(std::memory_order_acquire) || track_id == 0) {
+        return false;
+    }
+    MidiCaptureEvent stale;
+    while (midi_capture_queue_->try_pop(stale)) { // drop events of a previous take
+    }
+    midi_capture_dropped_.store(0, std::memory_order_relaxed);
+    midi_capture_elapsed_.store(0.0, std::memory_order_relaxed);
+    midi_capture_start_beat_ = transport_.beat_position();
+    midi_capture_track_.store(track_id, std::memory_order_relaxed);
+    midi_capture_active_.store(true, std::memory_order_release);
+    return true;
+}
+
+std::optional<AudioEngine::RecordedMidi> AudioEngine::stop_midi_capture() {
+    if (!midi_capture_active_.exchange(false, std::memory_order_acq_rel) || midi_capture_queue_ == nullptr) {
+        return std::nullopt;
+    }
+    RecordedMidi out;
+    out.track_id = midi_capture_track_.load(std::memory_order_relaxed);
+    out.start_beat = midi_capture_start_beat_;
+    // Linear take: positions are the start beat plus the time played since, independent of loop
+    // wraps and of the transport having been rewound by Stop before this call.
+    out.end_beat = midi_capture_start_beat_ + midi_capture_elapsed_.load(std::memory_order_relaxed);
+    out.dropped_events = midi_capture_dropped_.load(std::memory_order_relaxed);
+    MidiCaptureEvent ev;
+    while (midi_capture_queue_->try_pop(ev)) {
+        ev.beat += midi_capture_start_beat_;
+        out.events.push_back(ev);
+    }
+    return out;
 }
 
 void AudioEngine::mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept {
@@ -588,18 +693,18 @@ void AudioEngine::mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nfr
     }
 
     const double sr = transport_.sample_rate();
-    const double bpm = transport_.bpm();
-    if (sr <= 1000.0 || bpm <= 0.0) {
+    if (sr <= 1000.0) {
         return;
     }
+    const core::TempoMap& map = graph_.rt_tempo_map();
 
     const auto sr_f = static_cast<float>(sr);
     const float decay = std::exp(-1.0F / (0.016F * sr_f));
-    const int beats_per_bar = std::max(1, static_cast<int>(transport_.time_sig_numerator()));
     const std::uint64_t s0 = transport_.sample_position();
     const bool loop_en = transport_.loop_enabled();
-    const std::uint64_t loop_start = transport_.beats_to_samples(transport_.loop_start_beats());
-    const std::uint64_t loop_end = transport_.beats_to_samples(transport_.loop_end_beats());
+    const std::uint64_t loop_start = transport_.beats_to_samples(transport_.loop_start_beats(), map);
+    const std::uint64_t loop_end = transport_.beats_to_samples(transport_.loop_end_beats(), map);
+    std::size_t hint = 0;
 
     for (std::uint32_t i = 0; i < nframes; ++i) {
         std::uint64_t s = s0 + i;
@@ -607,13 +712,17 @@ void AudioEngine::mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nfr
             s = loop_start + ((s - loop_start) % (loop_end - loop_start));
         }
 
-        const double beat = (static_cast<double>(s) / sr) * (bpm / 60.0);
-        const auto whole_beat = static_cast<std::int64_t>(std::floor(beat));
-        const double frac = beat - std::floor(beat);
+        const double beat = map.beat_at_seconds(static_cast<double>(s) / sr, hint);
+        // One click per beat of the current signature (a beat is the denominator's note value)
+        const auto bar = map.bar_at(beat);
+        const double unit = 4.0 / static_cast<double>(std::max<std::uint8_t>(1, bar.den));
+        const double in_units = beat / unit;
+        const auto whole_beat = static_cast<std::int64_t>(std::floor(in_units + 1e-9));
+        const double frac = in_units - std::floor(in_units + 1e-9);
 
         if (whole_beat != last_metro_beat_ && frac < 0.15) {
             last_metro_beat_ = whole_beat;
-            const bool is_downbeat = (whole_beat % beats_per_bar) == 0;
+            const bool is_downbeat = bar.beat_in_bar < unit * 0.5;
             metro_freq_ = is_downbeat ? 1320.0F : 880.0F;
             metro_env_ = is_downbeat ? 1.0F : 0.70F;
             metro_phase_ = 0.0F;
@@ -634,7 +743,7 @@ void AudioEngine::mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nfr
 }
 
 void AudioEngine::sync_from_project(const core::ProjectModel& project) {
-    transport_.set_bpm(project.transport.bpm);
+    transport_.set_tempo_map(project.transport.tempo_map());
     transport_.set_time_signature(project.transport.time_sig_num, project.transport.time_sig_den);
     transport_.set_loop(project.transport.loop_enabled, project.transport.loop_start_beats,
                         project.transport.loop_end_beats);
@@ -697,8 +806,20 @@ bool render_beat_range_to_wav(const core::ProjectModel& project,
         return false; // more than one hour: refuse (memory)
     }
 
+    // M24 plugin delay compensation: the whole mix reaches the Master `latency` frames late. Render
+    // that many extra frames first and drop them, so the file lines up with the timeline.
+    (void)offline.graph().poll_latency_changes(); // plugins may report their latency only once active
     std::vector<float> left(static_cast<std::size_t>(total_frames), 0.0F);
     std::vector<float> right(static_cast<std::size_t>(total_frames), 0.0F);
+    const std::uint64_t latency = offline.graph().total_latency_samples();
+    std::vector<float> skip_l(kBlockFrames, 0.0F);
+    std::vector<float> skip_r(kBlockFrames, 0.0F);
+    for (std::uint64_t skipped = 0; skipped < latency;) {
+        const auto chunk = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(kBlockFrames, latency - skipped));
+        offline.process_block(skip_l.data(), skip_r.data(), chunk);
+        skipped += chunk;
+    }
 
     std::uint64_t rendered = 0;
     while (rendered < total_frames) {
@@ -951,7 +1072,8 @@ void AudioEngine::capture_input_rt(const float* const* inputs, std::uint32_t num
     }
     if (!capture_started_.load(std::memory_order_relaxed)) {
         if (transport_.is_playing()) {
-            capture_first_beat_.store(transport_.beat_position(), std::memory_order_relaxed);
+            capture_first_beat_.store(transport_.beat_position(graph_.rt_tempo_map()),
+                                      std::memory_order_relaxed);
         }
         capture_started_.store(true, std::memory_order_release);
     }
@@ -973,8 +1095,10 @@ void AudioEngine::process_count_in_rt(float* out_l, float* out_r, std::uint32_t 
         return;
     }
     const double sr = transport_.sample_rate();
-    const double spb = 60.0 / std::max(1.0, transport_.bpm()) * sr;
-    const auto beats_per_bar = static_cast<std::int64_t>(std::max<std::uint8_t>(1, transport_.time_sig_numerator()));
+    const core::TempoMap& map = graph_.rt_tempo_map();
+    const double here = transport_.beat_position(map);
+    const double spb = 60.0 / std::max(1.0, map.bpm_at(here)) * sr;
+    const auto beats_per_bar = static_cast<std::int64_t>(std::max<std::uint8_t>(1, map.bar_at(here).num));
     const float sr_f = static_cast<float>(sr);
     const float decay = std::exp(-1.0F / (0.035F * sr_f));
     for (std::uint32_t i = 0; i < nframes; ++i) {
@@ -1026,12 +1150,17 @@ void AudioEngine::process_block_inputs(float* out_l, float* out_r, std::uint32_t
     graph_.schedule_timeline_rt(transport_, nframes);
     graph_.mix_monitor_inputs_rt(inputs, num_inputs, nframes);
 
-    graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(), transport_.bpm(),
-                      graveyard_);
+    const core::TempoMap& block_map = graph_.rt_tempo_map();
+    graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(),
+                      block_map.bpm_at(transport_.beat_position(block_map)), graveyard_);
     mix_metronome_rt(out_l, out_r, nframes);
     process_count_in_rt(out_l, out_r, nframes);
     mix_audition_rt(out_l, out_r, nframes);
-    transport_.advance(nframes);
+    midi_capture_advance_rt(nframes, transport_.is_playing());
+    transport_.advance(nframes, graph_.rt_tempo_map());
+    if (out_l != nullptr && out_r != nullptr) {
+        master_analysis_.push_rt(out_l, out_r, nframes);
+    }
 
     if (out_l != nullptr && out_r != nullptr && nframes > 0) {
         telemetry_.scope_queue.try_push(StereoFrame{out_l[0], out_r[0]});

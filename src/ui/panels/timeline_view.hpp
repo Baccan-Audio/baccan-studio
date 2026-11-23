@@ -9,6 +9,8 @@
 #include <array>
 #include <cstdint>
 #include <unordered_map>
+#include <filesystem>
+#include <functional>
 #include <vector>
 
 namespace baccan::ui {
@@ -45,17 +47,36 @@ public:
     void jump_to_marker(int direction); ///< -1 previous, +1 next (relative to the playhead)
     void seek_to_beat(double beat);
 
+    /// Where Freeze / Bounce write their rendered audio (the recordings folder of the project).
+    void set_render_directory(std::function<std::filesystem::path()> dir) {
+        render_dir_ = std::move(dir);
+    }
+
 private:
+    std::function<std::filesystem::path()> render_dir_;
     enum class ClipDragMode : std::uint8_t {
         None = 0,
         Move,
         Resize,
+        TrimStart, ///< M22: drag the left edge
+        FadeIn,    ///< M22: drag the fade-in handle of an audio clip
+        FadeOut,
     };
 
     [[nodiscard]] double snap_beat(double beat) const noexcept;
     void draw_track_context_menu();
+    void draw_clip_context_menu();
+    // M22 clip editing on the selection (Ctrl+C / X / V / D, Ctrl+B = split at the playhead)
+    void copy_selected_clips(bool cut);
+    void paste_clips_at(double beat, std::uint32_t target_track_id);
+    void duplicate_selected_clips();
+    /// Merges the selected clips of each track (Ctrl+J); returns how many groups were merged.
+    int merge_selected_clips();
+    void split_selected_clips_at(double beat);
+    void select_refs(const std::vector<core::CommandBus::ClipRef>& refs);
 
     struct RulerGeometry {
+        float tempo_y0;   ///< M25 tempo / signature strip (top of the ruler)
         float lane_x0;
         float end_x;
         float marker_y0;
@@ -69,6 +90,10 @@ private:
     void handle_ruler(ImDrawList* dl, const RulerGeometry& g, bool hovered, bool& left_clicked,
                       bool& right_clicked, bool double_clicked);
     void draw_ruler_popups();
+    void draw_automation_popup();
+    [[nodiscard]] std::string automation_lane_label(const core::TrackModel& trk,
+                                                    const core::AutomationLane& lane) const;
+    std::uint32_t auto_menu_track_ = 0;
     [[nodiscard]] float beat_to_x(double beat, float lane_x0) const noexcept {
         return lane_x0 + (static_cast<float>(beat) - scroll_beats_) * pixels_per_beat_;
     }
@@ -78,7 +103,13 @@ private:
                                      static_cast<double>(pixels_per_beat_));
     }
 
-    enum class RulerDrag : std::uint8_t { None, LoopCreate, LoopStart, LoopEnd, LoopMove, Marker };
+    enum class RulerDrag : std::uint8_t { None, LoopCreate, LoopStart, LoopEnd, LoopMove, Marker, Tempo };
+    // M25 tempo strip drag / context state
+    double tempo_drag_beat_ = 0.0;
+    double tempo_drag_lo_ = 60.0;
+    double tempo_drag_hi_ = 180.0;
+    double ctx_tempo_beat_ = 0.0;
+    float tempo_edit_bpm_ = 120.0F;
     RulerDrag ruler_drag_ = RulerDrag::None;
     double ruler_anchor_beat_ = 0.0;
     double ruler_orig_start_ = 0.0;
@@ -120,6 +151,15 @@ private:
     // Playhead scrubbing (ruler / empty lane / playhead line drag)
     bool scrubbing_playhead_ = false;
     double last_scrub_beat_ = -1.0;
+
+    // Clip clipboard and right-click menu (M22)
+    std::vector<core::CommandBus::PasteItem> clip_clipboard_;
+    std::uint32_t ctx_clip_track_ = 0;
+    std::uint32_t ctx_clip_id_ = 0;
+    double ctx_clip_beat_ = 0.0;        ///< timeline beat under the cursor when the menu opened
+    double drag_orig_fade_in_ = 0.0;
+    double drag_orig_fade_out_ = 0.0;
+    float drag_orig_gain_db_ = 0.0F;
 
     // Track header right-click context menu
     std::uint32_t ctx_track_id_ = 0;

@@ -44,7 +44,16 @@ private:
         ResizeNote,
         EditVelocity,
         Marquee,
+        GlideNote, ///< slant the note: drag its left/right half up or down
+        EditController, ///< M25: drag a point of the controller / pitch-bend lane
     };
+
+    /// M25 bottom lane: velocity stems (default) or a controller curve.
+    enum class LaneKind : std::uint8_t { Velocity, CC, PitchBend };
+    LaneKind lane_kind_ = LaneKind::Velocity;
+    std::uint8_t lane_cc_ = 1;
+    std::uint32_t ctrl_drag_point_ = 0;
+    [[nodiscard]] std::string lane_label() const;
 
     void ensure_valid_clip() noexcept;
     [[nodiscard]] double snap_beat(double beat) const noexcept;
@@ -55,6 +64,8 @@ private:
     void toggle_selected(std::uint32_t note_id);
     void add_selected(std::uint32_t note_id);
     void clear_selection() noexcept { selected_notes_.clear(); }
+    /// Quantizes the selected notes (all when none selected) to the snap grid (M22).
+    void quantize_selection(float strength);
     /// Drops selected IDs that no longer exist in the clip (after undo/delete).
     void prune_selection(const core::ClipModel& clip);
 
@@ -92,6 +103,11 @@ private:
     double marquee_beat0_ = 0.0;
     float marquee_pitch0_ = 0.0F;
     bool marquee_additive_ = false;
+
+    // Glide editing (M23): while on, dragging a note slants it (left half = start, right = end).
+    bool glide_mode_ = false;
+    bool glide_end_ = true;          ///< which end the current glide drag edits
+    float drag_anchor_pitch_f_ = 0.0F;
 
     int audition_pitch_ = -1;
 };

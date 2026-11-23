@@ -74,6 +74,8 @@ const char* category_to_str(TrackCategory kind) noexcept {
         return "audio";
     case TrackCategory::Aux:
         return "aux";
+    case TrackCategory::Group:
+        return "group";
     }
     return "instrument";
 }
@@ -84,6 +86,9 @@ TrackCategory str_to_category(std::string_view s) noexcept {
     }
     if (s == "aux") {
         return TrackCategory::Aux;
+    }
+    if (s == "group") {
+        return TrackCategory::Group;
     }
     return TrackCategory::Instrument;
 }
@@ -122,6 +127,9 @@ json device_to_json(const DeviceInstanceModel& dev) {
     if (!dev.state_b64.empty()) {
         out["state_b64"] = dev.state_b64;
     }
+    if (dev.sidechain_track_id != 0) {
+        out["sidechain"] = dev.sidechain_track_id;
+    }
     return out;
 }
 
@@ -133,6 +141,7 @@ std::optional<DeviceInstanceModel> device_from_json(const json& j) {
     dev.instance_id = j.value("instance_id", 1U);
     dev.plugin_id = j["plugin_id"].get<std::string>();
     dev.state_b64 = j.value("state_b64", std::string{});
+    dev.sidechain_track_id = j.value("sidechain", 0U);
     if (j.contains("params") && j["params"].is_array()) {
         for (const auto& p : j["params"]) {
             if (p.is_object() && p.contains("id") && p.contains("value")) {
@@ -163,8 +172,9 @@ json track_to_json(const TrackModel& trk) {
         });
     }
 
+    const auto clips_to_json = [](const std::vector<ClipModel>& list) {
     json clips_arr = json::array();
-    for (const ClipModel& clp : trk.clips) {
+    for (const ClipModel& clp : list) {
         json cj{
             {"id", clp.clip_id},
             {"type", clp.kind == ClipKind::Audio ? "audio" : "midi"},
@@ -182,8 +192,27 @@ json track_to_json(const TrackModel& trk) {
                     {"start_beat", n.start_beat},
                     {"length_beats", n.length_beats},
                 });
+                if (n.has_glide()) {
+                    notes_arr.back()["bend_start"] = n.bend_start;
+                    notes_arr.back()["bend_end"] = n.bend_end;
+                }
             }
             cj["notes"] = std::move(notes_arr);
+            if (!clp.controllers.empty()) { // M25: only written when there are lanes
+                json lanes = json::array();
+                for (const ControllerLane& lane : clp.controllers) {
+                    json pts = json::array();
+                    for (const ControllerPoint& pt : lane.points) {
+                        pts.push_back({{"id", pt.point_id}, {"beat", pt.beat}, {"value", pt.value}});
+                    }
+                    json lj{{"kind", lane.kind == ControllerKind::PitchBend ? "pitch_bend" : "cc"}, {"points", std::move(pts)}};
+                    if (lane.kind == ControllerKind::CC) {
+                        lj["number"] = lane.number;
+                    }
+                    lanes.push_back(std::move(lj));
+                }
+                cj["controllers"] = std::move(lanes);
+            }
         } else {
             cj["audio_path"] = g_audio_mapper != nullptr && *g_audio_mapper ? (*g_audio_mapper)(clp)
                                                                               : clp.audio_path;
@@ -194,9 +223,21 @@ json track_to_json(const TrackModel& trk) {
                 cj["playback_rate"] = clp.playback_rate;
                 cj["preserve_pitch"] = clp.preserve_pitch;
             }
+            if (clp.gain_db != 0.0F) {
+                cj["gain_db"] = clp.gain_db;
+            }
+            if (clp.fade_in_beats > 0.0) {
+                cj["fade_in_beats"] = clp.fade_in_beats;
+            }
+            if (clp.fade_out_beats > 0.0) {
+                cj["fade_out_beats"] = clp.fade_out_beats;
+            }
         }
         clips_arr.push_back(std::move(cj));
     }
+    return clips_arr;
+    };
+    json clips_arr = clips_to_json(trk.clips);
 
     json out{
         {"id", trk.track_id},
@@ -229,6 +270,8 @@ json track_to_json(const TrackModel& trk) {
                 target_str = "pan";
             } else if (lane.target_kind == AutomationTargetKind::DeviceParam) {
                 target_str = "device_param";
+            } else if (lane.target_kind == AutomationTargetKind::SendGain) {
+                target_str = "send_gain";
             }
             lanes_arr.push_back({
                 {"id", lane.lane_id},
@@ -245,6 +288,13 @@ json track_to_json(const TrackModel& trk) {
     if (trk.armed) {
         out["armed"] = true;
     }
+    if (trk.output_track_id != 0) {
+        out["output"] = trk.output_track_id;
+    }
+    if (trk.frozen) {
+        out["frozen"] = true;
+        out["frozen_clips"] = clips_to_json(trk.frozen_clips);
+    }
     if (trk.kind == TrackCategory::Audio && !(trk.input == TrackInputModel{})) {
         out["input"] = {{"first_channel", trk.input.first_channel},
                         {"stereo", trk.input.stereo},
@@ -260,6 +310,7 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
     trk.name = j.value("name", std::string{"Track"});
     trk.color_rgba = hex_to_color(j.value("color", std::string{"#E0A030"}));
     trk.armed = j.value("armed", false);
+    trk.output_track_id = j.value("output", 0U);
     if (j.contains("input") && j["input"].is_object()) {
         const json& in = j["input"];
         trk.input.first_channel = std::clamp(in.value("first_channel", 0), 0, 7);
@@ -294,8 +345,8 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
             }
         }
     }
-    if (j.contains("clips") && j["clips"].is_array()) {
-        for (const auto& cj : j["clips"]) {
+    const auto clips_from_json = [&base_dir](const json& arr, std::vector<ClipModel>& dest) {
+        for (const auto& cj : arr) {
             if (!cj.is_object()) {
                 continue;
             }
@@ -315,7 +366,34 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                         n.velocity = nj.value("velocity", static_cast<std::uint8_t>(100));
                         n.start_beat = nj.value("start_beat", 0.0);
                         n.length_beats = nj.value("length_beats", 1.0);
+                        n.bend_start = std::clamp(nj.value("bend_start", 0.0F), -kMaxGlideSemitones,
+                                                  kMaxGlideSemitones);
+                        n.bend_end = std::clamp(nj.value("bend_end", 0.0F), -kMaxGlideSemitones,
+                                                kMaxGlideSemitones);
                         clp.notes.push_back(n);
+                    }
+                }
+                if (cj.contains("controllers") && cj["controllers"].is_array()) {
+                    for (const auto& lj : cj["controllers"]) {
+                        if (!lj.is_object()) {
+                            continue;
+                        }
+                        ControllerLane lane;
+                        lane.kind = lj.value("kind", std::string{"cc"}) == "pitch_bend" ? ControllerKind::PitchBend
+                                                                                        : ControllerKind::CC;
+                        lane.number = lane.kind == ControllerKind::PitchBend
+                                          ? std::uint8_t{0}
+                                          : static_cast<std::uint8_t>(std::clamp(lj.value("number", 1), 0, 127));
+                        if (lj.contains("points") && lj["points"].is_array()) {
+                            for (const auto& pj : lj["points"]) {
+                                if (pj.is_object()) {
+                                    lane.points.push_back({pj.value("id", 0U), std::max(0.0, pj.value("beat", 0.0)),
+                                                           std::clamp(pj.value("value", 0.0F), 0.0F, 1.0F)});
+                                }
+                            }
+                        }
+                        std::ranges::stable_sort(lane.points, {}, &ControllerPoint::beat);
+                        clp.controllers.push_back(std::move(lane));
                     }
                 }
             } else if (clp.kind == ClipKind::Audio) {
@@ -323,6 +401,9 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                 clp.source_offset_beats = std::max(0.0, cj.value("source_offset_beats", 0.0));
                 clp.playback_rate = cj.value("playback_rate", 1.0);
                 clp.preserve_pitch = cj.value("preserve_pitch", true);
+                clp.gain_db = std::clamp(cj.value("gain_db", 0.0F), -60.0F, 24.0F);
+                clp.fade_in_beats = std::max(0.0, cj.value("fade_in_beats", 0.0));
+                clp.fade_out_beats = std::max(0.0, cj.value("fade_out_beats", 0.0));
                 if (!clp.audio_path.empty()) {
                     std::filesystem::path wav_p(clp.audio_path);
                     if (wav_p.is_relative() && !base_dir.empty()) {
@@ -331,8 +412,15 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                     prepare_clip_audio(clp, load_audio_file(wav_p));
                 }
             }
-            trk.clips.push_back(std::move(clp));
+            dest.push_back(std::move(clp));
         }
+    };
+    if (j.contains("clips") && j["clips"].is_array()) {
+        clips_from_json(j["clips"], trk.clips);
+    }
+    trk.frozen = j.value("frozen", false);
+    if (trk.frozen && j.contains("frozen_clips") && j["frozen_clips"].is_array()) {
+        clips_from_json(j["frozen_clips"], trk.frozen_clips);
     }
     if (j.contains("automation_lanes") && j["automation_lanes"].is_array()) {
         for (const auto& lj : j["automation_lanes"]) {
@@ -346,6 +434,8 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                 lane.target_kind = AutomationTargetKind::StripPan;
             } else if (tstr == "device_param") {
                 lane.target_kind = AutomationTargetKind::DeviceParam;
+            } else if (tstr == "send_gain") {
+                lane.target_kind = AutomationTargetKind::SendGain;
             } else {
                 lane.target_kind = AutomationTargetKind::StripGain;
             }
@@ -399,7 +489,15 @@ std::string project_to_json_string(const ProjectModel& project, const AudioPathM
         }
     }
 
-    const json root{
+    json tempo_points = json::array();
+    for (const TempoPoint& tp : project.transport.tempo_points) {
+        tempo_points.push_back({{"beat", tp.beat}, {"bpm", tp.bpm}, {"ramp", tp.ramp}});
+    }
+    json signature_points = json::array();
+    for (const SignaturePoint& sp : project.transport.signature_points) {
+        signature_points.push_back({{"beat", sp.beat}, {"num", sp.num}, {"den", sp.den}});
+    }
+    json root{
         {"format", kProjectFormatId},
         {"format_version", project.format_version},
         {"title", project.title},
@@ -424,6 +522,26 @@ std::string project_to_json_string(const ProjectModel& project, const AudioPathM
              {"inserts", std::move(master_inserts)},
          }},
     };
+    // M25: the keys exist only when there is something to say, so ordinary projects stay readable
+    // (and byte-compatible) for older builds.
+    if (!project.midi_mappings.empty()) {
+        json maps = json::array();
+        for (const MidiMappingModel& m : project.midi_mappings) {
+            const char* kind = m.kind == AutomationTargetKind::StripGain   ? "gain_db"
+                               : m.kind == AutomationTargetKind::StripPan  ? "pan"
+                               : m.kind == AutomationTargetKind::SendGain  ? "send_gain"
+                                                                           : "device_param";
+            maps.push_back({{"id", m.mapping_id}, {"cc", m.cc}, {"channel", m.channel}, {"target", kind},
+                            {"track_id", m.track_id}, {"slot_index", m.slot_index}, {"param_id", m.param_id}});
+        }
+        root["midi_mappings"] = std::move(maps);
+    }
+    if (!tempo_points.empty()) {
+        root["transport"]["tempo_points"] = std::move(tempo_points);
+    }
+    if (!signature_points.empty()) {
+        root["transport"]["signature_points"] = std::move(signature_points);
+    }
     return root.dump(2) + "\n";
 }
 
@@ -472,6 +590,23 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
             proj.transport.time_sig_num = tp["time_signature"][0].get<std::uint8_t>();
             proj.transport.time_sig_den = tp["time_signature"][1].get<std::uint8_t>();
         }
+        if (tp.contains("tempo_points") && tp["tempo_points"].is_array()) {
+            for (const auto& tj : tp["tempo_points"]) {
+                if (tj.is_object()) {
+                    proj.transport.tempo_points.push_back(
+                        {tj.value("beat", 0.0), tj.value("bpm", 120.0), tj.value("ramp", false)});
+                }
+            }
+        }
+        if (tp.contains("signature_points") && tp["signature_points"].is_array()) {
+            for (const auto& sj : tp["signature_points"]) {
+                if (sj.is_object()) {
+                    proj.transport.signature_points.push_back(
+                        {sj.value("beat", 0.0), sj.value("num", static_cast<std::uint8_t>(4)),
+                         sj.value("den", static_cast<std::uint8_t>(4))});
+                }
+            }
+        }
         if (tp.contains("loop") && tp["loop"].is_object()) {
             const json& lp = tp["loop"];
             proj.transport.loop_enabled = lp.value("enabled", false);
@@ -493,6 +628,28 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
             proj.markers.push_back(std::move(m));
         }
         std::ranges::stable_sort(proj.markers, {}, &MarkerModel::beat);
+    }
+
+    if (root.contains("midi_mappings") && root["midi_mappings"].is_array()) {
+        for (const auto& mj : root["midi_mappings"]) {
+            if (!mj.is_object()) {
+                continue;
+            }
+            MidiMappingModel m;
+            m.mapping_id = mj.value("id", 0U);
+            m.cc = static_cast<std::uint8_t>(std::clamp(mj.value("cc", 0), 0, 127));
+            m.channel = static_cast<std::int8_t>(std::clamp(mj.value("channel", -1), -1, 15));
+            const std::string t = mj.value("target", std::string{"device_param"});
+            m.kind = t == "gain_db"     ? AutomationTargetKind::StripGain
+                     : t == "pan"       ? AutomationTargetKind::StripPan
+                     : t == "send_gain" ? AutomationTargetKind::SendGain
+                                        : AutomationTargetKind::DeviceParam;
+            m.track_id = mj.value("track_id", 0U);
+            m.slot_index = mj.value("slot_index", -1);
+            m.param_id = mj.value("param_id", 0U);
+            proj.midi_mappings.push_back(m);
+            proj.next_mapping_id = std::max(proj.next_mapping_id, m.mapping_id + 1U);
+        }
     }
 
     if (root.contains("tracks") && root["tracks"].is_array()) {
@@ -546,10 +703,18 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
                 max_inst = std::max(max_inst, ins->instance_id);
             }
         }
+        for (const ClipModel& clp : trk.frozen_clips) {
+            max_clp = std::max(max_clp, clp.clip_id);
+        }
         for (const ClipModel& clp : trk.clips) {
             max_clp = std::max(max_clp, clp.clip_id);
             for (const MidiNote& n : clp.notes) {
                 max_note = std::max(max_note, n.note_id);
+            }
+            for (const ControllerLane& lane : clp.controllers) {
+                for (const ControllerPoint& pt : lane.points) {
+                    max_pt = std::max(max_pt, pt.point_id);
+                }
             }
         }
         for (const AutomationLane& lane : trk.automation_lanes) {
@@ -578,6 +743,13 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
         max_marker = std::max(max_marker, m.marker_id);
     }
     proj.next_marker_id = max_marker + 1;
+    {
+        // normalise the tempo / signature points through the map (sorted, clamped, bar-snapped)
+        const TempoMap map = proj.transport.tempo_map();
+        proj.transport.tempo_points = map.tempo_points();
+        proj.transport.signature_points = map.signature_points();
+    }
+    proj.sanitize_routing();
 
     return proj;
 }

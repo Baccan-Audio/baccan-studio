@@ -22,6 +22,9 @@
 #include "ui/panels/mixer_view.hpp"
 #include "ui/panels/piano_roll_view.hpp"
 #include "ui/panels/plugin_window.hpp"
+#include "audio/automation_recorder.hpp"
+#include "audio/midi_learn.hpp"
+#include "ui/panels/loudness_panel.hpp"
 #include "ui/panels/timeline_view.hpp"
 #include "ui/panels/transport_bar.hpp"
 #include "ui/renderer.hpp"
@@ -210,6 +213,8 @@ struct AppShell::Impl {
     PianoRollView* piano_roll = nullptr;
     BrowserPanel* browser_panel = nullptr;
     TimelineView* timeline = nullptr;
+    std::unique_ptr<audio::AutomationRecorder> automation_recorder;
+    std::unique_ptr<audio::MidiLearn> midi_learn;
     TransportBar* transport_bar = nullptr;
     audio::RecordingSession recording_session; ///< M17, shared by transport bar and MCP
     std::unique_ptr<SettingsWindow> settings_window;
@@ -594,7 +599,7 @@ int AppShell::Impl::throttle_wait_ms() {
     if (options.max_frames > 0 || !settings.idle_power_saving) {
         return 0;
     }
-    const bool playing = audio_engine.transport().is_playing() || audio_engine.is_capturing_audio();
+    const bool playing = audio_engine.transport().is_playing() || audio_engine.is_capturing_audio() || audio_engine.is_capturing_midi();
     const bool busy = audio_engine.graph().loading_count() > 0 ||
                       (imgui_ready && (ImGui::IsAnyItemActive() || ImGui::IsMouseDown(0) ||
                                        ImGui::IsMouseDown(1)));
@@ -833,12 +838,14 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     const TimelineView dummy_tl{audio_engine, command_bus, dummy_pr};
     DevicePanel dummy_dp{audio_engine, command_bus};
     const MixerView dummy_mx{audio_engine, command_bus, dummy_dp};
+    const LoudnessPanel dummy_ld{audio_engine};
 
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tp).c_str(), top);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), left_browser);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tl).c_str(), center_left);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_pr).c_str(), center_right);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_mx).c_str(), bottom_left);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_ld).c_str(), bottom_left); // tab next to the Mixer
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_dp).c_str(), bottom_right);
     ImGui::DockBuilderFinish(dockspace_id);
 }
@@ -990,6 +997,9 @@ void AppShell::Impl::draw_shortcuts_popup() {
         {"Ctrl+E", "Export audio (WAV, FLAC, Ogg, Opus, MP3, AAC)"},
         {"Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z)", "Undo / Redo"},
         {"Ctrl+L", "Toggle loop"},
+        {"Ctrl+C / X / V / D", "Timeline: copy / cut / paste / duplicate clips"},
+        {"Ctrl+B", "Timeline: split clips at the playhead"},
+        {"Ctrl+U", "Piano Roll: quantize notes to the grid"},
         {"Ctrl+M", "Add marker at the playhead"},
         {"Ctrl+Left / Ctrl+Right", "Jump to previous / next marker"},
         {"Ctrl+,", "Settings"},
@@ -1053,6 +1063,14 @@ void AppShell::Impl::draw_about_popup() {
 void AppShell::Impl::draw_frame() {
     command_bus.drain_async_queue();
     (void)audio_engine.poll_async_loads(command_bus.model()); // M15 async plugin loading
+    (void)audio_engine.graph().poll_latency_changes();        // M24 plugin delay compensation
+    audio_engine.pump_master_analysis();                      // M24 loudness / spectrum
+    if (automation_recorder != nullptr) {
+        automation_recorder->pump();                          // M25 automation recording
+    }
+    if (midi_learn != nullptr) {
+        midi_learn->pump();                                   // M25 MIDI learn
+    }
     (void)plugins::PluginEventLoop::instance().poll_once();
 
     if (ImGui::Shortcut(ImGuiKey_F1, ImGuiInputFlags_RouteGlobal)) {
@@ -1298,6 +1316,12 @@ int AppShell::run() {
         return audio::recordings_directory(s.workflow->path(), s.config_dir);
     };
     s.transport_bar->set_recording_context(&s.recording_session, recordings_dir);
+    s.midi_learn = std::make_unique<audio::MidiLearn>(s.audio_engine, s.command_bus);
+    s.mcp_server.set_midi_learn(s.midi_learn.get());
+    s.automation_recorder = std::make_unique<audio::AutomationRecorder>(s.audio_engine, s.command_bus);
+    s.command_bus.set_edit_observer([&s](const core::CommandBus::ParamEdit& e) { s.automation_recorder->on_edit(e); });
+    s.transport_bar->set_automation_recorder(s.automation_recorder.get());
+    s.mcp_server.set_automation_recorder(s.automation_recorder.get());
     s.mcp_server.set_recording_context(&s.recording_session, recordings_dir);
     s.panels.add(std::move(transport));
     auto browser = std::make_unique<BrowserPanel>(s.audio_engine, s.command_bus);
@@ -1307,9 +1331,14 @@ int AppShell::run() {
     auto timeline_panel =
         std::make_unique<TimelineView>(s.audio_engine, s.command_bus, *piano_roll_ptr);
     s.timeline = timeline_panel.get();
+    s.timeline->set_render_directory(recordings_dir);
     s.panels.add(std::move(timeline_panel));
     s.panels.add(std::move(pr_panel));
-    s.panels.add(std::make_unique<MixerView>(s.audio_engine, s.command_bus, *s.device_panel));
+    auto mixer_panel = std::make_unique<MixerView>(s.audio_engine, s.command_bus, *s.device_panel);
+    mixer_panel->set_midi_learn(s.midi_learn.get());
+    s.device_panel->set_midi_learn(s.midi_learn.get());
+    s.panels.add(std::move(mixer_panel));
+    s.panels.add(std::make_unique<LoudnessPanel>(s.audio_engine));
     s.panels.add(std::move(dev_panel));
 
     for (const auto& ext_panel : s.extension_manager.custom_panels()) {
@@ -1412,7 +1441,7 @@ int AppShell::run() {
         }
         (void)s.mcp_server.pump_main_thread_requests();
         s.workflow->poll(s.audio_engine.transport().is_playing() ||
-                         s.audio_engine.is_capturing_audio());
+                         s.audio_engine.is_capturing_audio() || s.audio_engine.is_capturing_midi());
         if (const std::string title = s.workflow->window_title(kAppName);
             title != s.last_window_title) {
             s.last_window_title = title;

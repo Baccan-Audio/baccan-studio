@@ -23,6 +23,8 @@ TrackKind to_audio_kind(core::TrackCategory cat) noexcept {
         return TrackKind::Audio;
     case core::TrackCategory::Aux:
         return TrackKind::Aux;
+    case core::TrackCategory::Group:
+        return TrackKind::Group;
     }
     return TrackKind::Instrument;
 }
@@ -64,7 +66,9 @@ void capture_single_device_state(
         return;
     }
     if (dev->has_state_stream()) {
-        std::array<std::uint8_t, 65536> buf{};
+        // Plugin states can exceed 64 KB (sample-based synths such as reFX Nexus): use a large heap
+        // buffer; this runs on the UI thread when saving, never on the RT thread.
+        static thread_local std::vector<std::uint8_t> buf(16U << 20); // zero-filled once per thread
         const std::size_t n = dev->save_state_to_buffer(buf.data(), buf.size());
         if (n > 0) {
             model.state_b64 = core::base64_encode(buf.data(), n);
@@ -154,6 +158,7 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         s.set_pan(tm.strip.pan);
         s.set_mute(tm.strip.mute);
         s.set_solo(tm.strip.solo);
+        s.set_frozen(tm.frozen);
 
         // Sync Instrument slot
         if (s.kind() == TrackKind::Instrument) {
@@ -198,6 +203,37 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
     strips_ = std::move(ordered_strips);
     next_track_id_ = std::max(next_track_id_, max_id + 1);
 
+    // M24: sidechain keys. `strips_` is complete now, so every key strip can be resolved.
+    const auto wire_sidechain = [this](ChannelStrip& strip,
+                                       const std::array<std::optional<core::DeviceInstanceModel>,
+                                                        core::TrackModel::kMaxInserts>& inserts) {
+        for (std::size_t slot = 0; slot < ChannelStrip::kMaxInserts; ++slot) {
+            const ChannelStrip* key = nullptr;
+            if (inserts[slot].has_value() && inserts[slot]->sidechain_track_id != 0) {
+                const ChannelStrip* cand = find_strip(inserts[slot]->sidechain_track_id);
+                if (cand != nullptr && cand != &strip &&
+                    (cand->kind() == TrackKind::Instrument || cand->kind() == TrackKind::Audio)) {
+                    key = cand;
+                }
+            }
+            strip.set_sidechain(slot, key);
+        }
+    };
+    for (const core::TrackModel& tm : project.tracks) {
+        if (ChannelStrip* s = find_strip(tm.track_id); s != nullptr) {
+            wire_sidechain(*s, tm.inserts);
+        }
+    }
+    wire_sidechain(*master_, project.master.inserts);
+
+    // M24: output routing (Source / Group strip -> Group strip, default Master)
+    outputs_.clear();
+    for (const core::TrackModel& tm : project.tracks) {
+        if (tm.output_track_id != 0 && tm.can_route_output()) {
+            outputs_[tm.track_id] = tm.output_track_id;
+        }
+    }
+
     // 3. Sync Master strip
     master_->set_gain_db(project.master.strip.gain_db);
     master_->set_pan(project.master.strip.pan);
@@ -211,10 +247,13 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         }
     }
 
+    // M25: tempo / signature map for the plan (D-017)
+    staged_tempo_ = project.transport.tempo_map();
+
     // 4. Compile per-track timeline schedules (MIDI note events & RAM audio clips)
     staged_monitors_.clear();
     for (const core::TrackModel& tm : project.tracks) {
-        if (tm.kind == core::TrackCategory::Audio && tm.input.monitor) {
+        if (tm.kind == core::TrackCategory::Audio && tm.input.monitor && !tm.frozen) {
             if (ChannelStrip* strip = find_strip(tm.track_id); strip != nullptr) {
                 staged_monitors_.push_back(
                     {strip, static_cast<std::uint8_t>(std::clamp(tm.input.first_channel, 0, 7)),
@@ -225,7 +264,9 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
 
     staged_schedules_.clear();
     for (const core::TrackModel& tm : project.tracks) {
-        if (tm.kind == core::TrackCategory::Aux || tm.clips.empty()) {
+        // M24: a frozen track plays its rendered audio instead of its own clips
+        const std::vector<core::ClipModel>& source_clips = tm.frozen ? tm.frozen_clips : tm.clips;
+        if (!tm.is_source() || source_clips.empty()) {
             continue;
         }
         ChannelStrip* strip = find_strip(tm.track_id);
@@ -236,14 +277,15 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         sched.track_id = tm.track_id;
         sched.strip = strip;
 
-        for (const core::ClipModel& clip : tm.clips) {
+        for (const core::ClipModel& clip : source_clips) {
             if (clip.length_beats <= 0.0) {
                 continue;
             }
             const double clip_start = std::max(0.0, clip.start_beat);
             const double clip_end = clip_start + clip.length_beats;
 
-            if (clip.kind == core::ClipKind::Midi && tm.kind == core::TrackCategory::Instrument) {
+            if (clip.kind == core::ClipKind::Midi && tm.kind == core::TrackCategory::Instrument &&
+                !tm.frozen) {
                 for (const core::MidiNote& n : clip.notes) {
                     if (n.length_beats <= 0.0 || n.start_beat >= clip.length_beats) {
                         continue;
@@ -257,15 +299,96 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                         std::clamp(static_cast<float>(n.velocity) / 127.0F, 0.01F, 1.0F);
                     sched.midi_events.push_back(
                         ScheduledMidiEvent{on_beat, NoteEventType::NoteOn, n.pitch, vel});
+                    if (n.has_glide()) {
+                        // The glide is a staircase of tuning events (at least 1/32 beat apart, and
+                        // fine enough to move at most ~0.2 semitone per step, never denser than 1/64
+                        // beat); the instrument smooths the steps. The last one lands just before
+                        // the NoteOff.
+                        const double len = off_beat - on_beat;
+                        const double span = std::fabs(static_cast<double>(n.bend_end - n.bend_start));
+                        const int wanted = static_cast<int>(std::ceil(std::max(len * 32.0, span / 0.2)));
+                        const int steps = std::clamp(wanted, 1, std::max(1, static_cast<int>(len * 64.0)));
+                        const auto emit = [&](double beat, double t) {
+                            sched.midi_events.push_back(ScheduledMidiEvent{
+                                beat, NoteEventType::NoteTuning, n.pitch, n.bend_at(t)});
+                        };
+                        emit(on_beat, 0.0);
+                        for (int i = 1; i < steps; ++i) {
+                            const double t = static_cast<double>(i) / steps;
+                            emit(on_beat + len * t, t);
+                        }
+                        emit(off_beat - std::min(1e-4, len * 0.01), 1.0);
+                    }
                     sched.midi_events.push_back(
                         ScheduledMidiEvent{off_beat, NoteEventType::NoteOff, n.pitch, 0.0F});
                 }
+                // M25 controller lanes: events where the curve changes (7-bit CC / 14-bit bend
+                // resolution), at most every 1/64 beat; the last value is held.
+                for (const core::ControllerLane& lane : clip.controllers) {
+                    if (lane.points.empty()) {
+                        continue;
+                    }
+                    const bool bend = lane.kind == core::ControllerKind::PitchBend;
+                    const double steps_per_unit = bend ? 16383.0 : 127.0;
+                    long last_q = -1;
+                    const auto emit = [&](double rel_beat, float value) {
+                        if (rel_beat < 0.0 || rel_beat >= clip.length_beats) {
+                            return;
+                        }
+                        const long q = std::lround(static_cast<double>(value) * steps_per_unit);
+                        if (q == last_q) {
+                            return;
+                        }
+                        last_q = q;
+                        const float v = static_cast<float>(static_cast<double>(q) / steps_per_unit);
+                        sched.midi_events.push_back(ScheduledMidiEvent{
+                            clip_start + rel_beat, bend ? NoteEventType::PitchBend : NoteEventType::ControlChange,
+                            bend ? std::uint8_t{0} : lane.number, bend ? v * 2.0F - 1.0F : v});
+                    };
+                    emit(lane.points.front().beat, lane.points.front().value);
+                    for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+                        const auto& a = lane.points[i];
+                        const auto& b = lane.points[i + 1];
+                        const double span = b.beat - a.beat;
+                        const double change = std::fabs(static_cast<double>(b.value - a.value)) * steps_per_unit;
+                        const int steps = std::clamp(static_cast<int>(std::ceil(std::min(change, span * 64.0))), 1,
+                                                     std::max(1, static_cast<int>(span * 64.0)));
+                        for (int s = 1; s <= steps; ++s) {
+                            const double t = static_cast<double>(s) / steps;
+                            emit(a.beat + span * t, a.value + static_cast<float>(t) * (b.value - a.value));
+                        }
+                    }
+                    // what to restore when playback stops or jumps
+                    std::optional<float> reset;
+                    if (bend) {
+                        reset = 0.0F; // PitchBend value is in [-1, 1]
+                    } else if (lane.number == 1 || lane.number == 64 || lane.number == 66 || lane.number == 67 ||
+                               lane.number == 65) {
+                        reset = 0.0F;
+                    } else if (lane.number == 11) {
+                        reset = 1.0F;
+                    }
+                    if (reset.has_value()) {
+                        const bool known = std::ranges::any_of(sched.controller_resets, [&](const ScheduledMidiEvent& r) {
+                            return r.type == (bend ? NoteEventType::PitchBend : NoteEventType::ControlChange) &&
+                                   r.key == (bend ? std::uint8_t{0} : lane.number);
+                        });
+                        if (!known) {
+                            sched.controller_resets.push_back(ScheduledMidiEvent{
+                                0.0, bend ? NoteEventType::PitchBend : NoteEventType::ControlChange,
+                                bend ? std::uint8_t{0} : lane.number, *reset});
+                        }
+                    }
+                }
             } else if (clip.kind == core::ClipKind::Audio &&
-                       tm.kind == core::TrackCategory::Audio && clip.audio_buffer != nullptr) {
+                       (tm.kind == core::TrackCategory::Audio || tm.frozen) &&
+                       clip.audio_buffer != nullptr) {
                 sched.audio_clips.push_back(
                     ScheduledAudioClip{clip_start, clip.length_beats, clip.audio_buffer,
                                        std::max(0.0, core::clip_read_params(clip).offset_beats_in_buffer),
-                                       core::clip_read_params(clip).read_rate});
+                                       core::clip_read_params(clip).read_rate,
+                                       std::pow(10.0F, clip.gain_db / 20.0F), clip.fade_in_beats,
+                                       clip.fade_out_beats});
             }
         }
 
@@ -274,9 +397,17 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                               if (std::fabs(a.beat - b.beat) > 1e-7) {
                                   return a.beat < b.beat;
                               }
-                              // Emit NoteOff before NoteOn at identical timestamps so retriggered
-                              // notes do not get immediately cut off.
-                              return static_cast<int>(a.type) > static_cast<int>(b.type);
+                              // Same timestamp: NoteOff, then NoteOn (so a retriggered note is not
+                              // cut off), then tuning (which belongs to the note just started).
+                              const auto rank = [](NoteEventType t) {
+                                  switch (t) {
+                                  case NoteEventType::NoteOff: return 0;
+                                  case NoteEventType::NoteOn: return 1;
+                                  case NoteEventType::NoteTuning: return 2;
+                                  default: return 3;
+                                  }
+                              };
+                              return rank(a.type) < rank(b.type);
                           });
 
         if (!sched.midi_events.empty() || !sched.audio_clips.empty()) {
@@ -299,6 +430,7 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                 continue;
             }
             ScheduledAutomationLane sl;
+            sl.lane_id = lane.lane_id;
             sl.strip = strip;
             sl.target_kind = lane.target_kind;
             sl.slot_index = lane.slot_index;
@@ -315,6 +447,27 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
     }
 
     publish_plan();
+}
+
+std::vector<std::pair<int, std::string>> AudioGraph::capture_track_plugin_states(
+    std::uint32_t track_id) const {
+    std::vector<std::pair<int, std::string>> out;
+    const ChannelStrip* s = find_strip(track_id);
+    if (s == nullptr) {
+        return out;
+    }
+    const auto grab = [&out](int slot, const AudioDevice* dev) {
+        core::DeviceInstanceModel scratch;
+        capture_single_device_state(dev, scratch);
+        if (!scratch.state_b64.empty()) {
+            out.emplace_back(slot, std::move(scratch.state_b64));
+        }
+    };
+    grab(-1, s->instrument());
+    for (std::size_t idx = 0; idx < ChannelStrip::kMaxInserts; ++idx) {
+        grab(static_cast<int>(idx), s->insert(idx));
+    }
+    return out;
 }
 
 void AudioGraph::capture_plugin_states(core::ProjectModel& project) const {
@@ -416,7 +569,8 @@ bool AudioGraph::configure_send(std::uint32_t source_track_id, std::size_t send_
     if (src == nullptr) {
         return false;
     }
-    if (src->kind() != TrackKind::Instrument && src->kind() != TrackKind::Audio) {
+    if (src->kind() != TrackKind::Instrument && src->kind() != TrackKind::Audio &&
+        src->kind() != TrackKind::Group) {
         return false;
     }
 
@@ -550,21 +704,220 @@ GraphPlan* AudioGraph::compile_plan() {
         plan->all_strips.push_back(s.get());
         if (s->kind() == TrackKind::Instrument || s->kind() == TrackKind::Audio) {
             plan->sources.push_back(s.get());
+        } else if (s->kind() == TrackKind::Group) {
+            plan->groups.push_back(s.get());
         } else if (s->kind() == TrackKind::Aux) {
             plan->auxes.push_back(s.get());
         }
     }
 
-    for (ChannelStrip* src : plan->sources) {
-        for (std::size_t i = 0; i < ChannelStrip::kMaxSends; ++i) {
-            const std::uint32_t target_id = src->send(i).target_aux_id;
-            if (target_id != 0) {
+    // ---- M24: sidechain waves ------------------------------------------------------------------
+    // level(s) = 0 without a Source key, else 1 + the highest level among its keys. A loop (the
+    // model rejects them) ends after |sources| passes and leaves the strips in list order.
+    {
+        std::map<const ChannelStrip*, std::size_t> level;
+        for (const ChannelStrip* s : plan->sources) {
+            level[s] = 0;
+        }
+        for (std::size_t pass = 0; pass < plan->sources.size(); ++pass) {
+            bool changed = false;
+            for (const ChannelStrip* s : plan->sources) {
+                for (std::size_t slot = 0; slot < ChannelStrip::kMaxInserts; ++slot) {
+                    const ChannelStrip* key = s->sidechain_source(slot);
+                    if (key != nullptr && level.contains(key) && level[s] < level[key] + 1) {
+                        level[s] = level[key] + 1;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+        std::ranges::stable_sort(plan->sources, [&](const ChannelStrip* a, const ChannelStrip* b) {
+            return level[a] < level[b];
+        });
+        for (std::size_t i = 0; i < plan->sources.size(); ++i) {
+            if (i + 1 == plan->sources.size() || level[plan->sources[i]] != level[plan->sources[i + 1]]) {
+                plan->source_wave_ends.push_back(i + 1);
+            }
+        }
+    }
+
+    // ---- M24: output routing -------------------------------------------------------------------
+    // Resolve every strip's output; anything that is not an existing Group, or that would close a
+    // loop, falls back to the Master (the model is validated, this only guards stale state).
+    const auto is_group = [&](std::uint32_t id) {
+        return std::ranges::any_of(plan->groups,
+                                   [id](const ChannelStrip* g) { return g->track_id() == id; });
+    };
+    const auto output_of = [&](std::uint32_t id) -> std::uint32_t {
+        const auto it = outputs_.find(id);
+        return it != outputs_.end() && is_group(it->second) ? it->second : 0U;
+    };
+    const auto loops = [&](std::uint32_t id) {
+        std::uint32_t cur = output_of(id);
+        for (std::size_t guard = 0; cur != 0 && guard <= strips_.size(); ++guard) {
+            if (cur == id) {
+                return true;
+            }
+            cur = output_of(cur);
+        }
+        return cur != 0;
+    };
+    const auto effective_output = [&](std::uint32_t id) -> std::uint32_t {
+        return loops(id) ? 0U : output_of(id);
+    };
+    // Height of a Group = longest chain of Groups feeding it; process low heights first.
+    std::map<std::uint32_t, std::size_t> height;
+    for (const ChannelStrip* g : plan->groups) {
+        height[g->track_id()] = 0;
+    }
+    for (std::size_t pass = 0; pass < plan->groups.size(); ++pass) {
+        for (const ChannelStrip* g : plan->groups) {
+            const std::uint32_t out = effective_output(g->track_id());
+            if (out != 0) {
+                height[out] = std::max(height[out], height[g->track_id()] + 1);
+            }
+        }
+    }
+    std::ranges::stable_sort(plan->groups, [&](const ChannelStrip* a, const ChannelStrip* b) {
+        return height[a->track_id()] < height[b->track_id()];
+    });
+
+    for (ChannelStrip* s : plan->sources) {
+        plan->routed.push_back({s, -1});
+    }
+    for (ChannelStrip* g : plan->groups) {
+        plan->routed.push_back({g, -1});
+    }
+    for (RoutedStrip& r : plan->routed) {
+        const std::uint32_t out = effective_output(r.strip->track_id());
+        if (out == 0) {
+            continue;
+        }
+        for (std::size_t i = 0; i < plan->routed.size(); ++i) {
+            if (plan->routed[i].strip->track_id() == out) {
+                r.parent = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    plan->audible_scratch.assign(plan->routed.size(), 0U);
+    plan->solo_below_scratch.assign(plan->routed.size(), 0U);
+
+    const auto resolve_sends = [&](const std::vector<ChannelStrip*>& senders,
+                                   std::vector<ResolvedSend>& out, std::size_t base) {
+        std::size_t sender_index = 0;
+        for (ChannelStrip* src : senders) {
+            const std::size_t routed_index = base + sender_index++;
+            for (std::size_t i = 0; i < ChannelStrip::kMaxSends; ++i) {
+                const std::uint32_t target_id = src->send(i).target_aux_id;
+                if (target_id == 0) {
+                    continue;
+                }
                 for (ChannelStrip* aux : plan->auxes) {
                     if (aux->track_id() == target_id) {
-                        plan->sends.push_back(ResolvedSend{src, aux, i});
+                        out.push_back(ResolvedSend{src, aux, i, routed_index});
                         break;
                     }
                 }
+            }
+        }
+    };
+    resolve_sends(plan->sources, plan->sends, 0);
+    resolve_sends(plan->groups, plan->group_sends, plan->sources.size());
+
+    // ---- M24: plugin delay compensation --------------------------------------------------------
+    // out(N) = in(N) + own(N); in(N) = the largest out() among N's inputs (Sources have none).
+    // Every shorter input gets a delay of in(N) - out(P) so parallel paths arrive aligned.
+    {
+        std::map<const ChannelStrip*, std::uint32_t> out_lat;
+        std::map<const ChannelStrip*, std::uint32_t> in_lat;
+        compiled_latencies_.clear();
+        const auto own = [this](const ChannelStrip* s) {
+            const std::uint32_t l = s->own_latency_samples();
+            compiled_latencies_[s->track_id()] = l;
+            return l;
+        };
+        for (const ChannelStrip* s : plan->sources) {
+            in_lat[s] = 0;
+            out_lat[s] = own(s);
+        }
+        const std::size_t n_src = plan->sources.size();
+        for (std::size_t g = 0; g < plan->groups.size(); ++g) {
+            const ChannelStrip* grp = plan->groups[g];
+            std::uint32_t in = 0;
+            for (const RoutedStrip& r : plan->routed) {
+                if (r.parent == static_cast<int>(n_src + g)) {
+                    in = std::max(in, out_lat[r.strip]);
+                }
+            }
+            in_lat[grp] = in;
+            out_lat[grp] = in + own(grp);
+        }
+        for (const ChannelStrip* aux : plan->auxes) {
+            std::uint32_t in = 0;
+            for (const auto* list : {&plan->sends, &plan->group_sends}) {
+                for (const ResolvedSend& snd : *list) {
+                    if (snd.target_aux == aux) {
+                        in = std::max(in, out_lat[snd.source]);
+                    }
+                }
+            }
+            in_lat[aux] = in;
+            out_lat[aux] = in + own(aux);
+        }
+        std::uint32_t master_in = 0;
+        for (const RoutedStrip& r : plan->routed) {
+            if (r.parent < 0) {
+                master_in = std::max(master_in, out_lat[r.strip]);
+            }
+        }
+        for (const ChannelStrip* aux : plan->auxes) {
+            master_in = std::max(master_in, out_lat[aux]);
+        }
+        const std::uint32_t master_total = master_in + own(plan->master);
+        plan->total_latency_samples = master_total;
+        total_latency_.store(master_total, std::memory_order_release);
+        out_latency_by_id_.clear();
+        for (const auto& [strip, lat] : out_lat) {
+            out_latency_by_id_[strip->track_id()] = lat;
+        }
+        out_latency_by_id_[0] = master_total;
+
+        std::vector<EdgeKey> used;
+        const auto delay_to = [&](const ChannelStrip* src, const ChannelStrip* dest,
+                                  std::uint8_t kind, std::uint8_t index) -> DelayLine* {
+            const std::uint32_t dest_in = dest == plan->master ? master_in : in_lat[dest];
+            const std::uint32_t d = dest_in - out_lat[src];
+            return delay_for_edge(EdgeKey{src->track_id(), dest->track_id(), kind, index}, d, used);
+        };
+        for (RoutedStrip& r : plan->routed) {
+            const ChannelStrip* dest =
+                r.parent >= 0 ? plan->routed[static_cast<std::size_t>(r.parent)].strip : plan->master;
+            r.out_delay = delay_to(r.strip, dest, 0, 0);
+        }
+        for (auto* list : {&plan->sends, &plan->group_sends}) {
+            for (ResolvedSend& snd : *list) {
+                snd.delay = delay_to(snd.source, snd.target_aux, 1, static_cast<std::uint8_t>(snd.send_index));
+            }
+        }
+        plan->aux_out_delay.reserve(plan->auxes.size());
+        for (const ChannelStrip* aux : plan->auxes) {
+            plan->aux_out_delay.push_back(delay_to(aux, plan->master, 2, 0));
+        }
+
+        // Edges that no longer exist (or no longer need a delay) are retired.
+        for (auto it = delay_lines_.begin(); it != delay_lines_.end();) {
+            if (std::ranges::find(used, it->first) == used.end()) {
+                GarbageItem item;
+                item.ptr = static_cast<void*>(it->second.release());
+                item.destroy = [](void* p) noexcept { delete static_cast<DelayLine*>(p); };
+                pending_retire_.push_back(item);
+                it = delay_lines_.erase(it);
+            } else {
+                ++it;
             }
         }
     }
@@ -572,9 +925,47 @@ GraphPlan* AudioGraph::compile_plan() {
     plan->schedules = staged_schedules_;
     plan->monitors = staged_monitors_;
     plan->automation_lanes = staged_automation_lanes_;
+    plan->tempo = staged_tempo_;
     plan->retire_on_activate = std::move(pending_retire_);
     pending_retire_.clear();
     return plan;
+}
+
+DelayLine* AudioGraph::delay_for_edge(const EdgeKey& key, std::uint32_t samples,
+                                      std::vector<EdgeKey>& used) {
+    if (samples == 0U) {
+        return nullptr; // an unused entry is retired by the caller
+    }
+    used.push_back(key);
+    auto it = delay_lines_.find(key);
+    if (it != delay_lines_.end() && it->second->delay_samples() == samples &&
+        it->second->max_frames() == max_frames_) {
+        return it->second.get();
+    }
+    if (it != delay_lines_.end()) {
+        GarbageItem item;
+        item.ptr = static_cast<void*>(it->second.release());
+        item.destroy = [](void* p) noexcept { delete static_cast<DelayLine*>(p); };
+        pending_retire_.push_back(item);
+        it->second = std::make_unique<DelayLine>(samples, max_frames_);
+        return it->second.get();
+    }
+    return (delay_lines_[key] = std::make_unique<DelayLine>(samples, max_frames_)).get();
+}
+
+bool AudioGraph::poll_latency_changes() {
+    std::map<std::uint32_t, std::uint32_t> now;
+    master_->refresh_device_latencies();
+    now[master_->track_id()] = master_->own_latency_samples();
+    for (const auto& s : strips_) {
+        s->refresh_device_latencies();
+        now[s->track_id()] = s->own_latency_samples();
+    }
+    if (now == compiled_latencies_) {
+        return false;
+    }
+    publish_plan();
+    return true;
 }
 
 void AudioGraph::publish_plan() {
@@ -652,6 +1043,25 @@ void AudioGraph::apply_command_rt(const EngineCommand& cmd) noexcept {
         strip->push_block_note(ev);
         break;
     }
+    case EngineCommandType::PitchBend: {
+        NoteEvent ev;
+        ev.type = NoteEventType::PitchBend;
+        ev.channel = cmd.u8_b;
+        ev.velocity = cmd.float_a;
+        ev.sample_offset = 0;
+        strip->push_block_note(ev);
+        break;
+    }
+    case EngineCommandType::ControlChange: {
+        NoteEvent ev;
+        ev.type = NoteEventType::ControlChange;
+        ev.channel = cmd.u8_b;
+        ev.key = cmd.u8_a;
+        ev.velocity = cmd.float_a;
+        ev.sample_offset = 0;
+        strip->push_block_note(ev);
+        break;
+    }
     case EngineCommandType::AllNotesOff: {
         NoteEvent ev;
         ev.type = NoteEventType::AllNotesOff;
@@ -712,18 +1122,67 @@ void AudioGraph::emit_all_notes_off_rt(std::uint32_t sample_offset) noexcept {
             src->push_block_note(ev);
         }
     }
+    // M25: controllers driven by lanes go back to rest (pitch bend centre, mod wheel / sustain off)
+    for (const TrackSchedule& sched : active_plan_->schedules) {
+        if (sched.strip == nullptr) {
+            continue;
+        }
+        for (const ScheduledMidiEvent& r : sched.controller_resets) {
+            NoteEvent rv;
+            rv.type = r.type;
+            rv.key = r.key;
+            rv.velocity = r.velocity;
+            rv.sample_offset = sample_offset;
+            sched.strip->push_block_note(rv);
+        }
+    }
 }
 
-void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double sample_rate,
-                                     double bpm, std::uint32_t frame_offset,
-                                     std::uint32_t seg_frames) noexcept {
-    if (active_plan_ == nullptr || seg_frames == 0 || beat_end <= beat_start ||
-        sample_rate <= 0.0 || bpm <= 0.0) {
+void AudioGraph::set_lane_override_rt(std::uint32_t lane_id, bool suspended) noexcept {
+    if (lane_id == 0) {
         return;
     }
+    for (auto& slot : lane_overrides_) {
+        if (slot.load(std::memory_order_relaxed) == lane_id) {
+            if (!suspended) {
+                slot.store(0, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+    if (suspended) {
+        for (auto& slot : lane_overrides_) {
+            if (slot.load(std::memory_order_relaxed) == 0) {
+                slot.store(lane_id, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+}
 
-    const double samples_per_beat = (60.0 / bpm) * sample_rate;
-    const double beats_per_sample = (bpm / 60.0) / sample_rate;
+bool AudioGraph::lane_overridden_rt(std::uint32_t lane_id) const noexcept {
+    for (const auto& slot : lane_overrides_) {
+        if (slot.load(std::memory_order_relaxed) == lane_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AudioGraph::schedule_segment_rt(const core::TempoMap& map, std::uint64_t start_sample,
+                                     double sample_rate, std::uint32_t frame_offset,
+                                     std::uint32_t seg_frames) noexcept {
+    if (active_plan_ == nullptr || seg_frames == 0 || sample_rate <= 0.0) {
+        return;
+    }
+    // Times are exact seconds on the timeline; beats come from the tempo map (D-017).
+    const double sec0 = static_cast<double>(start_sample) / sample_rate;
+    const double beat_start = map.beat_at_seconds(sec0);
+    const double beat_end = map.beat_at_seconds(sec0 + static_cast<double>(seg_frames) / sample_rate);
+    if (beat_end <= beat_start) {
+        return;
+    }
+    const double base_bpm = map.base_bpm();
 
     for (const TrackSchedule& sched : active_plan_->schedules) {
         if (sched.strip == nullptr) {
@@ -738,9 +1197,9 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
             if (ev.beat >= beat_end) {
                 break;
             }
-            const auto rel_frame =
-                static_cast<std::uint32_t>(std::clamp((ev.beat - beat_start) * samples_per_beat,
-                                                      0.0, static_cast<double>(seg_frames - 1)));
+            const auto rel_frame = static_cast<std::uint32_t>(
+                std::clamp((map.seconds_at(ev.beat) - sec0) * sample_rate, 0.0,
+                           static_cast<double>(seg_frames - 1)));
             NoteEvent note_ev;
             note_ev.type = ev.type;
             note_ev.channel = 0;
@@ -764,16 +1223,20 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
                 continue;
             }
 
-            const double sec_per_beat = 60.0 / bpm;
+            // Real-time playback (D-017): source seconds = timeline seconds since the clip start,
+            // times the read rate, plus the offset (stored in beats at the base tempo).
+            const double clip_t0 = map.seconds_at(ac.start_beat);
+            const double clip_t1 = map.seconds_at(clip_end);
+            const double offset_sec = ac.source_offset_beats * 60.0 / base_bpm;
+            const bool has_fades = ac.fade_in_beats > 0.0 || ac.fade_out_beats > 0.0;
+            std::size_t hint = 0;
             const auto clip_sr = static_cast<double>(ac.buffer->sample_rate);
             for (std::uint32_t f = 0; f < seg_frames; ++f) {
-                const double b = beat_start + static_cast<double>(f) * beats_per_sample;
-                if (b < ac.start_beat || b >= clip_end) {
+                const double t = sec0 + static_cast<double>(f) / sample_rate;
+                if (t < clip_t0 || t >= clip_t1) {
                     continue;
                 }
-                const double src_pos =
-                    ((b - ac.start_beat) * ac.read_rate + ac.source_offset_beats) * sec_per_beat *
-                    clip_sr;
+                const double src_pos = ((t - clip_t0) * ac.read_rate + offset_sec) * clip_sr;
                 if (src_pos < 0.0) {
                     continue;
                 }
@@ -787,7 +1250,19 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
                                  frac * (ac.buffer->samples_l[idx1] - ac.buffer->samples_l[idx0]);
                 const float sr = ac.buffer->samples_r[idx0] +
                                  frac * (ac.buffer->samples_r[idx1] - ac.buffer->samples_r[idx0]);
-                sched.strip->add_input_sample(frame_offset + f, sl, sr);
+                // Clip gain and linear fades (M22): the same code path serves live playback and the
+                // offline export, so a bounce matches what is heard.
+                float env = ac.gain;
+                if (has_fades) {
+                    const double b = map.beat_at_seconds(t, hint);
+                    if (ac.fade_in_beats > 0.0 && b < ac.start_beat + ac.fade_in_beats) {
+                        env *= static_cast<float>((b - ac.start_beat) / ac.fade_in_beats);
+                    }
+                    if (ac.fade_out_beats > 0.0 && b > clip_end - ac.fade_out_beats) {
+                        env *= static_cast<float>((clip_end - b) / ac.fade_out_beats);
+                    }
+                }
+                sched.strip->add_input_sample(frame_offset + f, sl * env, sr * env);
             }
         }
     }
@@ -797,6 +1272,9 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
     for (const ScheduledAutomationLane& lane : active_plan_->automation_lanes) {
         if (lane.strip == nullptr || lane.points.empty()) {
             continue;
+        }
+        if (lane_overridden_rt(lane.lane_id)) {
+            continue; // a recording pass is driving this parameter
         }
         float val = lane.points.back().value;
         if (eval_beat <= lane.points.front().beat) {
@@ -829,6 +1307,12 @@ void AudioGraph::schedule_segment_rt(double beat_start, double beat_end, double 
         case core::AutomationTargetKind::DeviceParam:
             if (AudioDevice* dev = lane.strip->device_at_slot(lane.slot_index); dev != nullptr) {
                 dev->set_param_normalized(lane.param_id, val);
+            }
+            break;
+        case core::AutomationTargetKind::SendGain:
+            if (lane.slot_index >= 0 && static_cast<std::size_t>(lane.slot_index) < ChannelStrip::kMaxSends) {
+                lane.strip->send(static_cast<std::size_t>(lane.slot_index))
+                    .gain_db.store(core::automation_norm_to_gain_db(val), std::memory_order_relaxed);
             }
             break;
         }
@@ -873,31 +1357,27 @@ void AudioGraph::schedule_timeline_rt(const Transport& transport, std::uint32_t 
     }
 
     const double sr = transport.sample_rate();
-    const double bpm = transport.bpm();
+    const core::TempoMap& map = active_plan_->tempo;
 
     if (transport.loop_enabled()) {
-        const std::uint64_t loop_start = transport.beats_to_samples(transport.loop_start_beats());
-        const std::uint64_t loop_end = transport.beats_to_samples(transport.loop_end_beats());
+        const std::uint64_t loop_start = transport.beats_to_samples(transport.loop_start_beats(), map);
+        const std::uint64_t loop_end = transport.beats_to_samples(transport.loop_end_beats(), map);
         if (loop_end > loop_start && s0 < loop_end && (s0 + nframes) >= loop_end) {
             const auto seg1 = static_cast<std::uint32_t>(loop_end - s0);
             const std::uint32_t seg2 = nframes - seg1;
             if (seg1 > 0) {
-                schedule_segment_rt(transport.samples_to_beats(s0),
-                                    transport.samples_to_beats(loop_end), sr, bpm, 0, seg1);
+                schedule_segment_rt(map, s0, sr, 0, seg1);
             }
             emit_all_notes_off_rt(seg1);
             if (seg2 > 0) {
-                schedule_segment_rt(transport.samples_to_beats(loop_start),
-                                    transport.samples_to_beats(loop_start + seg2), sr, bpm, seg1,
-                                    seg2);
+                schedule_segment_rt(map, loop_start, sr, seg1, seg2);
             }
             expected_sample_pos_rt_ = loop_start + seg2;
             return;
         }
     }
 
-    schedule_segment_rt(transport.samples_to_beats(s0), transport.samples_to_beats(s0 + nframes),
-                        sr, bpm, 0, nframes);
+    schedule_segment_rt(map, s0, sr, 0, nframes);
     expected_sample_pos_rt_ = s0 + nframes;
 }
 
@@ -923,98 +1403,169 @@ void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, d
     }
 
     GraphPlan& plan = *active_plan_;
+    const std::size_t n_src = plan.sources.size();
+    const std::size_t n_routed = plan.routed.size();
 
+    // ---- Mute / solo resolution over the routing tree (D-016) ----------------------------------
+    // A strip is silent if it or any Group above it is muted. With any solo active only soloed
+    // strips, their descendants (below a soloed Group) and the Groups above a soloed strip play.
     bool any_solo = false;
-    for (const ChannelStrip* src : plan.sources) {
-        if (src->is_soloed()) {
-            any_solo = true;
-            break;
+    for (std::size_t i = 0; i < n_routed; ++i) {
+        plan.solo_below_scratch[i] = 0U;
+    }
+    for (std::size_t i = 0; i < n_routed; ++i) {
+        if (!plan.routed[i].strip->is_soloed()) {
+            continue;
+        }
+        any_solo = true;
+        int up = plan.routed[i].parent;
+        for (std::size_t guard = 0; up >= 0 && guard <= n_routed; ++guard) {
+            plan.solo_below_scratch[static_cast<std::size_t>(up)] = 1U;
+            up = plan.routed[static_cast<std::size_t>(up)].parent;
         }
     }
+    for (std::size_t i = 0; i < n_routed; ++i) {
+        bool muted = false;
+        bool solo_above = false;
+        int cur = static_cast<int>(i);
+        for (std::size_t guard = 0; cur >= 0 && guard <= n_routed; ++guard) {
+            const ChannelStrip* s = plan.routed[static_cast<std::size_t>(cur)].strip;
+            muted = muted || s->is_muted();
+            solo_above = solo_above || s->is_soloed();
+            cur = plan.routed[static_cast<std::size_t>(cur)].parent;
+        }
+        plan.audible_scratch[i] =
+            (!muted && (!any_solo || solo_above || plan.solo_below_scratch[i] != 0U)) ? 1U : 0U;
+    }
 
+    for (ChannelStrip* grp : plan.groups) {
+        grp->clear_buffers(nframes);
+    }
     for (ChannelStrip* aux : plan.auxes) {
         aux->clear_buffers(nframes);
     }
     plan.master->clear_buffers(nframes);
 
+    const auto destination = [&plan](std::size_t routed_index) noexcept -> ChannelStrip* {
+        const int parent = plan.routed[routed_index].parent;
+        return parent >= 0 ? plan.routed[static_cast<std::size_t>(parent)].strip : plan.master;
+    };
+
     // ---- Stage 1: Source Tracks (SPEC GR-1, lock-free multi-core when enabled, M10) -----------
     struct Stage1Context {
         ChannelStrip* const* sources;
+        const std::uint8_t* audible;
         std::uint32_t nframes;
         double sample_rate;
         double bpm;
-        bool any_solo;
     };
-    Stage1Context s1_ctx{plan.sources.data(), nframes, sample_rate, bpm, any_solo};
 
     auto stage1_task = [](std::size_t idx, void* user_data) noexcept {
         const auto* c = static_cast<const Stage1Context*>(user_data);
         ChannelStrip* src = c->sources[idx];
-        if (src->kind() == TrackKind::Instrument && src->instrument() == nullptr) {
+        if (src->kind() == TrackKind::Instrument && src->instrument() == nullptr &&
+            !src->is_frozen()) {
             src->clear_buffers(c->nframes);
         }
         src->process_pre_fader(c->nframes, c->sample_rate, c->bpm);
-        const bool audible = !src->is_muted() && (!c->any_solo || src->is_soloed());
-        src->process_post_fader(c->nframes, audible);
+        src->process_post_fader(c->nframes, c->audible[idx] != 0U);
     };
 
-    if (rt_pool_.is_running() && plan.sources.size() >= 2U) {
-        rt_pool_.parallel_for_rt(plan.sources.size(), stage1_task, &s1_ctx);
-    } else {
-        for (std::size_t i = 0; i < plan.sources.size(); ++i) {
-            stage1_task(i, &s1_ctx);
+    // Waves: a strip keyed (sidechain) from another Source runs after it; one wave is parallel.
+    std::size_t wave_begin = 0;
+    for (const std::size_t wave_end : plan.source_wave_ends) {
+        const std::size_t count = wave_end - wave_begin;
+        Stage1Context s1_ctx{plan.sources.data() + wave_begin,
+                             plan.audible_scratch.data() + wave_begin, nframes, sample_rate, bpm};
+        if (rt_pool_.is_running() && count >= 2U) {
+            rt_pool_.parallel_for_rt(count, stage1_task, &s1_ctx);
+        } else {
+            for (std::size_t i = 0; i < count; ++i) {
+                stage1_task(i, &s1_ctx);
+            }
         }
+        wave_begin = wave_end;
     }
 
-    // Deterministic sequential accumulation into Master bus (bit-identical to single-core)
-    for (const ChannelStrip* src : plan.sources) {
-        const bool audible = !src->is_muted() && (!any_solo || src->is_soloed());
-        if (audible) {
-            plan.master->accumulate_input(src->post_fader_l(), src->post_fader_r(), nframes, 1.0F);
+    // Deterministic sequential accumulation into each source's destination (Group or Master),
+    // bit-identical to single-core
+    // `deliver` adds `l/r` into `dest`, through the edge's compensation delay when it has one. A
+    // gated edge still pushes silence so the delay line never replays stale audio.
+    const auto deliver = [nframes](ChannelStrip* dest, DelayLine* delay, const float* l,
+                                   const float* r, float gain, bool active) noexcept {
+        if (delay == nullptr) {
+            if (active) {
+                dest->accumulate_input(l, r, nframes, gain);
+            }
+            return;
         }
+        if (active) {
+            delay->process(l, r, nframes);
+            dest->accumulate_input(delay->out_l(), delay->out_r(), nframes, gain);
+        } else {
+            delay->process_silence(nframes);
+        }
+    };
+
+    for (std::size_t i = 0; i < n_src; ++i) {
+        const ChannelStrip* src = plan.routed[i].strip;
+        deliver(destination(i), plan.routed[i].out_delay, src->post_fader_l(), src->post_fader_r(),
+                1.0F, plan.audible_scratch[i] != 0U);
     }
 
     // ---- Route Pre-Fader & Post-Fader Sends into Aux Tracks (SPEC SN-1..SN-3) -----------------
-    for (const ResolvedSend& route : plan.sends) {
-        ChannelStrip* src = route.source;
+    const auto route_send = [&](const ResolvedSend& route) noexcept {
+        const ChannelStrip* src = route.source;
         ChannelStrip* aux = route.target_aux;
         const SendSlot& slot = src->send(route.send_index);
-        if (!slot.enabled.load(std::memory_order_relaxed)) {
-            continue;
-        }
-        const bool src_audible = !src->is_muted() && (!any_solo || src->is_soloed());
-        if (!src_audible) {
-            continue;
-        }
         const float send_gain =
             ChannelStrip::db_to_linear(slot.gain_db.load(std::memory_order_relaxed));
-        if (send_gain <= 0.0F) {
-            continue;
-        }
+        const bool active = slot.enabled.load(std::memory_order_relaxed) &&
+                            plan.audible_scratch[route.routed_index] != 0U && send_gain > 0.0F;
         if (slot.pre_fader.load(std::memory_order_relaxed)) {
-            aux->accumulate_input(src->pre_fader_l(), src->pre_fader_r(), nframes, send_gain);
+            deliver(aux, route.delay, src->pre_fader_l(), src->pre_fader_r(), send_gain, active);
         } else {
-            aux->accumulate_input(src->post_fader_l(), src->post_fader_r(), nframes, send_gain);
+            deliver(aux, route.delay, src->post_fader_l(), src->post_fader_r(), send_gain, active);
         }
+    };
+    for (const ResolvedSend& route : plan.sends) {
+        route_send(route);
     }
 
-    for (ChannelStrip* src : plan.sources) {
-        src->clear_buffers(nframes);
+    // ---- Stage 1b: Group Tracks in dependency order (D-016) ------------------------------------
+    for (std::size_t k = 0; k < plan.groups.size(); ++k) {
+        const std::size_t ri = n_src + k;
+        ChannelStrip* grp = plan.groups[k];
+        grp->process_pre_fader(nframes, sample_rate, bpm);
+        const bool audible = plan.audible_scratch[ri] != 0U;
+        grp->process_post_fader(nframes, audible);
+        deliver(destination(ri), plan.routed[ri].out_delay, grp->post_fader_l(),
+                grp->post_fader_r(), 1.0F, audible);
+        for (const ResolvedSend& route : plan.group_sends) {
+            if (route.source == grp) {
+                route_send(route);
+            }
+        }
     }
 
     // ---- Stage 2: Aux / Return Tracks (SPEC GR-2) ---------------------------------------------
-    for (ChannelStrip* aux : plan.auxes) {
+    for (std::size_t k = 0; k < plan.auxes.size(); ++k) {
+        ChannelStrip* aux = plan.auxes[k];
         aux->process_pre_fader(nframes, sample_rate, bpm);
         const bool aux_audible = !aux->is_muted();
         aux->process_post_fader(nframes, aux_audible);
-        if (aux_audible) {
-            plan.master->accumulate_input(aux->post_fader_l(), aux->post_fader_r(), nframes, 1.0F);
-        }
+        deliver(plan.master, plan.aux_out_delay[k], aux->post_fader_l(), aux->post_fader_r(),
+                1.0F, aux_audible);
     }
 
     // ---- Stage 3: Master Bus (SPEC GR-3) ------------------------------------------------------
     plan.master->process_pre_fader(nframes, sample_rate, bpm);
     plan.master->process_post_fader(nframes, !plan.master->is_muted());
+
+    // Source buffers stay valid until here: Groups, Aux and Master inserts may be keyed from them.
+    for (ChannelStrip* src : plan.sources) {
+        src->clear_buffers(nframes);
+    }
 
     const std::uint32_t count = std::min(nframes, ChannelStrip::kDefaultMaxFrames);
     std::copy_n(plan.master->post_fader_l(), count, out_l);

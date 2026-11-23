@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <thread>
 #include <vector>
@@ -115,6 +116,9 @@ TEST_CASE("PluginEventLoop dispatches POSIX FDs and repeating timers", "[plugins
 
 TEST_CASE("Out-of-process PluginScanner isolates crashing plugin and caches CLAP/VST3/yabridge",
           "[plugins][m4]") {
+    // The crash test plugin raises SIGSEGV: under AddressSanitizer the worker would catch it and
+    // exit with status 1 instead of dying from the signal the scanner is meant to detect.
+    ::setenv("ASAN_OPTIONS", "handle_segv=0", 0);
     auto& scanner = baccan::plugins::PluginScanner::global();
     scanner.clear_external_descriptors();
     scanner.set_worker_executable(test_worker_exe());
@@ -487,4 +491,187 @@ TEST_CASE("SandboxedPluginHost runs CLAP plugin out-of-process and auto-bypasses
     CHECK(host->is_worker_crashed());
     CHECK(out_l[0] == Catch::Approx(0.35F));
     CHECK(out_r[0] == Catch::Approx(0.35F));
+}
+
+#include "core/command_bus.hpp"
+
+TEST_CASE("Duplicating a track carries the plugin's live state, not the last saved one",
+          "[plugins][m22]") {
+    auto& scanner = baccan::plugins::PluginScanner::global();
+    scanner.set_worker_executable(test_worker_exe());
+    (void)scanner.scan_directories({test_plugins_dir()}, /*out_of_process=*/true);
+
+    baccan::core::ProjectModel proj = baccan::core::make_first_playable_demo_project();
+    baccan::core::DeviceInstanceModel inst_model{};
+    inst_model.plugin_id = "org.baccan.test.clap_synth";
+    proj.tracks[0].instrument = inst_model;
+    const std::uint32_t track = proj.tracks[0].track_id;
+
+    baccan::audio::AudioGraph graph;
+    graph.prepare(48000.0, 256U);
+    graph.sync_from_project(proj);
+    const baccan::audio::ChannelStrip* strip = graph.find_strip(track);
+    REQUIRE(strip != nullptr);
+    REQUIRE(strip->instrument() != nullptr);
+
+    // Change the plugin live (as its own editor would); the model's state_b64 stays empty.
+    strip->instrument()->set_param_normalized(0U, 0.77F);
+    std::array<float, 64> l{};
+    std::array<float, 64> r{};
+    baccan::audio::ProcessContext ctx{};
+    ctx.out_l = l.data();
+    ctx.out_r = r.data();
+    ctx.nframes = 64U;
+    ctx.sample_rate = 48000.0;
+    strip->instrument()->process(ctx);
+    CHECK(proj.tracks[0].instrument->state_b64.empty());
+
+    const auto live = graph.capture_track_plugin_states(track);
+    REQUIRE(live.size() == 1);
+    CHECK(live[0].first == -1);
+
+    baccan::core::CommandBus bus{proj};
+    const std::uint32_t copy = bus.duplicate_track(track, live);
+    REQUIRE(copy != 0);
+    const auto* dup = bus.model().find_track(copy);
+    REQUIRE(dup != nullptr);
+    REQUIRE(dup->instrument.has_value());
+    CHECK(dup->instrument->state_b64 == live[0].second);       // the live state travelled
+    CHECK(dup->instrument->instance_id != bus.model().find_track(track)->instrument->instance_id);
+
+    // Without live states the copy only has what the model had (nothing): the reason for the API.
+    const std::uint32_t plain = bus.duplicate_track(track);
+    REQUIRE(plain != 0);
+    CHECK(bus.model().find_track(plain)->instrument->state_b64.empty());
+
+    // The duplicate's device restores the tweaked parameter when the engine builds it.
+    baccan::audio::AudioGraph graph2;
+    graph2.prepare(48000.0, 256U);
+    graph2.sync_from_project(bus.model());
+    const baccan::audio::ChannelStrip* strip2 = graph2.find_strip(copy);
+    REQUIRE(strip2 != nullptr);
+    REQUIRE(strip2->instrument() != nullptr);
+    CHECK(strip2->instrument()->get_param_normalized(0U) == Catch::Approx(0.77F).margin(0.01F));
+}
+
+TEST_CASE("Vst3Host maps pitch bend, mod wheel and sustain through IMidiMapping", "[plugins][m22]") {
+    namespace audio = baccan::audio;
+    for (const char* filename : {"test_vst3.vst3", "test_yabridge.vst3"}) {
+        const auto vst_path = test_plugins_dir() / filename;
+        const auto render = [&](std::vector<audio::NoteEvent> first, std::vector<audio::NoteEvent> second = {},
+                                bool* second_silent = nullptr) {
+            auto host = baccan::plugins::Vst3Host::create(vst_path.string());
+            REQUIRE(host != nullptr);
+            host->activate(48000.0, 4096U);
+            host->set_param_normalized(0U, 0.8F);
+            const auto block = [&](std::vector<audio::NoteEvent>& ev) {
+                std::vector<float> l(4096, 0.0F);
+                std::vector<float> r(4096, 0.0F);
+                audio::ProcessContext ctx{};
+                ctx.out_l = l.data();
+                ctx.out_r = r.data();
+                ctx.nframes = 4096;
+                ctx.sample_rate = 48000.0;
+                ctx.note_events = ev.data();
+                ctx.note_event_count = static_cast<std::uint32_t>(ev.size());
+                host->process(ctx);
+                return l;
+            };
+            auto a = block(first);
+            if (second_silent != nullptr) {
+                auto b = block(second);
+                double e = 0.0;
+                for (float v : b) {
+                    e += static_cast<double>(v) * v;
+                }
+                *second_silent = e < 1e-6;
+            }
+            return a;
+        };
+        const auto hz = [](const std::vector<float>& x) {
+            int c = 0;
+            for (std::size_t i = 1; i < x.size(); ++i) {
+                if (x[i - 1] <= 0.0F && x[i] > 0.0F) {
+                    ++c;
+                }
+            }
+            return c * 48000.0 / static_cast<double>(x.size());
+        };
+        const auto note = [](audio::NoteEventType t, std::uint8_t key, float v = 0.8F) {
+            audio::NoteEvent e{};
+            e.type = t;
+            e.key = key;
+            e.velocity = v;
+            return e;
+        };
+
+        const double flat = hz(render({note(audio::NoteEventType::NoteOn, 69)}));
+        REQUIRE(flat > 200.0);
+        // Pitch bend up (+1 = +2 semitones in the dummy) raises the pitch by ~12 %.
+        const double bent = hz(render({note(audio::NoteEventType::PitchBend, 0, 1.0F),
+                                       note(audio::NoteEventType::NoteOn, 69)}));
+        CHECK(bent / flat > 1.08);
+        CHECK(bent / flat < 1.16);
+        // Mod wheel is mapped to the plugin's "color" parameter: it changes the oscillator.
+        const double wheel = hz(render({note(audio::NoteEventType::ControlChange, 1, 1.0F),
+                                        note(audio::NoteEventType::NoteOn, 69)}));
+        CHECK(wheel > flat * 1.2);
+        // Sustain pedal down holds a released note; lifting the pedal ends it.
+        bool silent_while_held = true;
+        (void)render({note(audio::NoteEventType::ControlChange, 64, 1.0F), note(audio::NoteEventType::NoteOn, 60),
+                      note(audio::NoteEventType::NoteOff, 60)},
+                     {}, &silent_while_held);
+        CHECK_FALSE(silent_while_held);              // still sounding in the next block
+        bool silent_after_release = false;
+        (void)render({note(audio::NoteEventType::ControlChange, 64, 1.0F), note(audio::NoteEventType::NoteOn, 60),
+                      note(audio::NoteEventType::NoteOff, 60)},
+                     {note(audio::NoteEventType::ControlChange, 64, 0.0F)}, &silent_after_release);
+        CHECK(silent_after_release);                 // pedal up: the note stops
+        // Unmapped controllers are ignored (no spurious note-offs / crashes).
+        const double ignored = hz(render({note(audio::NoteEventType::ControlChange, 11, 1.0F),
+                                          note(audio::NoteEventType::NoteOn, 69)}));
+        CHECK(ignored == flat);
+    }
+}
+
+TEST_CASE("VST3 MIDI mapping answers are only trusted when they name a real, unshared parameter",
+          "[plugins][m22]") {
+    namespace v = baccan::plugins::vst3;
+    std::vector<v::ParamID> known{0, 1, 2, 500};
+    std::array<v::ParamID, v::kMidiCtrlCount> ids{};
+    std::array<bool, v::kMidiCtrlCount> answered{};
+    std::array<bool, v::kMidiCtrlCount> trusted{};
+
+    // A sane plugin: mod wheel -> 1, sustain -> 2, pitch bend -> 500; the rest "not assigned".
+    answered[1] = answered[64] = answered[v::kMidiCtrlPitchBend] = true;
+    ids[1] = 1;
+    ids[64] = 2;
+    ids[v::kMidiCtrlPitchBend] = 500;
+    v::trusted_midi_assignments(known, ids, answered, trusted);
+    CHECK(trusted[1]);
+    CHECK(trusted[64]);
+    CHECK(trusted[v::kMidiCtrlPitchBend]);
+    CHECK_FALSE(trusted[7]);
+
+    // A plugin that says "ok" for everything with garbage ids (observed with Nexus via yabridge):
+    // ids that are not parameters are dropped, and id 0 shared by many controllers is not trusted.
+    answered.fill(true);
+    ids.fill(0);
+    ids[10] = 1088784512U;
+    ids[11] = 1157234688U;
+    v::trusted_midi_assignments(known, ids, answered, trusted);
+    for (int cc = 0; cc < v::kMidiCtrlCount; ++cc) {
+        CHECK_FALSE(trusted[static_cast<std::size_t>(cc)]);
+    }
+
+    // Two controllers on the same parameter are ambiguous; a lone owner of an id is fine.
+    answered.fill(false);
+    ids.fill(0);
+    answered[1] = answered[2] = answered[64] = true;
+    ids[1] = ids[2] = 1;
+    ids[64] = 2;
+    v::trusted_midi_assignments(known, ids, answered, trusted);
+    CHECK_FALSE(trusted[1]);
+    CHECK_FALSE(trusted[2]);
+    CHECK(trusted[64]);
 }

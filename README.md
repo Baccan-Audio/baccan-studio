@@ -68,6 +68,10 @@ ctest --preset release
 
 Baccan Studio is free software released under the **[GNU General Public License v3.0](LICENSE)**.
 
+## Support the project
+
+Baccan Studio is free and will stay free. If you find it useful and want to help with the time it takes, you can buy me a coffee on [Ko-fi](https://ko-fi.com/daino_selvatico). Bug reports, ideas and pull requests are just as welcome.
+
 ---
 
 <sub>Made in Genoa (in spirit) by Daino Selvatico. *On board, o Baccàn is in command.*</sub>

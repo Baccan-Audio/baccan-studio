@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <cctype>
 #include <ctime>
 
@@ -177,6 +179,88 @@ void ProjectWorkflow::request_export() {
     open_export_popup_ = true;
 }
 
+void ProjectWorkflow::request_export_stems() {
+    open_stems_popup_ = true;
+}
+
+void ProjectWorkflow::request_import_midi() {
+    const std::string start = dialog_start_dir(false);
+    SDL_ShowOpenFileDialog(&ProjectWorkflow::on_midi_import_chosen, this, d_.window, &midi_filter_, 1,
+                           start.empty() ? nullptr : start.c_str(), false);
+}
+
+void ProjectWorkflow::request_export_midi() {
+    std::string start = dialog_start_dir(true);
+    const std::string suggested =
+        (start.empty() ? std::string{} : start + "/") + core::project_display_name(path_) + ".mid";
+    SDL_ShowSaveFileDialog(&ProjectWorkflow::on_midi_export_chosen, this, d_.window, &midi_filter_, 1,
+                           suggested.c_str());
+}
+
+void SDLCALL ProjectWorkflow::on_midi_import_chosen(void* userdata, const char* const* files, int) {
+    auto* self = static_cast<ProjectWorkflow*>(userdata);
+    if (files != nullptr && files[0] != nullptr) {
+        const std::scoped_lock lock(self->dialog_mutex_);
+        self->dialog_midi_import_ = std::filesystem::path(files[0]);
+    }
+}
+
+void SDLCALL ProjectWorkflow::on_midi_export_chosen(void* userdata, const char* const* files, int) {
+    auto* self = static_cast<ProjectWorkflow*>(userdata);
+    if (files != nullptr && files[0] != nullptr) {
+        const std::scoped_lock lock(self->dialog_mutex_);
+        self->dialog_midi_export_ = std::filesystem::path(files[0]);
+    }
+}
+
+void ProjectWorkflow::do_import_midi(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string error;
+    const auto parsed = core::parse_midi_file(bytes, &error);
+    if (!parsed.has_value()) {
+        d_.status = "MIDI import failed: " + error;
+        return;
+    }
+    const auto tracks = d_.bus.import_midi(core::midi_file_to_import(*parsed), true);
+    d_.status = tracks.empty() ? "The MIDI file has no notes"
+                               : "Imported " + std::to_string(tracks.size()) + " MIDI track(s) from " + file.filename().string();
+}
+
+void ProjectWorkflow::do_export_midi(const std::filesystem::path& file) {
+    std::filesystem::path target = file;
+    if (target.extension() != ".mid" && target.extension() != ".midi") {
+        target += ".mid";
+    }
+    const auto bytes = core::write_midi_file(core::project_to_midi_file(d_.bus.model()));
+    std::ofstream out(target, std::ios::binary);
+    if (out && out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        d_.status = "Exported MIDI: " + target.filename().string();
+    } else {
+        d_.status = "MIDI export failed";
+    }
+}
+
+void SDLCALL ProjectWorkflow::on_stems_chosen(void* userdata, const char* const* files, int) {
+    auto* self = static_cast<ProjectWorkflow*>(userdata);
+    if (files != nullptr && files[0] != nullptr) {
+        const std::scoped_lock lock(self->dialog_mutex_);
+        self->dialog_stems_ = std::filesystem::path(files[0]);
+    }
+}
+
+void ProjectWorkflow::do_export_stems(const std::filesystem::path& directory) {
+    d_.settings.last_export_dir = directory.string();
+    d_.settings_dirty = true;
+    const auto files = audio::export_stems(d_.bus.model(), directory, stem_options_);
+    if (files.empty()) {
+        d_.status = "Stem export failed (" +
+                    std::string(core::audio_export_info(stem_options_.format).label) + ")";
+    } else {
+        d_.status = "Exported " + std::to_string(files.size()) + " stems to " + directory.string();
+    }
+}
+
 // ---- Dialogs ----------------------------------------------------------------------------------
 
 std::string ProjectWorkflow::dialog_start_dir(bool for_export) const {
@@ -265,9 +349,15 @@ void ProjectWorkflow::poll(bool busy) {
     std::optional<std::filesystem::path> open_file;
     std::optional<std::filesystem::path> save_file;
     std::optional<std::filesystem::path> export_file;
+    std::optional<std::filesystem::path> stems_dir;
+    std::optional<std::filesystem::path> midi_in;
+    std::optional<std::filesystem::path> midi_out;
     bool save_cancelled = false;
     {
         const std::scoped_lock lock(dialog_mutex_);
+        stems_dir.swap(dialog_stems_);
+        midi_in.swap(dialog_midi_import_);
+        midi_out.swap(dialog_midi_export_);
         open_file.swap(dialog_open_);
         save_file.swap(dialog_save_);
         export_file.swap(dialog_export_);
@@ -291,6 +381,15 @@ void ProjectWorkflow::poll(bool busy) {
     }
     if (export_file.has_value()) {
         do_export(*export_file);
+    }
+    if (stems_dir.has_value()) {
+        do_export_stems(*stems_dir);
+    }
+    if (midi_in.has_value()) {
+        do_import_midi(*midi_in);
+    }
+    if (midi_out.has_value()) {
+        do_export_midi(*midi_out);
     }
 
     // Autosave: only while modified, not while playing/recording (plugin state capture can
@@ -373,6 +472,15 @@ void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp)
     if (ImGui::MenuItem("Export Audio...", "Ctrl+E")) {
         request_export();
     }
+    if (ImGui::MenuItem("Export Stems...")) {
+        request_export_stems();
+    }
+    if (ImGui::MenuItem("Import MIDI File...")) {
+        request_import_midi();
+    }
+    if (ImGui::MenuItem("Export MIDI File...")) {
+        request_export_midi();
+    }
     ImGui::Separator();
     if (ImGui::MenuItem("Quit", "Ctrl+Q")) {
         request_quit();
@@ -383,6 +491,7 @@ void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp)
 void ProjectWorkflow::draw_modals() {
     draw_unsaved_modal();
     draw_export_modal();
+    draw_stems_modal();
     draw_recovery_modal();
 }
 
@@ -497,6 +606,62 @@ void ProjectWorkflow::draw_export_modal() {
     if (ImGui::Button("Export...", ImVec2(fs * 8.0F, 0.0F))) {
         ImGui::CloseCurrentPopup();
         show_save_dialog(true);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(fs * 8.0F, 0.0F))) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void ProjectWorkflow::draw_stems_modal() {
+    if (open_stems_popup_) {
+        ImGui::OpenPopup("Export stems");
+        open_stems_popup_ = false;
+    }
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
+    if (!ImGui::BeginPopupModal("Export stems", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    ImGui::TextWrapped("One file per track, taken after its fader and pan (before the master "
+                       "effects), all the same length and lined up with the timeline. Mute and "
+                       "solo are ignored.");
+    ImGui::Checkbox("Group tracks (each contains the tracks routed into it)", &stem_options_.include_groups);
+    ImGui::Checkbox("Aux returns (the effect part of the sends)", &stem_options_.include_aux);
+    ImGui::Checkbox("Master mix (after the master effects)", &stem_options_.include_master);
+
+    static constexpr std::array<std::uint32_t, 4> kRates{44100, 48000, 88200, 96000};
+    int rate_idx = 1;
+    for (std::size_t i = 0; i < kRates.size(); ++i) {
+        if (kRates[i] == stem_options_.sample_rate) {
+            rate_idx = static_cast<int>(i);
+        }
+    }
+    static constexpr std::array<const char*, 4> kRateNames{"44100 Hz", "48000 Hz", "88200 Hz", "96000 Hz"};
+    ImGui::Combo("Sample rate", &rate_idx, kRateNames.data(), static_cast<int>(kRateNames.size()));
+    stem_options_.sample_rate = kRates[static_cast<std::size_t>(rate_idx)];
+
+    const auto current_info = core::audio_export_info(stem_options_.format);
+    if (ImGui::BeginCombo("Format", current_info.label)) {
+        for (const auto& info : core::audio_export_formats()) {
+            const bool available = core::audio_export_available(info.format);
+            ImGui::BeginDisabled(!available);
+            const std::string label = std::string(info.label) + (available ? "" : "  (encoder not available)");
+            if (ImGui::Selectable(label.c_str(), info.format == stem_options_.format)) {
+                stem_options_.format = info.format;
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::Spacing();
+    const float fs = ImGui::GetFontSize();
+    if (ImGui::Button("Choose folder...", ImVec2(fs * 10.0F, 0.0F))) {
+        ImGui::CloseCurrentPopup();
+        const std::string start = dialog_start_dir(true);
+        SDL_ShowOpenFolderDialog(&ProjectWorkflow::on_stems_chosen, this, d_.window,
+                                 start.empty() ? nullptr : start.c_str(), false);
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(fs * 8.0F, 0.0F))) {

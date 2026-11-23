@@ -3,6 +3,7 @@
 #include "audio/audio_graph.hpp"
 #include "audio/engine_command.hpp"
 #include "audio/graveyard.hpp"
+#include "audio/master_analysis.hpp"
 #include "audio/telemetry.hpp"
 #include "audio/transport.hpp"
 #include "core/project_model.hpp"
@@ -166,6 +167,30 @@ public:
     /// RT: handles one raw MIDI message for the live MIDI target track (JACK / ALSA backends).
     void handle_midi_message_rt(const std::uint8_t* data, std::size_t size) noexcept;
 
+    // ---- M25 MIDI learn ---------------------------------------------------------------------
+    /// A hardware control change that is bound to a parameter (or being learned) is NOT sent to the
+    /// instrument: it is queued here for the main thread (`MidiLearn::pump`).
+    struct MidiCcEvent {
+        std::uint8_t channel = 0;
+        std::uint8_t cc = 0;
+        std::uint8_t value = 0;
+    };
+    /// Main thread: which controllers are bound. Bit `ch` (0..15) of entry `cc` = bound on that
+    /// channel, bit 16 = bound on any channel.
+    void set_midi_cc_map(const std::array<std::uint32_t, 128>& bits) noexcept {
+        for (std::size_t i = 0; i < bits.size(); ++i) {
+            midi_cc_map_[i].store(bits[i], std::memory_order_relaxed);
+        }
+    }
+    /// Main thread: while true every control change is consumed (the next one gets bound).
+    void set_midi_learning(bool learning) noexcept { midi_learning_.store(learning, std::memory_order_release); }
+    /// Main thread: next queued control change; false when none.
+    [[nodiscard]] bool pop_midi_cc(MidiCcEvent& out) noexcept { return midi_cc_queue_.try_pop(out); }
+    /// Translates one raw MIDI message (note on/off, controller, pitch bend) into an engine command
+    /// for `target_track` (RT-safe, no allocation). False for messages that are ignored.
+    static bool midi_message_to_command(const std::uint8_t* data, std::size_t size,
+                                        std::uint32_t target_track, EngineCommand& out) noexcept;
+
     /// UI: recent peak (linear, decaying) of engine input `index` (0-based), for meters.
     [[nodiscard]] float input_peak(std::size_t index) const noexcept {
         return index < kMaxInputs ? input_peaks_[index].load(std::memory_order_relaxed) : 0.0F;
@@ -183,6 +208,16 @@ public:
 
     [[nodiscard]] Graveyard& graveyard() noexcept { return graveyard_; }
     [[nodiscard]] const EngineTelemetry& telemetry() const noexcept { return telemetry_; }
+    /// M24: loudness (LUFS, true peak, range) and spectrum of the Master output. Call
+    /// `master_analysis().pump()` on the main thread before reading it.
+    [[nodiscard]] MasterAnalysis& master_analysis() noexcept { return master_analysis_; }
+    /// Main thread: follows the engine's sample rate and drains the analysis ring.
+    void pump_master_analysis() {
+        if (master_analysis_.loudness().sample_rate() != transport_.sample_rate()) {
+            master_analysis_.set_sample_rate(transport_.sample_rate());
+        }
+        master_analysis_.pump();
+    }
 
     void set_active_midi_track_id(std::uint32_t track_id) noexcept {
         active_midi_track_id_.store(track_id, std::memory_order_release);
@@ -223,6 +258,30 @@ public:
 
     /// Non-RT (M17): stops recording and returns one take per target (empty if nothing captured).
     std::vector<RecordedTake> stop_recording();
+
+    // ---- MIDI recording (M22) -------------------------------------------------------------------
+    /// One note on / off played live on the target Instrument track.
+    struct MidiCaptureEvent {
+        double beat = 0.0;     ///< absolute beat (take start + elapsed play time), block granularity
+        float velocity = 0.0F; ///< 0..1
+        std::uint8_t key = 0;
+        bool on = true;
+    };
+    struct RecordedMidi {
+        std::uint32_t track_id = 0;
+        double start_beat = 0.0;
+        double end_beat = 0.0;
+        std::vector<MidiCaptureEvent> events;
+        std::uint64_t dropped_events = 0;
+    };
+    /// Non-RT: starts capturing the notes played on `track_id` (the engine's live MIDI target).
+    /// Events are stored once the transport runs (after the count-in).
+    bool begin_midi_capture(std::uint32_t track_id);
+    /// Non-RT: stops the capture and returns what was played (empty events = nothing played).
+    std::optional<RecordedMidi> stop_midi_capture();
+    [[nodiscard]] bool is_capturing_midi() const noexcept {
+        return midi_capture_active_.load(std::memory_order_acquire);
+    }
 
     /// Legacy single-track API (M8): records inputs 1+2 (stereo) into `target_track_id`.
     bool begin_recording_capture(std::uint32_t target_track_id, double start_beat);
@@ -279,6 +338,10 @@ private:
     AudioGraph graph_;
     Graveyard graveyard_;
     EngineTelemetry telemetry_;
+    std::array<std::atomic<std::uint32_t>, 128> midi_cc_map_{};
+    std::atomic<bool> midi_learning_{false};
+    core::SpscQueue<MidiCcEvent, 1024> midi_cc_queue_;
+    MasterAnalysis master_analysis_;
     core::SpscQueue<EngineCommand, kCommandQueueCapacity> command_queue_;
     std::atomic<std::uint32_t> active_midi_track_id_{1};
 
@@ -294,6 +357,17 @@ private:
         std::array<float, kMaxInputs> ch{};
     };
     std::unique_ptr<core::SpscQueue<InputFrame, kCaptureQueueCapacity>> capture_queue_;
+    // M22 MIDI capture (RT producer: command / MIDI input path, consumer: UI thread)
+    std::unique_ptr<core::SpscQueue<MidiCaptureEvent, 4096>> midi_capture_queue_;
+    std::atomic<bool> midi_capture_active_{false};
+    std::atomic<std::uint32_t> midi_capture_track_{0};
+    std::atomic<std::uint64_t> midi_capture_dropped_{0};
+    /// Beats elapsed since the capture started: advances per processed block while the transport
+    /// plays (not during the count-in), so a take is linear even when the loop wraps or Stop rewinds.
+    std::atomic<double> midi_capture_elapsed_{0.0};
+    double midi_capture_start_beat_ = 0.0;
+    void midi_capture_rt(const EngineCommand& cmd) noexcept;
+    void midi_capture_advance_rt(std::uint32_t nframes, bool playing_at_block_start) noexcept;
     std::atomic<bool> capture_active_{false};
     std::atomic<bool> capture_started_{false};   ///< first frame captured (after count-in)
     std::atomic<double> capture_first_beat_{0.0}; ///< transport beat of the first frame

@@ -3,6 +3,7 @@
 #include "core/paths.hpp"
 #include "core/wav_io.hpp"
 #include "ui/theme.hpp"
+#include "ui/widgets.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,7 +35,7 @@ TransportBar::TransportBar(audio::AudioEngine& engine, core::CommandBus& command
 }
 
 void TransportBar::toggle_record() {
-    if (engine_.is_capturing_audio()) {
+    if ((engine_.is_capturing_audio() || engine_.is_capturing_midi())) {
         stop_and_commit();
         return;
     }
@@ -58,12 +59,12 @@ void TransportBar::draw_toolbar() {
     ImGui::SameLine();
     if (ImGui::Button("Stop", ImVec2(ImGui::GetFrameHeight() * 2.4F, 0.0F))) {
         engine_.submit_command(audio::EngineCommand::make_stop());
-        if (engine_.is_capturing_audio()) {
+        if ((engine_.is_capturing_audio() || engine_.is_capturing_midi())) {
             stop_and_commit();
         }
     }
     ImGui::SameLine();
-    const bool capturing = engine_.is_capturing_audio();
+    const bool capturing = (engine_.is_capturing_audio() || engine_.is_capturing_midi());
     const bool counting = engine_.is_counting_in();
     if (toggle_button(counting ? "1..2.." : "Rec", recording || capturing,
                       IM_COL32(170, 40, 40, 255))) {
@@ -100,10 +101,16 @@ void TransportBar::draw_toolbar() {
     auto bpm = static_cast<float>(bus_.model().transport.bpm);
     if (ImGui::DragFloat("BPM", &bpm, 0.1F, 20.0F, 999.0F, "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
         bus_.set_transport_bpm(static_cast<double>(bpm), true);
-        engine_.submit_command(audio::EngineCommand::make_bpm(bpm));
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         bus_.break_coalescing();
+    }
+    {
+        const auto hooks = widgets::number_hooks("%.1f BPM");
+        if (widgets::value_context_menu("##bpm_ctx", &bpm, 20.0F, 999.0F, 120.0F, &hooks)) {
+            bus_.break_coalescing();
+            bus_.set_transport_bpm(static_cast<double>(bpm), false);
+        }
     }
 
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.5F);
@@ -136,6 +143,25 @@ void TransportBar::draw_toolbar() {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Loop %.2f - %.2f beats (Ctrl+L). Drag on the Timeline loop strip to set it.",
                           loop.loop_start_beats, loop.loop_end_beats);
+    }
+
+    if (automation_ != nullptr) {
+        ImGui::SameLine();
+        const auto mode = automation_->mode();
+        const char* label = mode == audio::AutomationRecordMode::Write   ? "Auto: Write"
+                            : mode == audio::AutomationRecordMode::Touch ? "Auto: Touch"
+                                                                         : "Auto";
+        if (toggle_button(label, mode != audio::AutomationRecordMode::Off,
+                          mode == audio::AutomationRecordMode::Write ? IM_COL32(190, 45, 45, 255) : IM_COL32(200, 130, 40, 255))) {
+            automation_->set_mode(mode == audio::AutomationRecordMode::Off     ? audio::AutomationRecordMode::Write
+                                  : mode == audio::AutomationRecordMode::Write ? audio::AutomationRecordMode::Touch
+                                                                               : audio::AutomationRecordMode::Off);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Automation recording while playing: Off -> Write (keeps writing until "
+                              "Stop) -> Touch (writes only while you move a control).\nMove a fader, "
+                              "pan, send or plugin knob during playback to record it.");
+        }
     }
 
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 3.0F);

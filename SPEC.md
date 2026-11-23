@@ -122,9 +122,9 @@ Mandatory communication patterns:
 | ID | Rule |
 |----|------|
 | `RO-1` | Every Source Track (Audio or Instrument) has a unique `track_id` and exactly one Channel Strip in the Mixer, sharing name, colour, order, insert chain, pan, fader, mute/solo and meter |
-| `RO-2` | Aux Tracks receive signal **only** via Sends |
-| `RO-3` | The graph MUST reject feedback cycles between Aux Tracks (in v0.1 Aux Tracks cannot send to other Aux Tracks) |
-| `RO-4` | No manual mixer-channel assignment exists |
+| `RO-2` | Aux Tracks receive signal **only** via Sends; Group Tracks (M24, D-016) receive signal **only** via output assignment |
+| `RO-3` | The graph MUST reject feedback cycles: output, send and sidechain edges together form an acyclic graph (Aux Tracks cannot send to other Aux Tracks) |
+| `RO-4` | No manual mixer-channel assignment exists: a Track cannot be bound to a different strip. Choosing where a strip's *output* goes (Master or a Group) is allowed (M24) |
 
 ### 4.3 Mutation invariant
 
@@ -214,19 +214,25 @@ baccan-studio/
 | `TR-1` | **Instrument Track** | MIDI clips/input → 1 Instrument slot (CLAP/VST3/built-in) → N serial FX Inserts → Fader/Pan → Master + Sends |
 | `TR-2` | **Audio Track** | Audio clips / interface input → N serial FX Inserts → Fader/Pan → Master + Sends |
 | `TR-3` | **Aux / Return Track** | Sum of incoming Sends → N FX Inserts → Fader/Pan → Master |
-| `TR-4` | **Master Bus** | Post-fader sum of Source and Aux tracks → Master Inserts → hardware output |
+| `TR-4` | **Master Bus** | Post-fader sum of Source, Group and Aux tracks → Master Inserts → hardware output |
+| `TR-5` | **Group Track** (M24) | Sum of the tracks whose output is assigned to it → N FX Inserts → Fader/Pan → its own output (Master or another Group) + Sends. No clips, no instrument |
 
 ### 6.2 Sends
 
-`SN-1` — Any Source Track MAY send to any Aux Track.
+`SN-1` — Any Source or Group Track MAY send to any Aux Track.
 `SN-2` — Each Send has `enabled`, `gain_db`, `pre_fader`.
 `SN-3` — Pre-fader taps after inserts and before Fader/Pan; post-fader taps after Fader/Pan.
+`SN-4` — (M24) **Sidechain:** an FX insert MAY be keyed from a Source Track: the key is that track's signal after its inserts and before its Fader/Pan (so the key keeps working while the track is muted or faded down). The key's track is processed before every strip it keys, so Source tracks run in dependency waves; keying loops are rejected (RO-3).
 
 ### 6.3 Graph execution (3 stages)
 
 | ID | Stage | Behaviour |
 |----|-------|-----------|
 | `GR-1` | 1 — Sources | All Source Tracks processed; mutually independent, ready for multi-core execution |
+| `GR-1b` | 1b — Groups (M24) | Group Tracks run in dependency order (a Group after every strip feeding it); a strip's output is accumulated sequentially into its destination, so multi-core stays bit-identical. A muted strip or Group silences everything below it; solo keeps soloed strips, their descendants and the Groups above them |
+| `GR-1c` | PDC (M24) | Plugin delay compensation: every device reports `latency_samples()`. At each summing node (Group, Aux, Master) the inputs that arrive earlier than the slowest one are delayed by the difference, so all parallel paths stay aligned; the mix reaches the output `total_latency` samples late. Delay lines are preallocated off the audio thread and kept across plan recompiles. Offline export drops the first `total_latency` frames so files line up with the timeline. Not compensated: sidechain keys, live input monitoring |
+| `GR-1d` | Freeze / stems (M24) | A frozen Source track plays audio rendered after its instrument and inserts and before its fader, and bypasses them; its clips and devices are locked. Bounce renders the same signal into a clip on a new Audio track. Stems are each strip's post-fader signal (master inserts excluded), aligned to the timeline |
+| `GR-3b` | Master analysis (M24) | The audio thread only copies each Master output block into a wait-free ring; K-weighted loudness (BS.1770-4 / EBU R 128: momentary, short-term, gated integrated, LRA, sample and 4x true peak) and the 64-band spectrum are computed on the main thread. Never blocks the audio thread |
 | `GR-2` | 2 — Aux | Each Aux accumulates Send-weighted buffers, runs its inserts in parallel, applies Fader/Pan |
 | `GR-3` | 3 — Master | Sums post-fader outputs of Sources and Aux, runs Master inserts, writes to output buffers |
 
@@ -239,7 +245,8 @@ baccan-studio/
 
 ### 6.5 Transport
 
-`TP-1` — Atomic play/stop state, BPM, time signature, position in samples and beats, loop region.
+`TP-1` — Atomic play/stop state, sample position, loop region. Tempo and time signature live in the **tempo map** (`TP-2`).
+`TP-2` — (M25, D-017) A tempo map of tempo points (optional linear ramps) and time-signature changes on bar boundaries. Beats are quarter notes; a bar is `num * 4 / den` beats. The audio thread converts beats, seconds and samples with the map of the active execution plan; the main thread with its own copy. `TransportModel::bpm` and `time_sig_*` are the values at beat 0. Audio clips play in real time: their source position follows the timeline's seconds, not its beats.
 
 ---
 

@@ -104,3 +104,23 @@ cp build/libyabridge-vst3.so build/yabridge-host.exe build/yabridge-host.exe.so 
 ```
 
 The optional installer step (ROADMAP M20, D-011) automates this. Re-check after `yabridgectl` updates, which may restore the old files.
+
+## MIDI performance data and plugin state (M22)
+
+- Pitch bend and controllers (mod wheel, sustain pedal, …) played on a MIDI keyboard reach the
+  instrument as `NoteEventType::PitchBend` / `ControlChange` events. The built-in synth implements
+  pitch bend (±2 semitones), mod wheel (vibrato) and sustain; **CLAP** plugins get them as
+  `CLAP_EVENT_MIDI`. **VST3** plugins receive them through the controller's `IMidiMapping` (VST3 has no MIDI
+  controller events): at load time the host asks for the parameter assigned to each of the 130
+  controllers (CC 0–127, aftertouch, pitch bend), keeps only answers that name a real parameter of
+  that plugin and that no other controller shares, and during playback turns controller events into
+  parameter changes (pitch bend `[-1, 1]` → `[0, 1]`). Plugins without a (usable) mapping receive
+  notes only; events are never turned into note-offs. Hidden parameters (`kIsHidden`) are not shown
+  in the parameter list but stay valid mapping targets. Verified with reFX Nexus through yabridge
+  (all 130 controllers mapped); not auditioned by ear. One mapping per plugin: MPE / per-channel
+  mappings are not used.
+- Plugin state (project save, user presets) is captured through a 16 MiB buffer on the UI thread;
+  states of sample-based synths can exceed the previous 64 KB limit.
+- User presets are described in [USER_GUIDE.md](USER_GUIDE.md#3-making-music): third-party plugins
+  store their opaque state (not undoable, like any change made in the plugin's own editor), built-in
+  devices store their parameters (loading is one undo step).

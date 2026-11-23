@@ -112,3 +112,37 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
   - Audio is extracted on open to a content-addressed cache, never into the user's folders. Recordings of a container project are written to a per-project working directory and embedded at save time, so takes are never stored twice. Autosave stays light: it writes the text form that references the working/cache files.
   - FFmpeg is a required dependency of the audio layer (decode everything, encode FLAC / Ogg / Opus / MP3 / AAC where the linked FFmpeg has the encoder); `-DBACCAN_WITH_FFMPEG=OFF` gives a minimal build with only the built-in decoders.
 - **Consequences:** projects are no longer plain text in git (`unzip -p song.baccan project.json` still extracts the JSON; MCP/CLI keep working on the live model). Third-party sample libraries (Kontakt, …) are outside the project and cannot be embedded.
+
+## D-015 — Glide notes are per-note tuning events (M23)
+
+- **Context:** the user wants notes that slide in pitch, drawn in the Piano Roll, without recording pitch-bend events or an automation clip.
+- **Decision:** `MidiNote` gets `bend_start` / `bend_end` (semitones, ±48): a straight line in semitones between them over the note. Split, left-trim and merge recompute the ends so the curve is preserved. Playback compiles the curve into `NoteEventType::NoteTuning` events (`key` = the note, `velocity` = semitones) at most 1/32 beat apart and at most ~0.2 semitone per step; the instrument smooths them (built-in synth: one-pole 4 ms per voice, first event applies instantly). Hosted plugins: CLAP `CLAP_NOTE_EXPRESSION_TUNING` with `note_id = -1` + key; VST3 is not supported yet (needs note ids and `INoteExpressionController`).
+- **Why not pitch bend:** it is channel-wide, so one gliding note would detune a whole chord; per-note tuning keeps polyphony correct.
+- **Consequences:** `NoteEventType` gained a value (every `switch` over it, including the submodules, needs a case); a glide has no hold segment yet; a plugin without tuning support plays the note flat.
+
+## D-016 — Group tracks, output routing and the mixing graph (M24)
+
+- **Status:** Accepted (2026-11-23)
+- **Context:** M24 adds group (bus) tracks, sidechain keying and delay compensation. SPEC RO-2 / RO-4 and AGENTS invariant 4 describe a fixed Source → Aux → Master topology. Relaxing them silently would let code drift away from the documented invariants.
+- **Decision:**
+  - Aux is unchanged: it receives **only** through sends and always outputs to the Master.
+  - A new **Group** kind receives **only** through output assignment (`output_track_id` of Source / Group tracks) and has inserts, fader, pan, sends and an output of its own. Groups have no clips and no instrument. The 1:1 strip-per-track rule (RO-1) is unchanged; "no manual mixer-channel assignment" (RO-4) now means a track cannot be bound to a *different* strip, while choosing where a strip's *output* goes is allowed.
+  - RO-3 generalises: **output, send and sidechain edges together must form an acyclic graph.** Setting an edge that closes a cycle is rejected by the CommandBus.
+  - The plan is compiled into topological waves: Sources (parallel, ordered by sidechain dependencies) → Groups by depth → Aux → Master. Accumulation into a destination always happens sequentially in plan order, so single-core and multi-core runs stay bit-identical.
+- **Sidechain (stage 2):** the key is the key track's signal after its own inserts and before its fader, so muting the key track or pulling its fader down does not change the ducking. Only Source tracks can be keys (they are processed first); Source tracks are therefore scheduled in dependency waves and their buffers are cleared at the end of the block, after Groups, Aux and Master have read them.
+- **Plugin delay compensation (stage 3):** latency is a property of devices (`AudioDevice::latency_samples()`, cached, RT-safe; CLAP latency extension and VST3 `getLatencySamples` are re-read on the main thread when the plugin announces a change, which recompiles the plan). Compensation is applied per routing edge with persistent delay lines keyed by (source, destination, kind), so unrelated edits never flush them. The whole mix is `total_latency` late at the Master; export compensates by rendering and discarding that many frames. Sidechain keys and live input monitoring are not compensated (documented limits).
+- **Consequences:** old builds ignore `output_track_id` and would flatten the routing to the Master; the JSON key is written only when non-zero so ordinary projects stay readable by older builds.
+
+## D-017 — Tempo map, signature changes and the beat convention (M25)
+
+- **Status:** Accepted (2026-11-23)
+- **Context:** the project had one `bpm` and one displayed signature; `beats_to_samples` and ~15 other call sites assumed a constant tempo.
+- **Decision:**
+  - **Beats are quarter notes.** A bar is `num * 4 / den` beats long (6/8 = 3 beats, 7/8 = 3.5). Before M25 the ruler counted `num` beats per bar whatever the denominator; nothing stored `den != 4`, so the change is free for existing projects. The standard MIDI file stores tempo per quarter note too.
+  - **`core::TempoMap`** is an immutable value: tempo points (`beat`, `bpm`, optional *ramp* = linear change of the tempo with the beat up to the next point) and signature points (on bar starts), with exact beat <-> seconds <-> samples conversion (ramps integrated analytically). `TransportModel::bpm` / `time_sig_*` stay the values at beat 0, so projects without extra points are byte-identical in meaning and file.
+  - **Publication:** the map travels in the `GraphPlan` like every other RT-visible structure. The audio thread converts with the active plan's map; the main thread (UI, offline setup) with the engine-side copy made in `sync_from_project`. `Transport::set_bpm` / `EngineCommand::make_bpm` no longer set a second, independent tempo.
+  - **One tempo mechanism:** the "tempo" automation target of stage 3 edits the map's points and ramps; there is no separate tempo lane model.
+  - **Audio clips play in real time.** Source position (seconds) = `(T(b) - T(clip start)) * rate + source_offset_beats * 60 / base_bpm`, `base_bpm` = tempo at beat 0 (same as before for a constant tempo). Split, left trim and the merge test convert beat distances to "base beats" through the same map (`TempoMap::base_beats_between`), so pieces of a clip cut across a tempo change still play seamlessly and merge back.
+  - **BPM field** edits the tempo at beat 0; points further along are edited in the tempo lane.
+- **Consequences / limits:** audio clips that were time-stretched to the old tempo at import (FLP import, `playback_rate != 1`) and AI audio-to-MIDI keep assuming a constant tempo. VST3 / CLAP receive the tempo at the start of each block.
+

@@ -7,6 +7,79 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+## [0.4.0-alpha.6] - 2026-11-23
+
+### Added (M25 — musical structure)
+
+- **MIDI learn:** right-click a plugin knob, mixer fader, pan knob or send level, choose *MIDI learn* and move a hardware control; it is bound (saved in the project, undoable) and moves the parameter from then on, instead of reaching the instrument. *Forget MIDI mapping* unbinds. MCP `midi_learn_set` / `midi_learn_start` / `midi_learn_remove` / `midi_inject_cc`, resource `baccan://midi/mappings`, CLI `midi-learn`. Absolute controllers only (no relative encoders, no pick-up).
+- **CC and pitch-bend lanes in MIDI clips:** the Piano Roll's bottom lane switches between note velocity, pitch bend, mod wheel, volume, pan, expression, sustain or any CC; draw and edit curves with the mouse. The curves play to every instrument (the built-in synth uses mod wheel, sustain and bend; CLAP / VST3 plugins get MIDI), are restored to rest when playback stops, survive split / trim / merge, and travel in MIDI files (dense controller streams are thinned on import). MCP `midi_set_controller`, CLI `controller`. Aftertouch is not included.
+- **Automation editor and recording:** *Target…* in the automation lane header lists every automatable parameter (volume, pan, **send levels**, every instrument and effect knob) instead of cycling through three; remove lanes from the same menu. The *Auto* button in the transport bar records fader, pan, send and plugin-knob moves while playing (*Write* until Stop, *Touch* while you hold a control), as one undo step, with the lane suspended while it is being written. MCP `automation_record_mode`; `automation_set_lane` accepts `send_gain`; tools such as `mixer_set_strip` and `plugin_set_param` are recorded too.
+- **MIDI file import / export:** *File ▸ Import MIDI File…* / *Export MIDI File…* for Standard MIDI Files (format 0 and 1): notes, tempo changes and time signatures; MCP `midi_import` / `midi_export`, CLI `midi-import` / `midi-export`. The reader never reads past the data (fuzzed). Controllers, pitch bend and glide are not part of it yet (stage 4 adds controllers and bend).
+- **Tempo map and time-signature changes:** a tempo strip at the top of the Timeline ruler (double-click to add, drag, right-click for value / ramp / time signature), the engine, the metronome, recording and export all follow it; linear tempo ramps; bars follow signature changes (3/4, 6/8, 7/8, …). Audio clips play at their natural speed across tempo changes (split / trim / merge keep working across a change). Files without changes are unchanged. MCP `tempo_set_point` / `tempo_delete_point` / `tempo_move_point` / `signature_set` / `signature_delete`, CLI `tempo`. See D-017.
+
+### Changed
+
+- A beat is a quarter note and a bar is `numerator * 4 / denominator` beats (the ruler used to count `numerator` beats whatever the denominator); no stored project is affected. The transport bar's BPM field edits the tempo at beat 0.
+
+## [0.4.0-alpha.5] - 2026-11-23
+
+### Added (M24 — mixing depth)
+
+- **Loudness and spectrum:** a *Loudness* panel (tab next to the Mixer) with momentary, short-term and gated integrated LUFS (ITU-R BS.1770-4 / EBU R 128), loudness range, sample and true peak (4x oversampled), a history graph and a 64-band spectrum of the Master output. The audio thread only copies blocks into a wait-free ring. Checked against EBU Tech 3341 / 3342 style signals and the published K-weighting coefficients. MCP resource `baccan://master/loudness`, tool `loudness_reset`.
+
+- **Freeze, bounce and stems:** *Freeze track* (track menu) renders the track after its instrument and effects and plays the audio instead, bypassing them to save CPU; clips and devices are locked until *Unfreeze track*; a frozen mix is identical to the live one. *Bounce to new audio track* renders into an editable clip on a new track and mutes the original. *File ▸ Export Stems…* writes one aligned file per Source / Group / Aux track plus the master mix. MCP `track_freeze` / `track_unfreeze` / `track_bounce` / `export_stems`, CLI `track freeze|unfreeze|bounce`, `export-stems`.
+
+- **Plugin delay compensation:** plugins report their latency (CLAP latency extension, VST3 `getLatencySamples`; re-read when the plugin announces a change) and the engine delays every shorter parallel path (tracks, Groups, sends, Aux returns) so everything stays in time. The Master strip shows the resulting *PDC* delay (`engine.pdc_latency_samples` in `baccan://project/summary`); exports are aligned to the timeline. Not compensated: sidechain keys and live input monitoring.
+
+- **Sidechain:** an effect insert can be keyed from another Source track (*Key:* in the Device Rack header; MCP `plugin_set_sidechain`, CLI `sidechain`). The Baccan Bus Compressor listens to the key; CLAP plugins with a second non-main input port and VST3 plugins with an auxiliary input bus receive it too (VST3 not verified with a real plugin). The key is the track's signal before its fader; Source tracks are processed in dependency waves (still parallel inside a wave, bit-identical); keying loops are rejected. Not available for out-of-process (sandboxed) hosting or extensions yet.
+
+- **Group (bus) tracks and output routing:** *+ Group* in the Timeline; every Source or Group strip can send its output to the Master or to a Group (*Out:* on the mixer strip, *Output ▸* and *Group into new bus* in the track menu). Groups have inserts, fader, pan, mute/solo and sends of their own, can nest, and run in dependency order; muting a Group silences everything routed through it, soloing one plays all its tracks. Deleting a Group reroutes its tracks in the same undo step. MCP `track_create kind=group`, `track_set_output`, `track_group`, CLI `track output` / `track group`. See D-016.
+
+## [0.4.0-alpha.4] - 2026-11-23
+
+### Added (M23 — expressive editing)
+
+- **Glide notes:** slant a note in the Piano Roll (*Glide* button / `Ctrl+G`, drag the left or right half; double-click flattens) and its pitch slides in a straight line, without recording pitch-bend events or automation. Each note is tuned on its own, so chords stay in tune. Played by the built-in synth and CLAP instruments with note-expression tuning; saved in the project, kept by split / trim / merge, identical in export. MCP `midi_set_glide`, CLI `glide`.
+- **Reset / Type value:** right-click any knob, mixer fader, pan, send, BPM or clip gain/fade slider for *Reset to default* and *Type value…* ("1.2 kHz", "-6 dB", "30% L", enum names); plugins parse the text themselves (VST3 / CLAP), built-in devices through an inverse search of their display. Each is its own undo step.
+- **Merge clips:** `Ctrl+J` and *Merge all clips* in the track menu. MIDI clips become one (a note cut by a split is healed); audio clips that continue each other are rejoined seamlessly. MCP `clip_merge` / `track_merge_clips`, CLI `clip merge|merge-all`.
+
+### Changed
+
+- The `baccan.synth` CLAP plugin now also receives pitch bend, mod wheel and sustain from the host (it ignored them before).
+
+### Known limits
+
+- Glide is not played by VST3 plugins yet, and CLAP plugins need note-expression tuning support. Merging audio clips from different sources is refused (no bounce yet).
+
+## [0.4.0-alpha.3] - 2026-11-22
+
+Note: the tags `v0.4.0-alpha.1` and `v0.4.0-alpha.2` reference an older `baccan-drums` submodule commit and do not build from a clean clone (the fix is in this release): use `v0.4.0-alpha.3` or later.
+
+### Added
+
+- **VST3 controllers:** pitch bend, mod wheel, sustain and the other MIDI controllers reach VST3 plugins (including Windows plugins through yabridge, e.g. reFX Nexus) through `IMidiMapping`; untrusted mappings (ids that are not parameters, shared ids) are ignored.
+
+### Changed
+
+- VST3 parameters flagged hidden are no longer listed (they stay valid MIDI mapping targets).
+
+## [0.4.0-alpha.2] - 2026-11-20
+
+### Added (M22 — everyday editing)
+
+- **Clip editing:** split (`Ctrl+B`, clip menu), copy / cut / paste / duplicate (`Ctrl+C/X/V/D`), rename, trim from the left edge, audio clip **gain and fades** (handles on the clip, sliders in its menu; applied identically in playback and export). Right-click on a clip now opens a menu instead of deleting it. MIDI notes crossing a split are cut on the left and continue in the right clip.
+- **Tracks:** move up / down, duplicate (instrument, effects with state, clips, automation, sends), colour. The leftover "+ Audio Clip" demo-tone button is gone.
+- **Piano Roll:** *Quantize* (button, `Ctrl+U`; `Shift`+click = half way) on the selected notes or all notes.
+- **MIDI performance input:** pitch bend (±2 semitones), mod wheel (vibrato) and sustain pedal in the built-in synth; CLAP plugins receive them as MIDI events (VST3 notes only, documented).
+- **MIDI recording:** arm an Instrument track and press Rec: the played notes become a MIDI clip (count-in and punch aware, one undo step).
+- **User presets for every plugin** (built-in and third-party; plugin state included) in the Presets… menu, shared between projects (`~/.local/share/baccan-studio/presets`).
+- **MCP / CLI for all of it:** `clip_split`, `clip_duplicate`, `clip_paste`, `clip_rename`, `clip_trim_start`, `clip_set_audio_params`, `midi_quantize`, `track_move`, `track_duplicate`, `track_set_color`, `plugin_list_presets`, `plugin_save_preset`, `plugin_delete_preset`; `baccan_ctl.py clip|track|quantize|preset`.
+
+### Fixed
+
+- Plugin state capture used a fixed 64 KB buffer, so a larger state (sample-based synths) would have been dropped when saving; the buffer is now 16 MiB, reused per thread. Not reproduced with reFX Nexus, whose state is only ~1.7 KB.
+- `create_midi_clip` with explicit note ids no longer lets later notes reuse them.
+
 ## [0.4.0-alpha.1] - 2026-11-20
 
 ### Added (M21 — containers & codecs)

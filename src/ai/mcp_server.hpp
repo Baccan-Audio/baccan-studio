@@ -1,6 +1,8 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/automation_recorder.hpp"
+#include "audio/midi_learn.hpp"
 #include "audio/recording_session.hpp"
 #include "core/command_bus.hpp"
 
@@ -86,6 +88,10 @@ public:
     /// (it must not stop the MCP server synchronously), returning false with an error message.
     /// M17: recording session shared with the transport bar and where takes are written
     /// (defaults: an internal session and `<config>/recordings`).
+    /// M25: lets `automation_record_mode` switch automation recording (the app owns the recorder).
+    void set_automation_recorder(audio::AutomationRecorder* recorder) { automation_recorder_ = recorder; }
+    /// M25: lets the `midi_learn_*` / `midi_inject_cc` tools drive MIDI learn (the app owns it).
+    void set_midi_learn(audio::MidiLearn* learn) { midi_learn_ = learn; }
     void set_recording_context(audio::RecordingSession* session,
                                std::function<std::filesystem::path()> recordings_dir) {
         recording_session_ = session;
@@ -134,6 +140,8 @@ private:
     audio::RecordingSession own_recording_session_;
     audio::RecordingSession* recording_session_ = &own_recording_session_;
     std::function<std::filesystem::path()> recordings_dir_;
+    audio::AutomationRecorder* automation_recorder_ = nullptr;
+    audio::MidiLearn* midi_learn_ = nullptr;
     SettingsGetter settings_getter_;
     SettingsSetter settings_setter_;
 

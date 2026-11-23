@@ -1,9 +1,13 @@
 #include "ai/mcp_server.hpp"
+#include "audio/device_presets.hpp"
+#include "core/user_presets.hpp"
 
 #include "ai/ai_dsp_worker_pool.hpp"
 #include "audio/channel_strip.hpp"
 #include "audio/engine_command.hpp"
+#include "audio/track_render.hpp"
 #include "core/flp_import.hpp"
+#include "core/midi_file.hpp"
 #include "core/paths.hpp"
 #include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -20,6 +24,8 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -107,6 +113,8 @@ const char* track_category_label(core::TrackCategory kind) noexcept {
         return "audio";
     case core::TrackCategory::Aux:
         return "aux";
+    case core::TrackCategory::Group:
+        return "group";
     }
     return "instrument";
 }
@@ -120,6 +128,9 @@ std::optional<core::TrackCategory> parse_track_category(std::string_view s) noex
     }
     if (s == "aux" || s == "Aux" || s == "return") {
         return core::TrackCategory::Aux;
+    }
+    if (s == "group" || s == "Group" || s == "bus") {
+        return core::TrackCategory::Group;
     }
     return std::nullopt;
 }
@@ -342,6 +353,21 @@ json build_resource_project_summary(
     return json{
         {"title", project.title},
         {"bpm", project.transport.bpm},
+        {"time_signature", {project.transport.time_sig_num, project.transport.time_sig_den}},
+        {"tempo_points", [&] {
+            json a = json::array();
+            for (const auto& tp : project.transport.tempo_points) {
+                a.push_back({{"beat", tp.beat}, {"bpm", tp.bpm}, {"ramp", tp.ramp}});
+            }
+            return a;
+        }()},
+        {"signature_points", [&] {
+            json a = json::array();
+            for (const auto& sp : project.transport.signature_points) {
+                a.push_back({{"beat", sp.beat}, {"num", sp.num}, {"den", sp.den}});
+            }
+            return a;
+        }()},
         {"time_sig_num", project.transport.time_sig_num},
         {"time_sig_den", project.transport.time_sig_den},
         {"loop_enabled", project.transport.loop_enabled},
@@ -369,6 +395,8 @@ json build_resource_project_summary(
             {"buffer_size", engine.telemetry().buffer_size.load()},
             {"cpu_load_percent", engine.telemetry().cpu_load_percent.load()},
             {"xruns", engine.telemetry().xrun_count.load()},
+            // M24 plugin delay compensation: latency of the whole mix at the Master output
+            {"pdc_latency_samples", engine.graph().total_latency_samples()},
         }},
     };
 }
@@ -392,6 +420,10 @@ std::optional<json> build_resource_track_detail(
                 {"start_beat", n.start_beat},
                 {"length_beats", n.length_beats},
             });
+            if (n.has_glide()) { // M23 glide: pitch slides from pitch+bend_start to pitch+bend_end
+                notes_arr.back()["bend_start"] = n.bend_start;
+                notes_arr.back()["bend_end"] = n.bend_end;
+            }
         }
         clips_arr.push_back({
             {"clip_id", clip.clip_id},
@@ -400,6 +432,18 @@ std::optional<json> build_resource_track_detail(
             {"start_beat", clip.start_beat},
             {"length_beats", clip.length_beats},
             {"notes", std::move(notes_arr)},
+            {"controllers", [&] {
+                json lanes = json::array();
+                for (const auto& lane : clip.controllers) {
+                    json pts = json::array();
+                    for (const auto& pt : lane.points) {
+                        pts.push_back({{"point_id", pt.point_id}, {"beat", pt.beat}, {"value", pt.value}});
+                    }
+                    lanes.push_back({{"kind", lane.kind == core::ControllerKind::PitchBend ? "pitch_bend" : "cc"},
+                                     {"number", lane.number}, {"points", std::move(pts)}});
+                }
+                return lanes;
+            }()},
             {"audio_path", clip.audio_path},
             {"source_offset_beats", clip.source_offset_beats},
             {"playback_rate", clip.playback_rate},
@@ -458,6 +502,8 @@ std::optional<json> build_resource_track_detail(
             target_str = "pan";
         } else if (lane.target_kind == core::AutomationTargetKind::DeviceParam) {
             target_str = "device_param";
+        } else if (lane.target_kind == core::AutomationTargetKind::SendGain) {
+            target_str = "send_gain";
         }
         auto_arr.push_back({
             {"lane_id", lane.lane_id},
@@ -526,6 +572,7 @@ json build_resource_plugins_catalog() {
         }
 
         plugins_arr.push_back({
+            {"supports_sidechain", proto != nullptr && proto->supports_sidechain()},
             {"plugin_id", d.id},
             {"name", d.name},
             {"vendor", d.vendor},
@@ -605,8 +652,25 @@ std::optional<json> build_resource_plugin_parameters(
         });
     }
 
+    // M24: sidechain key of this insert (0 = none)
+    std::uint32_t sidechain_key = 0;
+    if (slot_opt->slot_index >= 0 &&
+        slot_opt->slot_index < static_cast<int>(core::TrackModel::kMaxInserts)) {
+        const auto idx = static_cast<std::size_t>(slot_opt->slot_index);
+        const auto& model_slot = slot_opt->track_id == 0
+                                     ? project.master.inserts[idx]
+                                     : (project.find_track(slot_opt->track_id) != nullptr
+                                            ? project.find_track(slot_opt->track_id)->inserts[idx]
+                                            : std::optional<core::DeviceInstanceModel>{});
+        if (model_slot.has_value()) {
+            sidechain_key = model_slot->sidechain_track_id;
+        }
+    }
+
     return json{
         {"instance_id", instance_id},
+        {"supports_sidechain", dev.supports_sidechain()},
+        {"sidechain_track_id", sidechain_key},
         {"track_id", slot_opt->track_id},
         {"slot_index", slot_opt->slot_index},
         {"plugin_id", dev.id()},
@@ -656,6 +720,7 @@ json build_resource_mixer_routing(
         if (tm.kind == core::TrackCategory::Aux) {
             aux_arr.push_back(std::move(item));
         } else {
+            item["output_track_id"] = tm.output_track_id; // M24: 0 = Master, else a Group track
             sources_arr.push_back(std::move(item));
             for (std::size_t idx = 0; idx < tm.sends.size(); ++idx) {
                 const auto& sm = tm.sends[idx];
@@ -724,8 +789,196 @@ json build_resource_mixer_analysis(const core::ProjectModel& project,
     };
 }
 
-json build_tools_list() {
+/// Tool definition helper for the M22 editing tools.
+json edit_tool(const char* name, const char* description, json properties, json required) {
     return json{
+        {"name", name},
+        {"description", description},
+        {"inputSchema", {{"type", "object"}, {"required", std::move(required)}, {"properties", std::move(properties)}}},
+    };
+}
+
+/// M22: clip and track editing tools (each is one undoable CommandBus step).
+void append_edit_tools(json& tools) {
+    const json integer{{"type", "integer"}};
+    const json number{{"type", "number"}};
+    const json clip_ref{{"type", "object"}, {"properties", {{"track_id", integer}, {"clip_id", integer}}}};
+    tools.push_back(edit_tool("clip_split",
+        "Splits a clip at an absolute timeline beat; returns the id of the new right-hand clip. "
+        "MIDI notes crossing the cut continue in the right clip; audio keeps source continuity.",
+        {{"track_id", integer}, {"clip_id", integer}, {"at_beat", number}},
+        json::array({"track_id", "clip_id", "at_beat"})));
+    tools.push_back(edit_tool("clip_merge",
+        "Merges clips of one track into the leftmost one (it keeps its id; returns it). MIDI clips "
+        "always merge; audio clips only when they are seamless continuations (same source, touching - "
+        "e.g. after clip_split). One undo step.",
+        {{"track_id", integer}, {"clip_ids", {{"type", "array"}, {"items", integer}}}},
+        json::array({"track_id", "clip_ids"})));
+    tools.push_back(edit_tool("track_merge_clips",
+        "\"Merge all\": MIDI track -> one clip; audio track -> every seamless run joined. Returns "
+        "how many clips were merged away (0 = nothing to do). One undo step.",
+        {{"track_id", integer}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("clip_duplicate",
+        "Duplicates clips on their own tracks, right after the selection (or shifted by offset_beats).",
+        {{"clips", {{"type", "array"}, {"items", clip_ref}}}, {"offset_beats", number}},
+        json::array({"clips"})));
+    tools.push_back(edit_tool("clip_paste",
+        "Copies clips to a position: they keep their relative spacing, the earliest one at at_beat; "
+        "target_track_id (optional) puts them all on one track (MIDI -> instrument, audio -> audio).",
+        {{"clips", {{"type", "array"}, {"items", clip_ref}}}, {"at_beat", number}, {"target_track_id", integer}},
+        json::array({"clips", "at_beat"})));
+    tools.push_back(edit_tool("clip_rename", "Renames a clip.",
+        {{"track_id", integer}, {"clip_id", integer}, {"name", {{"type", "string"}}}},
+        json::array({"track_id", "clip_id", "name"})));
+    tools.push_back(edit_tool("clip_trim_start",
+        "Moves the left edge of a clip, keeping the right edge (audio keeps its alignment; MIDI notes "
+        "shift and are cut at the new start).",
+        {{"track_id", integer}, {"clip_id", integer}, {"new_start_beat", number}},
+        json::array({"track_id", "clip_id", "new_start_beat"})));
+    tools.push_back(edit_tool("clip_set_audio_params",
+        "Audio clip gain (dB, -60..+24) and linear fade-in / fade-out lengths in beats.",
+        {{"track_id", integer}, {"clip_id", integer}, {"gain_db", number}, {"fade_in_beats", number}, {"fade_out_beats", number}},
+        json::array({"track_id", "clip_id"})));
+    tools.push_back(edit_tool("midi_quantize",
+        "Quantizes MIDI note starts towards a grid (note_ids omitted = all notes); strength 0..1.",
+        {{"track_id", integer}, {"clip_id", integer}, {"grid_beats", number}, {"strength", number},
+         {"note_ids", {{"type", "array"}, {"items", integer}}}},
+        json::array({"track_id", "clip_id", "grid_beats"})));
+    tools.push_back(edit_tool("midi_set_controller",
+        "Draws a controller curve in a MIDI clip: kind cc (with `number`, e.g. 1 = mod wheel, 11 = "
+        "expression, 64 = sustain) or pitch_bend; `points` are {beat (relative to the clip), value} with "
+        "value 0..1 (CC 0..127; pitch bend 0.5 = centre). Replaces the whole lane; an empty list removes "
+        "it. The instrument receives the events during playback (the built-in synth uses mod wheel, "
+        "sustain and pitch bend; CLAP / VST3 plugins receive them as MIDI). One undo step.",
+        {{"track_id", integer}, {"clip_id", integer}, {"kind", {{"type", "string"}, {"enum", json::array({"cc", "pitch_bend"})}}},
+         {"number", integer}, {"points", {{"type", "array"}}}},
+        json::array({"track_id", "clip_id", "kind", "points"})));
+    tools.push_back(edit_tool("midi_set_glide",
+        "Glide notes (no pitch-bend events or automation): the pitch of each listed note slides in a "
+        "straight line, in semitones, from pitch+bend_start at its start to pitch+bend_end at its end "
+        "(range +-48; both 0 = plain note). Omit a field to keep it. Played by the built-in synth and "
+        "by CLAP instruments that support note-expression tuning. One undo step.",
+        {{"track_id", integer}, {"clip_id", integer}, {"note_ids", {{"type", "array"}, {"items", integer}}},
+         {"bend_start", number}, {"bend_end", number}},
+        json::array({"track_id", "clip_id", "note_ids"})));
+    tools.push_back(edit_tool("track_set_output",
+        "Routes a Source or Group track's output to a Group track (output_track_id 0 = Master). "
+        "Loops and non-Group targets are rejected. Aux tracks always feed the Master. One undo step.",
+        {{"track_id", integer}, {"output_track_id", integer}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("automation_record_mode",
+        "Sets automation recording (M25): off | write | touch. While the project plays, every fader, pan, "
+        "send-level and plugin-parameter change (from the UI, MIDI or tools such as mixer_set_strip / "
+        "plugin_set_param) is recorded into that parameter's lane; the take is one undo step when the "
+        "pass ends (Stop, mode off, or - in touch mode - 0.4 s after the last change).",
+        {{"mode", {{"type", "string"}, {"enum", json::array({"off", "write", "touch"})}}}}, json::array({"mode"})));
+    {
+        const json target_props{
+            {"track_id", integer}, {"target", {{"type", "string"}, {"enum", json::array({"gain_db", "pan", "send_gain", "device_param"})}}},
+            {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
+            {"slot_index", integer}, {"param_id", integer}, {"param_name", {{"type", "string"}}}, {"send_index", integer}};
+        json set_props = target_props;
+        set_props["cc"] = integer;
+        set_props["channel"] = {{"type", "integer"}, {"description", "0..15, omit or -1 = any channel"}};
+        tools.push_back(edit_tool("midi_learn_set",
+            "Binds a hardware controller (MIDI CC number, optional channel) to a parameter: the fader (gain_db), "
+            "pan, a send level (send_gain + send_index) or a plugin parameter (device_param with slot_role / "
+            "slot_index and param_id or param_name) of a track (track_id 0 = Master). A bound controller moves "
+            "the parameter (CC 0..127 -> 0..1) and is not sent to the instrument. One mapping per parameter. "
+            "One undo step; mappings are saved in the project.",
+            set_props, json::array({"track_id", "target", "cc"})));
+        tools.push_back(edit_tool("midi_learn_start",
+            "Puts a parameter in learn state (same target arguments as midi_learn_set): the next control "
+            "change from the hardware is bound to it. midi_learn_cancel leaves the state.",
+            target_props, json::array({"track_id", "target"})));
+    }
+    tools.push_back(edit_tool("midi_learn_cancel", "Leaves MIDI learn without binding anything.", {}, json::array()));
+    tools.push_back(edit_tool("midi_learn_remove",
+        "Forgets a mapping by `mapping_id` (see baccan://midi/mappings); omit it to clear all mappings.",
+        {{"mapping_id", integer}}, json::array()));
+    tools.push_back(edit_tool("midi_inject_cc",
+        "Behaves as if the hardware sent this control change (channel 0..15, cc, value 0..127): moves a bound "
+        "parameter, or binds the controller when a parameter is in learn state. For tests and scripts.",
+        {{"cc", integer}, {"value", integer}, {"channel", integer}}, json::array({"cc", "value"})));
+    tools.push_back(edit_tool("midi_import",
+        "Imports a Standard MIDI File (.mid, format 0 or 1): one Instrument track with a MIDI clip per "
+        "track (format 0: per channel). replace_tempo (default true) also takes the file's tempo changes "
+        "and time signatures. One undo step. Returns the new track ids.",
+        {{"path", {{"type", "string"}}}, {"replace_tempo", {{"type", "boolean"}}}}, json::array({"path"})));
+    tools.push_back(edit_tool("midi_export",
+        "Writes the project's MIDI clips (one track per Instrument track, tempo map and time signatures "
+        "in the first track) to a Standard MIDI File (format 1, 960 ticks per quarter note).",
+        {{"path", {{"type", "string"}}}}, json::array({"path"})));
+    tools.push_back(edit_tool("tempo_set_point",
+        "Sets the tempo at a beat of the tempo map (beat 0 = the project's base tempo); ramp = true "
+        "moves the tempo linearly to the next point. A point at an existing beat is replaced. One "
+        "undo step. Read the map from baccan://project/summary (tempo_points).",
+        {{"beat", number}, {"bpm", number}, {"ramp", {{"type", "boolean"}}}}, json::array({"beat", "bpm"})));
+    tools.push_back(edit_tool("tempo_delete_point", "Deletes the tempo point at `beat`.",
+        {{"beat", number}}, json::array({"beat"})));
+    tools.push_back(edit_tool("tempo_move_point", "Moves a tempo point to another beat.",
+        {{"from_beat", number}, {"to_beat", number}}, json::array({"from_beat", "to_beat"})));
+    tools.push_back(edit_tool("signature_set",
+        "Sets the time signature from the bar that contains `beat` (snapped to the bar start; beat 0 = "
+        "the initial signature). Numerator 1..32, denominator 1, 2, 4, 8, 16 or 32. A bar is "
+        "numerator * 4 / denominator quarter-note beats long.",
+        {{"beat", number}, {"numerator", integer}, {"denominator", integer}},
+        json::array({"beat", "numerator", "denominator"})));
+    tools.push_back(edit_tool("signature_delete", "Deletes the time-signature change at `beat`.",
+        {{"beat", number}}, json::array({"beat"})));
+    tools.push_back(edit_tool("loudness_reset",
+        "Restarts the Master loudness measurement (integrated LUFS, range, peaks); read it with the "
+        "baccan://master/loudness resource while the project plays.",
+        {}, json::array()));
+    tools.push_back(edit_tool("track_freeze",
+        "Freezes a Source track: renders it after its instrument and inserts (before the fader), plays "
+        "the rendered audio instead and bypasses the instrument and inserts to save CPU. The track's "
+        "clips and devices are locked until track_unfreeze. One undo step. tail_beats (default 4) is "
+        "added after the last clip for reverb / release tails.",
+        {{"track_id", integer}, {"tail_beats", number}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("track_unfreeze", "Unfreezes a frozen track (restores editing and the live chain).",
+        {{"track_id", integer}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("track_bounce",
+        "Bounce in place: renders a Source track (after inserts, before fader) into an audio clip on a "
+        "new Audio track right after it (same fader, pan, output and sends) and mutes the original. "
+        "Returns new_track_id. One undo step.",
+        {{"track_id", integer}, {"tail_beats", number}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("export_stems",
+        "Writes one audio file per Source / Group / Aux track (post-fader, aligned to the timeline, mute "
+        "and solo ignored) plus the Master mix into a folder. format: wav16 | wav24 | float32 | flac | "
+        "ogg | opus | mp3 | aac (default wav24). Returns the files.",
+        {{"directory", {{"type", "string"}}}, {"format", {{"type", "string"}}},
+         {"sample_rate", integer}, {"include_master", {{"type", "boolean"}}},
+         {"include_groups", {{"type", "boolean"}}}, {"include_aux", {{"type", "boolean"}}}},
+        json::array()));
+    tools.push_back(edit_tool("track_group",
+        "Creates a Group (bus) track where the first track is and routes all the given Source / "
+        "Group tracks into it; returns the new group's id. One undo step.",
+        {{"track_ids", {{"type", "array"}, {"items", integer}}}, {"name", {{"type", "string"}}}},
+        json::array({"track_ids"})));
+    tools.push_back(edit_tool("track_move",
+        "Moves a track to a zero-based index within its group (source tracks stay before aux tracks).",
+        {{"track_id", integer}, {"to_index", integer}}, json::array({"track_id", "to_index"})));
+    tools.push_back(edit_tool("plugin_list_presets",
+        "Lists the factory presets and the user presets of the plugin in a slot (track_id + slot_index "
+        "or instance_id).",
+        {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}}, json::array()));
+    tools.push_back(edit_tool("plugin_save_preset",
+        "Saves the current settings of a plugin (parameters, plus the plugin state for third-party "
+        "plugins) as a user preset named `name`; saving over an existing name replaces it.",
+        {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}, {"name", {{"type", "string"}}}},
+        json::array({"name"})));
+    tools.push_back(edit_tool("plugin_delete_preset", "Deletes a user preset of the plugin in a slot.",
+        {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}, {"name", {{"type", "string"}}}},
+        json::array({"name"})));
+    tools.push_back(edit_tool("track_duplicate",
+        "Duplicates a source track with its instrument, effects (state included), clips, automation and sends.",
+        {{"track_id", integer}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("track_set_color", "Sets a track colour (0xRRGGBBAA).",
+        {{"track_id", integer}, {"color_rgba", integer}}, json::array({"track_id", "color_rgba"})));
+}
+
+json build_tools_list() {
+    json result{
         {"tools", json::array({
             {
                 {"name", "transport_set_state"},
@@ -741,13 +994,13 @@ json build_tools_list() {
             },
             {
                 {"name", "track_create"},
-                {"description", "Creates a new Source (instrument/audio) or Aux Return track."},
+                {"description", "Creates a new Source (instrument/audio), Aux Return or Group (bus) track."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"required", json::array({"name", "kind"})},
                     {"properties", {
                         {"name", {{"type", "string"}}},
-                        {"kind", {{"type", "string"}, {"enum", json::array({"instrument", "audio", "aux"})}}},
+                        {"kind", {{"type", "string"}, {"enum", json::array({"instrument", "audio", "aux", "group"})}}},
                         {"color", {{"type", "integer"}}},
                     }},
                 }},
@@ -763,7 +1016,9 @@ json build_tools_list() {
                         {"name", {{"type", "string"}}},
                         {"start_beat", {{"type", "number"}}},
                         {"length_beats", {{"type", "number"}}},
-                        {"notes_array", {{"type", "array"}}},
+                        {"notes_array", {{"type", "array"},
+                            {"description", "Items: pitch, velocity, start_beat, length_beats and optional "
+                                            "bend_start / bend_end (glide, semitones)."}}},
                     }},
                 }},
             },
@@ -1010,6 +1265,20 @@ json build_tools_list() {
                 }},
             },
             {
+                {"name", "plugin_set_sidechain"},
+                {"description", "Keys an FX insert from another Source track's signal (taken after that track's inserts, before its fader) so e.g. the Baccan Bus Compressor ducks on a kick. key_track_id 0 clears it. Rejects non-Source keys and keying loops. One undo step. Check supports_sidechain in baccan://plugins/{instance_id}/parameters first."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"key_track_id"})},
+                    {"properties", {
+                        {"instance_id", {{"type", "integer"}}},
+                        {"track_id", {{"type", "integer"}, {"description", "0 = Master"}}},
+                        {"slot_index", {{"type", "integer"}, {"description", "FX insert 0..3"}}},
+                        {"key_track_id", {{"type", "integer"}}},
+                    }},
+                }},
+            },
+            {
                 {"name", "mixer_set_strip"},
                 {"description", "Updates fader gain_db, pan, mute, or solo on a track channel strip."},
                 {"inputSchema", {
@@ -1122,6 +1391,8 @@ json build_tools_list() {
             },
         })},
     };
+    append_edit_tools(result["tools"]);
+    return result;
 }
 
 } // namespace
@@ -1206,6 +1477,16 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     {"mimeType", "application/json"},
                 },
                 {
+                    {"uri", "baccan://midi/mappings"},
+                    {"name", "MIDI learn: controller mappings (cc, channel, target) and the learning state"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", "baccan://master/loudness"},
+                    {"name", "Master loudness (BS.1770 / EBU R 128: momentary, short-term, integrated LUFS, LRA, true peak) and 64-band spectrum"},
+                    {"mimeType", "application/json"},
+                },
+                {
                     {"uri", "baccan://mixer/analysis"},
                     {"name", "Mixer Loudness (LUFS / True Peak) & 3-Band Spectral Analysis"},
                     {"mimeType", "application/json"},
@@ -1222,6 +1503,37 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             payload = build_resource_project_summary(bus_.model(), engine_);
         } else if (uri == "baccan://mixer/routing") {
             payload = build_resource_mixer_routing(bus_.model(), engine_.graph());
+        } else if (uri == "baccan://midi/mappings") {
+            json maps = json::array();
+            for (const auto& m : bus_.model().midi_mappings) {
+                const char* kind = m.kind == core::AutomationTargetKind::StripGain  ? "gain_db"
+                                   : m.kind == core::AutomationTargetKind::StripPan ? "pan"
+                                   : m.kind == core::AutomationTargetKind::SendGain ? "send_gain"
+                                                                                    : "device_param";
+                maps.push_back({{"mapping_id", m.mapping_id}, {"cc", m.cc}, {"channel", m.channel < 0 ? json(nullptr) : json(m.channel)},
+                                {"target", kind}, {"track_id", m.track_id}, {"slot_index", m.slot_index},
+                                {"param_id", m.param_id}});
+            }
+            payload = json{{"mappings", std::move(maps)},
+                           {"learning", midi_learn_ != nullptr && midi_learn_->is_learning()}};
+        } else if (uri == "baccan://master/loudness") {
+            engine_.pump_master_analysis();
+            const auto& m = engine_.master_analysis().loudness();
+            const auto num = [](double v) -> json { return std::isinf(v) ? json(nullptr) : json(v); };
+            json bands = json::array();
+            const auto& sp = engine_.master_analysis().spectrum_db();
+            for (std::size_t i = 0; i < sp.size(); ++i) {
+                bands.push_back({{"hz", audio::MasterAnalysis::band_frequency(i)}, {"db", sp[i]}});
+            }
+            payload = json{
+                {"momentary_lufs", num(m.momentary())},
+                {"short_term_lufs", num(m.short_term())},
+                {"integrated_lufs", num(m.integrated())},
+                {"loudness_range_lu", m.loudness_range()},
+                {"true_peak_dbtp", num(m.true_peak_db())},
+                {"sample_peak_dbfs", num(m.sample_peak_db())},
+                {"spectrum", std::move(bands)},
+            };
         } else if (uri == "baccan://mixer/analysis") {
             payload = build_resource_mixer_analysis(bus_.model(), engine_.graph());
         } else if (uri == "baccan://settings") {
@@ -1267,13 +1579,53 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         const std::string tool_name = params.value("name", std::string{});
         const json args = params.value("arguments", json::object());
 
+        // Shared by automation_set_lane and the MIDI learn tools: turns the target arguments
+        // (target, slot_role / slot_index, param_id / param_name, send_index) into an identity.
+        const auto resolve_param_target = [&](const json& a, const std::string& target_str,
+                                              core::AutomationTargetKind& target_kind, int& slot_index,
+                                              std::uint32_t& param_id) -> std::optional<std::string> {
+            target_kind = core::AutomationTargetKind::StripGain;
+            slot_index = -1;
+            param_id = 0U;
+            if (target_str == "pan") {
+                target_kind = core::AutomationTargetKind::StripPan;
+            } else if (target_str == "send_gain") {
+                target_kind = core::AutomationTargetKind::SendGain;
+                slot_index = std::max(0, a.value("send_index", 0));
+            } else if (target_str == "device_param") {
+                target_kind = core::AutomationTargetKind::DeviceParam;
+                slot_index = a.value("slot_index", -1);
+                if (a.contains("slot_role") && a["slot_role"].is_string()) {
+                    const std::string role = a["slot_role"].get<std::string>();
+                    if (role == "instrument") {
+                        slot_index = -1;
+                    } else if (slot_index < 0) {
+                        slot_index = 0;
+                    }
+                }
+                if (a.contains("param_id") && a["param_id"].is_number_unsigned()) {
+                    param_id = a["param_id"].get<std::uint32_t>();
+                } else if (a.contains("param_name") && a["param_name"].is_string()) {
+                    auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), a);
+                    if (slot_opt.has_value()) {
+                        if (const audio::AudioDevice* dev_ptr = ensure_slot_device(*slot_opt); dev_ptr != nullptr) {
+                            if (const auto pid = resolve_param_id_by_name(*dev_ptr, a["param_name"].get<std::string>());
+                                pid.has_value()) {
+                                param_id = *pid;
+                            } else {
+                                return std::string("Unknown device param_name");
+                            }
+                        }
+                    }
+                }
+            }
+            return std::nullopt;
+        };
+
         if (tool_name == "transport_set_state") {
             if (args.contains("bpm") && args["bpm"].is_number()) {
                 const double bpm = std::clamp(args["bpm"].get<double>(), 20.0, 999.0);
-                (void)bus_.set_transport_bpm(bpm, false);
-                engine_.transport().set_bpm(bpm);
-                engine_.submit_command(
-                    audio::EngineCommand::make_bpm(static_cast<float>(bpm)));
+                (void)bus_.set_transport_bpm(bpm, false); // tempo reaches the engine through the plan
             }
             if (args.contains("position_beats") && args["position_beats"].is_number()) {
                 const double pos_beats = std::max(0.0, args["position_beats"].get<double>());
@@ -1332,6 +1684,10 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                         std::clamp(item.value("velocity", 100), 1, 127));
                     n.start_beat   = std::max(0.0, item.value("start_beat", 0.0));
                     n.length_beats = std::max(0.05, item.value("length_beats", 1.0));
+                    n.bend_start = std::clamp(item.value("bend_start", 0.0F), -core::kMaxGlideSemitones,
+                                              core::kMaxGlideSemitones);
+                    n.bend_end = std::clamp(item.value("bend_end", 0.0F), -core::kMaxGlideSemitones,
+                                            core::kMaxGlideSemitones);
                     notes.push_back(n);
                 }
             }
@@ -1355,14 +1711,20 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 return make_jsonrpc_result(id, make_tool_response(
                     {{"error", "Cannot read WAV file: " + audio_path}}, true)).dump();
             }
-            const double bpm = std::max(1.0, bus_.model().transport.bpm);
-            const double file_beats = static_cast<double>(buf->frame_count()) /
-                                      static_cast<double>(buf->sample_rate) * (bpm / 60.0);
+            const core::TempoMap tempo = bus_.model().transport.tempo_map();
+            const double file_seconds = static_cast<double>(buf->frame_count()) /
+                                        static_cast<double>(buf->sample_rate);
+            // beats the file spans from the clip start (follows the tempo map, D-017)
+            const double file_beats =
+                tempo.beat_at_seconds(tempo.seconds_at(start_beat) + file_seconds) - start_beat;
             const double rate = std::clamp(args.value("playback_rate", 1.0), 0.25, 4.0);
+            const double offset_seconds = offset_beats * 60.0 / tempo.base_bpm();
             const double length_beats =
                 args.contains("length_beats") && args["length_beats"].is_number()
                     ? args["length_beats"].get<double>()
-                    : std::max(0.25, (file_beats - offset_beats) / rate);
+                    : std::max(0.25, tempo.beat_at_seconds(tempo.seconds_at(start_beat) +
+                                                           std::max(0.0, file_seconds - offset_seconds) / rate) -
+                                         start_beat);
             const std::string name = args.value(
                 "name", std::filesystem::path(audio_path).stem().string());
             const std::uint32_t clip_id = bus_.create_audio_clip(
@@ -1523,7 +1885,6 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     proj = std::move(*imported);
                     return true;
                 });
-            engine_.transport().set_bpm(bus_.model().transport.bpm);
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", ok},
                 {"fl_version", report.fl_version},
@@ -1542,6 +1903,312 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
 
         if (tool_name == "clip_delete") {
             const bool ok = bus_.delete_clip(args.value("track_id", 0U), args.value("clip_id", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        // ---- M22 editing tools ---------------------------------------------------------------
+        if (tool_name == "clip_split") {
+            const std::uint32_t right = bus_.split_clip(args.value("track_id", 0U), args.value("clip_id", 0U),
+                                                         args.value("at_beat", 0.0));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", right != 0U}, {"new_clip_id", right}}, right == 0U)).dump();
+        }
+        if (tool_name == "clip_merge") {
+            std::vector<std::uint32_t> ids;
+            if (args.contains("clip_ids") && args["clip_ids"].is_array()) {
+                for (const auto& v : args["clip_ids"]) {
+                    ids.push_back(v.get<std::uint32_t>());
+                }
+            }
+            const std::uint32_t merged = bus_.merge_clips(args.value("track_id", 0U), ids);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", merged != 0U}, {"clip_id", merged}},
+                                                              merged == 0U)).dump();
+        }
+        if (tool_name == "track_merge_clips") {
+            const int removed = bus_.merge_track_clips(args.value("track_id", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", removed > 0}, {"merged_away", removed}},
+                                                              removed == 0)).dump();
+        }
+        if (tool_name == "clip_duplicate" || tool_name == "clip_paste") {
+            std::vector<core::CommandBus::ClipRef> refs;
+            if (args.contains("clips") && args["clips"].is_array()) {
+                for (const auto& c : args["clips"]) {
+                    if (c.is_object()) {
+                        refs.push_back({c.value("track_id", 0U), c.value("clip_id", 0U), 0.0});
+                    }
+                }
+            }
+            std::vector<core::CommandBus::ClipRef> made;
+            if (tool_name == "clip_duplicate") {
+                made = bus_.duplicate_clips(refs, args.value("offset_beats", 0.0));
+            } else {
+                std::vector<core::CommandBus::PasteItem> items;
+                for (const auto& r : refs) {
+                    if (const core::ClipModel* src = bus_.model().find_clip(r.track_id, r.clip_id)) {
+                        items.push_back({r.track_id, *src});
+                    }
+                }
+                made = bus_.paste_clips(items, args.value("at_beat", 0.0), args.value("target_track_id", 0U));
+            }
+            json out = json::array();
+            for (const auto& m : made) {
+                out.push_back({{"track_id", m.track_id}, {"clip_id", m.clip_id}, {"start_beat", m.start_beat}});
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", !made.empty()}, {"clips", out}}, made.empty())).dump();
+        }
+        if (tool_name == "clip_rename") {
+            const bool ok = bus_.rename_clip(args.value("track_id", 0U), args.value("clip_id", 0U),
+                                             args.value("name", std::string{}));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "clip_trim_start") {
+            const bool ok = bus_.trim_clip_start(args.value("track_id", 0U), args.value("clip_id", 0U),
+                                                 args.value("new_start_beat", 0.0));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "clip_set_audio_params") {
+            const core::ClipModel* c = bus_.model().find_clip(args.value("track_id", 0U), args.value("clip_id", 0U));
+            const bool ok = c != nullptr &&
+                bus_.set_clip_audio_params(args.value("track_id", 0U), args.value("clip_id", 0U),
+                                           args.value("gain_db", c->gain_db),
+                                           args.value("fade_in_beats", c->fade_in_beats),
+                                           args.value("fade_out_beats", c->fade_out_beats));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "midi_quantize") {
+            std::vector<std::uint32_t> note_ids;
+            if (args.contains("note_ids") && args["note_ids"].is_array()) {
+                for (const auto& n : args["note_ids"]) {
+                    note_ids.push_back(n.get<std::uint32_t>());
+                }
+            }
+            const std::uint32_t q_track = args.value("track_id", 0U);
+            const std::uint32_t q_clip = args.value("clip_id", 0U);
+            const core::ClipModel* q = bus_.model().find_clip(q_track, q_clip);
+            const bool valid = q != nullptr && q->kind == core::ClipKind::Midi && args.value("grid_beats", 0.25) > 0.0;
+            // "ok" means the request was valid; "changed" is false when every note was already on the grid.
+            const bool changed = valid && bus_.quantize_notes(q_track, q_clip, note_ids, args.value("grid_beats", 0.25),
+                                                              args.value("strength", 1.0F));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", valid}, {"changed", changed}}, !valid)).dump();
+        }
+        if (tool_name == "midi_set_controller") {
+            std::vector<std::pair<double, float>> pts;
+            if (args.contains("points") && args["points"].is_array()) {
+                for (const auto& item : args["points"]) {
+                    if (item.is_object() && item.contains("beat") && item.contains("value")) {
+                        pts.emplace_back(item["beat"].get<double>(), item["value"].get<float>());
+                    }
+                }
+            }
+            const bool bend = args.value("kind", std::string{"cc"}) == "pitch_bend";
+            const bool ok = bus_.set_controller_lane(
+                args.value("track_id", 0U), args.value("clip_id", 0U),
+                bend ? core::ControllerKind::PitchBend : core::ControllerKind::CC,
+                static_cast<std::uint8_t>(std::clamp(args.value("number", 1), 0, 127)), pts);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"points", pts.size()}}, !ok)).dump();
+        }
+        if (tool_name == "midi_set_glide") {
+            const std::uint32_t g_track = args.value("track_id", 0U);
+            const std::uint32_t g_clip = args.value("clip_id", 0U);
+            std::vector<core::MidiNote> updated;
+            if (const core::ClipModel* gc = bus_.model().find_clip(g_track, g_clip);
+                gc != nullptr && gc->kind == core::ClipKind::Midi && args.contains("note_ids") &&
+                args["note_ids"].is_array()) {
+                for (const auto& v : args["note_ids"]) {
+                    const auto nid = v.get<std::uint32_t>();
+                    for (const core::MidiNote& n : gc->notes) {
+                        if (n.note_id == nid) {
+                            core::MidiNote u = n;
+                            u.bend_start = args.value("bend_start", n.bend_start);
+                            u.bend_end = args.value("bend_end", n.bend_end);
+                            updated.push_back(u);
+                        }
+                    }
+                }
+            }
+            const bool ok = !updated.empty() &&
+                            bus_.update_midi_notes(g_track, g_clip, updated, false, "Glide Notes");
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"notes", updated.size()}}, !ok)).dump();
+        }
+        if (tool_name == "automation_record_mode") {
+            if (automation_recorder_ == nullptr) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", "Automation recording is not available"}}, true)).dump();
+            }
+            const std::string mode = args.value("mode", std::string{"off"});
+            automation_recorder_->set_mode(mode == "write"   ? audio::AutomationRecordMode::Write
+                                           : mode == "touch" ? audio::AutomationRecordMode::Touch
+                                                             : audio::AutomationRecordMode::Off);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"mode", mode}})).dump();
+        }
+        if (tool_name == "midi_learn_set" || tool_name == "midi_learn_start") {
+            core::AutomationTargetKind kind = core::AutomationTargetKind::StripGain;
+            int slot = -1;
+            std::uint32_t param = 0U;
+            if (const auto err = resolve_param_target(args, args.value("target", std::string{"gain_db"}), kind, slot, param);
+                err.has_value()) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", *err}}, true)).dump();
+            }
+            const std::uint32_t tid = args.value("track_id", 0U);
+            if (tool_name == "midi_learn_start") {
+                if (midi_learn_ == nullptr) {
+                    return make_jsonrpc_result(id, make_tool_response({{"error", "MIDI learn is not available"}}, true)).dump();
+                }
+                midi_learn_->start_learning({kind, tid, slot, param});
+                return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"learning", true}})).dump();
+            }
+            const std::uint32_t mid = bus_.add_midi_mapping(
+                static_cast<std::uint8_t>(std::clamp(args.value("cc", 0), 0, 127)), std::clamp(args.value("channel", -1), -1, 15),
+                kind, tid, slot, param);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", mid != 0U}, {"mapping_id", mid}}, mid == 0U)).dump();
+        }
+        if (tool_name == "midi_learn_cancel") {
+            if (midi_learn_ != nullptr) {
+                midi_learn_->cancel_learning();
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}})).dump();
+        }
+        if (tool_name == "midi_learn_remove") {
+            const bool ok = args.contains("mapping_id") ? bus_.remove_midi_mapping(args.value("mapping_id", 0U))
+                                                        : bus_.clear_midi_mappings();
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "midi_inject_cc") {
+            if (midi_learn_ == nullptr) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", "MIDI learn is not available"}}, true)).dump();
+            }
+            midi_learn_->inject_cc(static_cast<std::uint8_t>(std::clamp(args.value("channel", 0), 0, 15)),
+                                   static_cast<std::uint8_t>(std::clamp(args.value("cc", 0), 0, 127)),
+                                   static_cast<std::uint8_t>(std::clamp(args.value("value", 0), 0, 127)));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}})).dump();
+        }
+        if (tool_name == "midi_import") {
+            const std::string path = args.value("path", std::string{});
+            std::ifstream in(path, std::ios::binary);
+            if (!in) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", "Cannot open " + path}}, true)).dump();
+            }
+            const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::string error;
+            const auto file = core::parse_midi_file(bytes, &error);
+            if (!file.has_value()) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", error}}, true)).dump();
+            }
+            const auto tracks = bus_.import_midi(core::midi_file_to_import(*file), args.value("replace_tempo", true));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", !tracks.empty()}, {"track_ids", tracks}},
+                                                              tracks.empty())).dump();
+        }
+        if (tool_name == "midi_export") {
+            const std::string path = args.value("path", std::string{});
+            const auto bytes = core::write_midi_file(core::project_to_midi_file(bus_.model()));
+            std::ofstream out(path, std::ios::binary);
+            const bool ok = out.good() &&
+                            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())).good();
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"path", path}, {"bytes", bytes.size()}}, !ok)).dump();
+        }
+        if (tool_name == "tempo_set_point") {
+            const bool ok = bus_.set_tempo_point(args.value("beat", 0.0), args.value("bpm", 120.0),
+                                                 args.value("ramp", false));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "tempo_delete_point") {
+            const bool ok = bus_.delete_tempo_point(args.value("beat", 0.0));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "tempo_move_point") {
+            const bool ok = bus_.move_tempo_point(args.value("from_beat", 0.0), args.value("to_beat", 0.0));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "signature_set") {
+            const bool ok = bus_.set_signature_point(
+                args.value("beat", 0.0), static_cast<std::uint8_t>(std::clamp(args.value("numerator", 4), 1, 255)),
+                static_cast<std::uint8_t>(std::clamp(args.value("denominator", 4), 1, 255)));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "signature_delete") {
+            const bool ok = bus_.delete_signature_point(args.value("beat", 0.0));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "loudness_reset") {
+            engine_.master_analysis().reset_loudness();
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}})).dump();
+        }
+        if (tool_name == "track_freeze" || tool_name == "track_bounce") {
+            const std::filesystem::path dir =
+                recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings";
+            const auto sr = static_cast<std::uint32_t>(std::max(8000.0, engine_.transport().sample_rate()));
+            const std::uint32_t tid = args.value("track_id", 0U);
+            const double tail = std::max(0.0, args.value("tail_beats", 4.0));
+            if (tool_name == "track_freeze") {
+                const bool ok = audio::freeze_track(bus_, tid, dir, sr, tail);
+                return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"track_id", tid}}, !ok)).dump();
+            }
+            const std::uint32_t copy = audio::bounce_track(bus_, tid, dir, sr, tail);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", copy != 0U}, {"new_track_id", copy}},
+                                                              copy == 0U)).dump();
+        }
+        if (tool_name == "track_unfreeze") {
+            const bool ok = bus_.unfreeze_track(args.value("track_id", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "export_stems") {
+            audio::StemOptions opt;
+            opt.sample_rate = args.value("sample_rate", 48000U);
+            const std::string fmt = args.value("format", std::string{"wav24"});
+            if (fmt == "wav16") { opt.format = core::AudioExportFormat::Wav16; }
+            else if (fmt == "wav24") { opt.format = core::AudioExportFormat::Wav24; }
+            else if (fmt == "float32") { opt.format = core::AudioExportFormat::WavFloat32; }
+            else if (fmt == "flac") { opt.format = core::AudioExportFormat::Flac; }
+            else if (fmt == "ogg") { opt.format = core::AudioExportFormat::OggVorbis; }
+            else if (fmt == "opus") { opt.format = core::AudioExportFormat::Opus; }
+            else if (fmt == "mp3") { opt.format = core::AudioExportFormat::Mp3; }
+            else if (fmt == "aac") { opt.format = core::AudioExportFormat::Aac; }
+            else {
+                return make_jsonrpc_result(id, make_tool_response({{"error", "Unknown format: " + fmt}}, true)).dump();
+            }
+            opt.include_master = args.value("include_master", true);
+            opt.include_groups = args.value("include_groups", true);
+            opt.include_aux = args.value("include_aux", true);
+            const std::filesystem::path dir = args.contains("directory") && args["directory"].is_string()
+                ? std::filesystem::path(args["directory"].get<std::string>())
+                : (recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings") / "Stems";
+            const auto files = audio::export_stems(bus_.model(), dir, opt);
+            json names = json::array();
+            for (const auto& f : files) {
+                names.push_back(f.string());
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", !files.empty()}, {"directory", dir.string()},
+                                                               {"files", std::move(names)}}, files.empty())).dump();
+        }
+        if (tool_name == "track_set_output") {
+            const std::uint32_t tid = args.value("track_id", 0U);
+            const std::uint32_t out = args.value("output_track_id", 0U);
+            const bool ok = bus_.set_track_output(tid, out);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"track_id", tid},
+                                                               {"output_track_id", out}}, !ok)).dump();
+        }
+        if (tool_name == "track_group") {
+            std::vector<std::uint32_t> ids;
+            if (args.contains("track_ids") && args["track_ids"].is_array()) {
+                for (const auto& v : args["track_ids"]) {
+                    if (v.is_number_unsigned()) {
+                        ids.push_back(v.get<std::uint32_t>());
+                    }
+                }
+            }
+            const std::uint32_t gid = bus_.group_tracks(ids, args.value("name", std::string{"Group"}));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", gid != 0U}, {"group_track_id", gid}},
+                                                              gid == 0U)).dump();
+        }
+        if (tool_name == "track_move") {
+            const bool ok = bus_.move_track(args.value("track_id", 0U), args.value("to_index", 0U));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+        if (tool_name == "track_duplicate") {
+            const std::uint32_t track_to_copy = args.value("track_id", 0U);
+            const std::uint32_t copy = bus_.duplicate_track(track_to_copy, engine_.graph().capture_track_plugin_states(track_to_copy));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", copy != 0U}, {"new_track_id", copy}}, copy == 0U)).dump();
+        }
+        if (tool_name == "track_set_color") {
+            const bool ok = bus_.set_track_color(args.value("track_id", 0U), args.value("color_rgba", 0U));
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
         }
 
@@ -1727,11 +2394,83 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             }, !ok)).dump();
         }
 
+        if (tool_name == "plugin_list_presets" || tool_name == "plugin_save_preset" ||
+            tool_name == "plugin_delete_preset") {
+            auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+            if (!slot_opt.has_value()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "Plugin instance or track slot not found"}}, true)).dump();
+            }
+            const std::string name = args.value("name", std::string{});
+            if (tool_name == "plugin_list_presets") {
+                json factory = json::array();
+                if (auto proto = plugins::PluginScanner::global().create_device(slot_opt->plugin_id, false)) {
+                    for (std::uint32_t i = 0; i < proto->preset_count(); ++i) {
+                        factory.push_back({{"index", i}, {"name", proto->preset_name(i)}});
+                    }
+                }
+                json user = json::array();
+                for (const auto& info : core::list_user_presets(slot_opt->plugin_id)) {
+                    user.push_back({{"name", info.name}});
+                }
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", true}, {"plugin_id", slot_opt->plugin_id}, {"factory", factory}, {"user", user}})).dump();
+            }
+            if (tool_name == "plugin_save_preset") {
+                audio::AudioDevice* dev = ensure_slot_device(*slot_opt);
+                std::string err;
+                std::filesystem::path file;
+                if (dev != nullptr && !name.empty()) {
+                    file = core::save_user_preset(audio::capture_user_preset(*dev, slot_opt->plugin_id, name), &err);
+                }
+                const bool ok = !file.empty();
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", ok}, {"name", name}, {"path", file.string()}, {"error", err}}, !ok)).dump();
+            }
+            const auto file = core::find_user_preset(slot_opt->plugin_id, name);
+            const bool ok = !file.empty() && core::delete_user_preset(file);
+            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"name", name}}, !ok)).dump();
+        }
+
+        if (tool_name == "plugin_set_sidechain") {
+            const auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+            const std::uint32_t key = args.value("key_track_id", 0U);
+            if (!slot_opt.has_value() || slot_opt->slot_index < 0) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "FX insert not found"}}, true)).dump();
+            }
+            const audio::AudioDevice* dev = engine_.graph().find_strip(slot_opt->track_id) != nullptr
+                ? engine_.graph().find_strip(slot_opt->track_id)->device_at_slot(slot_opt->slot_index)
+                : nullptr;
+            if (key != 0U && dev != nullptr && !dev->supports_sidechain()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"error", "This plugin has no sidechain input"}}, true)).dump();
+            }
+            const bool ok = bus_.set_sidechain(slot_opt->track_id, slot_opt->slot_index, key);
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", ok}, {"track_id", slot_opt->track_id}, {"slot_index", slot_opt->slot_index},
+                {"key_track_id", key}}, !ok)).dump();
+        }
         if (tool_name == "plugin_load_preset") {
             auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
             if (!slot_opt.has_value()) {
                 return make_jsonrpc_result(
                     id, make_tool_response({{"error", "Plugin instance or track slot not found"}}, true)).dump();
+            }
+            // M22: a user preset with that name wins over (and works without) factory presets.
+            if (args.contains("preset_name") && args["preset_name"].is_string()) {
+                const std::string wanted = args["preset_name"].get<std::string>();
+                if (const auto file = core::find_user_preset(slot_opt->plugin_id, wanted); !file.empty()) {
+                    core::UserPresetData data;
+                    audio::AudioDevice* dev = ensure_slot_device(*slot_opt);
+                    const bool ok = dev != nullptr && core::load_user_preset(file, data) &&
+                                    audio::apply_user_preset(*dev, slot_opt->track_id, slot_opt->slot_index,
+                                                             data, bus_, engine_);
+                    return make_jsonrpc_result(id, make_tool_response({
+                        {"ok", ok}, {"user_preset", true}, {"preset_name", data.name},
+                        {"track_id", slot_opt->track_id}, {"slot_index", slot_opt->slot_index},
+                        {"plugin_id", slot_opt->plugin_id}}, !ok)).dump();
+                }
             }
             auto proto = plugins::PluginScanner::global().create_device(slot_opt->plugin_id, false);
             if (proto == nullptr || proto->preset_count() == 0U) {
@@ -1842,6 +2581,16 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     }
                     return changed;
                 });
+            if (ok && track_id != 0U) { // M25: lets automation recording see tool edits too
+                if (has_gain) {
+                    bus_.notify_edit(core::AutomationTargetKind::StripGain, track_id, -1, 0,
+                                     core::gain_db_to_automation_norm(std::clamp(gain_db, -60.0F, 6.0F)));
+                }
+                if (has_pan) {
+                    bus_.notify_edit(core::AutomationTargetKind::StripPan, track_id, -1, 0,
+                                     core::pan_to_automation_norm(std::clamp(pan, -1.0F, 1.0F)));
+                }
+            }
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", ok},
                 {"track_id", track_id},
@@ -1875,44 +2624,12 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const std::string target_str = args.value("target", std::string{"gain_db"});
             const bool enabled = args.value("enabled", true);
 
-            auto target_kind = core::AutomationTargetKind::StripGain;
+            core::AutomationTargetKind target_kind = core::AutomationTargetKind::StripGain;
             int slot_index = -1;
             std::uint32_t param_id = 0U;
-
-            if (target_str == "pan") {
-                target_kind = core::AutomationTargetKind::StripPan;
-            } else if (target_str == "device_param") {
-                target_kind = core::AutomationTargetKind::DeviceParam;
-                slot_index = args.value("slot_index", -1);
-                if (args.contains("slot_role") && args["slot_role"].is_string()) {
-                    const std::string role = args["slot_role"].get<std::string>();
-                    if (role == "instrument") {
-                        slot_index = -1;
-                    } else if (slot_index < 0) {
-                        slot_index = 0;
-                    }
-                }
-                if (args.contains("param_id") && args["param_id"].is_number_unsigned()) {
-                    param_id = args["param_id"].get<std::uint32_t>();
-                } else if (args.contains("param_name") && args["param_name"].is_string()) {
-                    auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
-                    if (slot_opt.has_value()) {
-                        if (const audio::AudioDevice* dev_ptr = ensure_slot_device(*slot_opt);
-                            dev_ptr != nullptr) {
-                            if (const auto pid = resolve_param_id_by_name(
-                                    *dev_ptr, args["param_name"].get<std::string>());
-                                pid.has_value()) {
-                                param_id = *pid;
-                            } else {
-                                return make_jsonrpc_result(
-                                    id, make_tool_response(
-                                            {{"error", "Unknown device param_name for automation"}},
-                                            true))
-                                    .dump();
-                            }
-                        }
-                    }
-                }
+            if (const auto err = resolve_param_target(args, target_str, target_kind, slot_index, param_id);
+                err.has_value()) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", *err}}, true)).dump();
             }
 
             std::vector<std::pair<double, float>> pts;

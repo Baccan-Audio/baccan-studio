@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace baccan::core {
 
@@ -23,16 +24,33 @@ bool ClipModel::operator==(const ClipModel& other) const noexcept {
         !doubles_close(length_beats, other.length_beats) || audio_path != other.audio_path ||
         !doubles_close(source_offset_beats, other.source_offset_beats) ||
         !doubles_close(playback_rate, other.playback_rate) ||
-        preserve_pitch != other.preserve_pitch ||
-        notes.size() != other.notes.size()) {
+        preserve_pitch != other.preserve_pitch || !floats_close(gain_db, other.gain_db) ||
+        !doubles_close(fade_in_beats, other.fade_in_beats) ||
+        !doubles_close(fade_out_beats, other.fade_out_beats) ||
+        notes.size() != other.notes.size() || controllers.size() != other.controllers.size()) {
         return false;
+    }
+    for (std::size_t l = 0; l < controllers.size(); ++l) {
+        const ControllerLane& a = controllers[l];
+        const ControllerLane& b = other.controllers[l];
+        if (a.kind != b.kind || a.number != b.number || a.points.size() != b.points.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.points.size(); ++i) {
+            if (a.points[i].point_id != b.points[i].point_id ||
+                !doubles_close(a.points[i].beat, b.points[i].beat) ||
+                !floats_close(a.points[i].value, b.points[i].value)) {
+                return false;
+            }
+        }
     }
     for (std::size_t i = 0; i < notes.size(); ++i) {
         const MidiNote& a = notes[i];
         const MidiNote& b = other.notes[i];
         if (a.note_id != b.note_id || a.pitch != b.pitch || a.velocity != b.velocity ||
             !doubles_close(a.start_beat, b.start_beat) ||
-            !doubles_close(a.length_beats, b.length_beats)) {
+            !doubles_close(a.length_beats, b.length_beats) ||
+            !floats_close(a.bend_start, b.bend_start) || !floats_close(a.bend_end, b.bend_end)) {
             return false;
         }
     }
@@ -160,6 +178,9 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
         !doubles_close(transport.bpm, other.transport.bpm) ||
         transport.time_sig_num != other.transport.time_sig_num ||
         transport.time_sig_den != other.transport.time_sig_den ||
+        midi_mappings != other.midi_mappings ||
+        transport.tempo_points != other.transport.tempo_points ||
+        transport.signature_points != other.transport.signature_points ||
         transport.loop_enabled != other.transport.loop_enabled ||
         !doubles_close(transport.loop_start_beats, other.transport.loop_start_beats) ||
         !doubles_close(transport.loop_end_beats, other.transport.loop_end_beats) ||
@@ -413,6 +434,134 @@ ProjectModel make_first_playable_demo_project() {
     proj.tracks.push_back(std::move(aux_rev));
     proj.tracks.push_back(std::move(aux_dly));
     return proj;
+}
+
+} // namespace baccan::core
+
+namespace baccan::core {
+
+bool ProjectModel::can_route_to(std::uint32_t track_id, std::uint32_t output_id) const noexcept {
+    const TrackModel* src = find_track(track_id);
+    if (src == nullptr || !src->can_route_output()) {
+        return false;
+    }
+    if (output_id == 0) {
+        return true;
+    }
+    if (output_id == track_id) {
+        return false;
+    }
+    const TrackModel* dst = find_track(output_id);
+    if (dst == nullptr || dst->kind != TrackCategory::Group) {
+        return false;
+    }
+    // Walk the existing output chain of the target: reaching `track_id` would close a loop.
+    std::uint32_t cur = output_id;
+    for (std::size_t guard = 0; cur != 0 && guard <= tracks.size(); ++guard) {
+        if (cur == track_id) {
+            return false;
+        }
+        const TrackModel* t = find_track(cur);
+        cur = t != nullptr ? t->output_track_id : 0;
+    }
+    return true;
+}
+
+bool ProjectModel::can_sidechain(std::uint32_t track_id, std::uint32_t key_track_id) const noexcept {
+    if (key_track_id == 0 || key_track_id == track_id) {
+        return false;
+    }
+    const TrackModel* key = find_track(key_track_id);
+    if (key == nullptr || !key->is_source()) {
+        return false;
+    }
+    if (track_id == 0) {
+        return true; // Master inserts run after every Source
+    }
+    const TrackModel* consumer = find_track(track_id);
+    if (consumer == nullptr) {
+        return false;
+    }
+    if (!consumer->is_source()) {
+        return true; // Groups and Aux run after every Source
+    }
+    // Source <- Source: reject when `track_id` is already (transitively) a key of `key_track_id`.
+    std::vector<std::uint32_t> pending{key_track_id};
+    std::vector<std::uint32_t> seen;
+    while (!pending.empty()) {
+        const std::uint32_t cur = pending.back();
+        pending.pop_back();
+        if (std::ranges::find(seen, cur) != seen.end()) {
+            continue;
+        }
+        seen.push_back(cur);
+        const TrackModel* t = find_track(cur);
+        if (t == nullptr) {
+            continue;
+        }
+        for (const auto& ins : t->inserts) {
+            if (ins.has_value() && ins->sidechain_track_id != 0) {
+                if (ins->sidechain_track_id == track_id) {
+                    return false;
+                }
+                pending.push_back(ins->sidechain_track_id);
+            }
+        }
+    }
+    return true;
+}
+
+bool ProjectModel::sanitize_routing() noexcept {
+    bool changed = false;
+    for (TrackModel& t : tracks) {
+        if (t.frozen && !t.is_source()) {
+            t.frozen = false;
+            t.frozen_clips.clear();
+            changed = true;
+        }
+    }
+    // Sidechain keys (checked per insert against the keys that remain)
+    for (TrackModel& t : tracks) {
+        for (auto& ins : t.inserts) {
+            if (ins.has_value() && ins->sidechain_track_id != 0 &&
+                !can_sidechain(t.track_id, ins->sidechain_track_id)) {
+                ins->sidechain_track_id = 0;
+                changed = true;
+            }
+        }
+    }
+    for (auto& ins : master.inserts) {
+        if (ins.has_value() && ins->sidechain_track_id != 0 && !can_sidechain(0, ins->sidechain_track_id)) {
+            ins->sidechain_track_id = 0;
+            changed = true;
+        }
+    }
+    for (TrackModel& t : tracks) {
+        if (t.output_track_id == 0) {
+            continue;
+        }
+        const TrackModel* dst = find_track(t.output_track_id);
+        if (!t.can_route_output() || dst == nullptr || dst->kind != TrackCategory::Group ||
+            t.output_track_id == t.track_id) {
+            t.output_track_id = 0;
+            changed = true;
+        }
+    }
+    // Break loops: a chain longer than the track count never reaches the Master.
+    for (TrackModel& t : tracks) {
+        std::uint32_t cur = t.output_track_id;
+        std::size_t steps = 0;
+        while (cur != 0 && steps <= tracks.size()) {
+            const TrackModel* n = find_track(cur);
+            cur = n != nullptr ? n->output_track_id : 0;
+            ++steps;
+        }
+        if (cur != 0) {
+            t.output_track_id = 0;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 } // namespace baccan::core

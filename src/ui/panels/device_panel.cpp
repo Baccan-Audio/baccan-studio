@@ -1,4 +1,9 @@
 #include "ui/panels/device_panel.hpp"
+#include "ui/midi_learn_menu.hpp"
+
+#include "audio/device_presets.hpp"
+#include "core/param_text.hpp"
+#include "core/user_presets.hpp"
 
 #include "core/paths.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -101,6 +106,27 @@ void DevicePanel::draw_toolbar() {
     }
 }
 
+std::string DevicePanel::current_plugin_id(const audio::ChannelStrip& strip) const {
+    // The id stored in the project (the same key the MCP tools and the catalog use).
+    const core::ProjectModel& proj = bus_.model();
+    if (strip.track_id() == audio::ChannelStrip::kMasterTrackId) {
+        if (selected_slot_index_ >= 0 &&
+            static_cast<std::size_t>(selected_slot_index_) < proj.master.inserts.size() &&
+            proj.master.inserts[static_cast<std::size_t>(selected_slot_index_)].has_value()) {
+            return proj.master.inserts[static_cast<std::size_t>(selected_slot_index_)]->plugin_id;
+        }
+    } else if (const core::TrackModel* t = proj.find_track(strip.track_id())) {
+        if (selected_slot_index_ == -1 && t->instrument.has_value()) {
+            return t->instrument->plugin_id;
+        }
+        if (selected_slot_index_ >= 0 && static_cast<std::size_t>(selected_slot_index_) < t->inserts.size() &&
+            t->inserts[static_cast<std::size_t>(selected_slot_index_)].has_value()) {
+            return t->inserts[static_cast<std::size_t>(selected_slot_index_)]->plugin_id;
+        }
+    }
+    return std::string{};
+}
+
 void DevicePanel::draw() {
     audio::ChannelStrip* strip = engine_.graph().find_strip(selected_track_id_);
     if (strip == nullptr) {
@@ -174,10 +200,40 @@ void DevicePanel::draw() {
         ImGui::EndCombo();
     }
 
-    if (dev != nullptr && dev->preset_count() > 0U) {
+    if (dev != nullptr) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0F);
         if (ImGui::BeginCombo("##preset_loader", "Presets...")) {
+            // M22: user presets (every plugin), then the factory presets.
+            const std::string plugin_id = current_plugin_id(*strip);
+            const auto user = core::list_user_presets(plugin_id);
+            if (ImGui::Selectable("Save current settings as preset...", false)) {
+                preset_name_buf_.fill('\0');
+                open_save_preset_popup_ = true;
+            }
+            if (!user.empty()) {
+                ImGui::SeparatorText("User presets");
+            }
+            for (const auto& info : user) {
+                ImGui::PushID(info.path.string().c_str());
+                if (ImGui::Selectable(info.name.c_str(), false)) {
+                    core::UserPresetData data;
+                    if (core::load_user_preset(info.path, data)) {
+                        (void)audio::apply_user_preset(*dev, strip->track_id(), selected_slot_index_,
+                                                       data, bus_, engine_);
+                    }
+                }
+                if (ImGui::BeginPopupContextItem("##user_preset_ctx")) {
+                    if (ImGui::MenuItem("Delete preset")) {
+                        (void)core::delete_user_preset(info.path);
+                    }
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
+            }
+            if (dev->preset_count() > 0U) {
+                ImGui::SeparatorText("Factory presets");
+            }
             const std::uint32_t pcount = dev->preset_count();
             for (std::uint32_t p = 0; p < pcount; ++p) {
                 const char* pname = dev->preset_name(p);
@@ -204,6 +260,77 @@ void DevicePanel::draw() {
                 }
             }
             ImGui::EndCombo();
+        }
+    }
+
+    if (open_save_preset_popup_) {
+        ImGui::OpenPopup("Save preset");
+        open_save_preset_popup_ = false;
+    }
+    if (ImGui::BeginPopupModal("Save preset", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextDisabled("Saves the settings of this device so you can load them in any project.");
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18.0F);
+        if (ImGui::IsWindowAppearing()) {
+            ImGui::SetKeyboardFocusHere();
+        }
+        const bool enter = ImGui::InputText("Name", preset_name_buf_.data(), preset_name_buf_.size(),
+                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool can_save = preset_name_buf_[0] != '\0' && dev != nullptr;
+        ImGui::BeginDisabled(!can_save);
+        if (ImGui::Button("Save") || (enter && can_save)) {
+            (void)core::save_user_preset(audio::capture_user_preset(
+                *dev, current_plugin_id(*strip), std::string(preset_name_buf_.data())));
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // M24: sidechain key for effects that listen to one (FX inserts only)
+    if (dev != nullptr && selected_slot_index_ >= 0 && dev->supports_sidechain()) {
+        const core::ProjectModel& proj = bus_.model();
+        const core::DeviceInstanceModel* model_dev = nullptr;
+        if (strip->track_id() == 0) {
+            const auto& slot = proj.master.inserts[static_cast<std::size_t>(selected_slot_index_)];
+            model_dev = slot.has_value() ? &*slot : nullptr;
+        } else if (const core::TrackModel* t = proj.find_track(strip->track_id())) {
+            const auto& slot = t->inserts[static_cast<std::size_t>(selected_slot_index_)];
+            model_dev = slot.has_value() ? &*slot : nullptr;
+        }
+        if (model_dev != nullptr) {
+            const std::uint32_t key = model_dev->sidechain_track_id;
+            const core::TrackModel* key_track = proj.find_track(key);
+            const std::string label =
+                "Key: " + (key != 0 && key_track != nullptr ? key_track->name : "own input");
+            // Own line: the header row is already full in narrow docks.
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Sidechain");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0F);
+            if (ImGui::BeginCombo("##sidechain", label.c_str())) {
+                if (ImGui::Selectable("Own input (no sidechain)", key == 0)) {
+                    (void)bus_.set_sidechain(strip->track_id(), selected_slot_index_, 0);
+                }
+                for (const core::TrackModel& cand : proj.tracks) {
+                    if (cand.is_source() && proj.can_sidechain(strip->track_id(), cand.track_id)) {
+                        ImGui::PushID(static_cast<int>(cand.track_id));
+                        if (ImGui::Selectable(cand.name.c_str(), key == cand.track_id)) {
+                            (void)bus_.set_sidechain(strip->track_id(), selected_slot_index_,
+                                                     cand.track_id);
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Sidechain: the effect reacts to this track's signal (taken before "
+                                  "its fader) instead of its own input");
+            }
         }
     }
 
@@ -266,14 +393,45 @@ void DevicePanel::draw_parameters(audio::ChannelStrip& strip, audio::AudioDevice
 
         ImGui::PushID(static_cast<int>(info.id));
         ImGui::BeginGroup();
+        widgets::KnobExtras extras;
+        const auto format_fn = [&device, id = info.id](float v, char* buf, std::size_t size) {
+            device.format_param(id, v, buf, size);
+        };
+        extras.hooks.format = format_fn;
+        extras.hooks.parse = [&device, id = info.id, format_fn](const char* text, float* out) {
+            float parsed = 0.0F;
+            if (device.parse_param_text(id, text, parsed) ||
+                core::parse_param_text(format_fn, text, parsed)) {
+                *out = std::clamp(parsed, 0.0F, 1.0F);
+                return true;
+            }
+            return false;
+        };
+        const audio::MidiLearn::Target learn_target{core::AutomationTargetKind::DeviceParam, strip.track_id(),
+                                                    selected_slot_index_, info.id};
+        extras.hooks.menu_extra = midi_learn_menu(midi_learn_, bus_, learn_target);
         if (widgets::knob(info.name, &val, 0.0F, 1.0F, info.default_normalized, "%.2f",
-                          40.0F * scale)) {
-            bus_.set_device_param(strip.track_id(), selected_slot_index_, info.id, val, true);
+                          40.0F * scale, &extras)) {
+            if (extras.committed) {
+                bus_.break_coalescing();
+            }
+            bus_.set_device_param(strip.track_id(), selected_slot_index_, info.id, val,
+                                  !extras.committed);
+            if (extras.committed) {
+                bus_.break_coalescing();
+            }
             engine_.submit_command(audio::EngineCommand::make_device_param(
                 strip.track_id(), static_cast<std::int8_t>(selected_slot_index_), info.id, val));
             device.format_param(info.id, val, formatted, sizeof(formatted));
         }
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", formatted);
+        if (midi_learn_ != nullptr) { // M25: tiny badge for bound / learning controls
+            if (midi_learn_->learning_target().has_value() && *midi_learn_->learning_target() == learn_target) {
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "learning...");
+            } else if (const auto* map = midi_learn_->mapping_for(learn_target)) {
+                ImGui::TextDisabled("CC %u", static_cast<unsigned>(map->cc));
+            }
+        }
         ImGui::EndGroup();
         ImGui::PopID();
 

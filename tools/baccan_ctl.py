@@ -262,6 +262,113 @@ def main() -> int:
     p_markers.add_argument("args", nargs="*",
                            help="add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID")
 
+    p_clip = sub.add_parser(
+        "clip", help="Edit clips: split | merge | merge-all | duplicate | paste | rename | trim | params"
+    )
+    p_clip.add_argument("action", choices=["split", "merge", "merge-all", "duplicate", "paste", "rename", "trim", "params"])
+    p_clip.add_argument(
+        "args", nargs="*",
+        help="split TRACK CLIP BEAT | merge TRACK CLIP CLIP [CLIP ...] | merge-all TRACK | duplicate T:C [T:C ...] | paste BEAT T:C [T:C ...] | "
+             "rename TRACK CLIP NAME | trim TRACK CLIP NEW_START | params TRACK CLIP",
+    )
+    p_clip.add_argument("--offset", type=float, default=0.0, help="duplicate: shift in beats")
+    p_clip.add_argument("--target", type=int, default=0, help="paste: put every clip on this track")
+    p_clip.add_argument("--gain", type=float, help="params: clip gain in dB (audio clips)")
+    p_clip.add_argument("--fade-in", type=float, help="params: fade-in length in beats")
+    p_clip.add_argument("--fade-out", type=float, help="params: fade-out length in beats")
+
+    p_trackedit = sub.add_parser(
+        "track", help="Edit tracks: move TRACK INDEX | duplicate TRACK | color TRACK #RRGGBB | "
+                     "output TRACK GROUP|master | group TRACK... [--name NAME] | freeze TRACK | "
+                     "unfreeze TRACK | bounce TRACK"
+    )
+    p_trackedit.add_argument("action", choices=["move", "duplicate", "color", "output", "group",
+                                                "freeze", "unfreeze", "bounce"])
+    p_trackedit.add_argument("args", nargs="+")
+    p_trackedit.add_argument("--name", default="Group", help="group: name of the new Group track")
+
+    p_stems_out = sub.add_parser(
+        "export-stems",
+        help="Write one file per track (+ master) into a folder (M24): export-stems [DIR] [--format wav24|flac|...]",
+    )
+    p_stems_out.add_argument("directory", nargs="?", default=None)
+    p_stems_out.add_argument("--format", default="wav24")
+    p_stems_out.add_argument("--no-master", action="store_true")
+
+    p_cc = sub.add_parser(
+        "controller",
+        help="Draw a controller curve in a MIDI clip (M25): controller TRACK CLIP cc|bend [NUMBER] BEAT:VALUE ... "
+             "(VALUE 0..1; no points removes the lane)",
+    )
+    p_cc.add_argument("track", type=int)
+    p_cc.add_argument("clip", type=int)
+    p_cc.add_argument("kind", choices=["cc", "bend"])
+    p_cc.add_argument("rest", nargs="*", help="[NUMBER] then BEAT:VALUE pairs")
+
+    p_ml = sub.add_parser(
+        "midi-learn",
+        help="MIDI learn (M25): midi-learn set TRACK gain_db|pan|send_gain|device_param CC [--channel N] "
+             "[--slot N | --instrument] [--param ID|NAME] [--send N] | start ... | remove [ID] | list | inject CC VALUE [--channel N]",
+    )
+    p_ml.add_argument("action", choices=["set", "start", "remove", "list", "inject", "cancel"])
+    p_ml.add_argument("args", nargs="*")
+    p_ml.add_argument("--channel", type=int, default=None)
+    p_ml.add_argument("--slot", type=int, default=0)
+    p_ml.add_argument("--instrument", action="store_true")
+    p_ml.add_argument("--param", default=None)
+    p_ml.add_argument("--send", type=int, default=0)
+
+    p_ar = sub.add_parser("record-automation", help="Automation recording mode (M25): record-automation off|write|touch")
+    p_ar.add_argument("mode", choices=["off", "write", "touch"])
+
+    p_mi = sub.add_parser("midi-import", help="Import a Standard MIDI File (M25): midi-import FILE [--keep-tempo]")
+    p_mi.add_argument("path")
+    p_mi.add_argument("--keep-tempo", action="store_true", help="do not replace the tempo map with the file's")
+    p_me = sub.add_parser("midi-export", help="Write the project's MIDI clips to a Standard MIDI File")
+    p_me.add_argument("path")
+
+    p_tempo = sub.add_parser(
+        "tempo",
+        help="Tempo map (M25): tempo set BEAT BPM [--ramp] | tempo delete BEAT | tempo move FROM TO | "
+             "tempo signature BEAT NUM/DEN | tempo unsignature BEAT",
+    )
+    p_tempo.add_argument("action", choices=["set", "delete", "move", "signature", "unsignature"])
+    p_tempo.add_argument("args", nargs="+")
+    p_tempo.add_argument("--ramp", action="store_true", help="set: move linearly to the next point")
+
+    p_sc = sub.add_parser(
+        "sidechain",
+        help="Key an FX insert from a Source track (M24): sidechain TRACK SLOT KEY_TRACK|off  (TRACK 0 = Master)",
+    )
+    p_sc.add_argument("track", type=int, help="track holding the insert (0 = Master)")
+    p_sc.add_argument("slot", type=int, help="FX insert 0..3")
+    p_sc.add_argument("key", help="track id of the key signal, or 'off'")
+
+    p_preset = sub.add_parser(
+        "preset", help="User presets (M22): list TRACK | save TRACK NAME | load TRACK NAME | delete TRACK NAME"
+    )
+    p_preset.add_argument("action", choices=["list", "save", "load", "delete"])
+    p_preset.add_argument("track", type=int)
+    p_preset.add_argument("name", nargs="*", help="Preset name (save / load / delete)")
+    p_preset.add_argument("--slot", type=int, default=-1, help="-1 = instrument (default), 0..3 = FX insert")
+
+    p_quant = sub.add_parser("quantize", help="Quantize MIDI notes: quantize TRACK CLIP GRID_BEATS")
+    p_quant.add_argument("track", type=int)
+    p_quant.add_argument("clip", type=int)
+    p_quant.add_argument("grid", type=float, help="Grid in beats (0.25 = 1/16 note)")
+    p_quant.add_argument("--strength", type=float, default=1.0, help="0..1 (default 1)")
+    p_quant.add_argument("--notes", help="Comma-separated note ids (default: all notes)")
+
+    p_glide = sub.add_parser(
+        "glide",
+        help="Glide notes: glide TRACK CLIP NOTE_IDS [--start ST] [--end ST] (semitones; 0 0 = flat)",
+    )
+    p_glide.add_argument("track", type=int)
+    p_glide.add_argument("clip", type=int)
+    p_glide.add_argument("notes", help="Comma-separated note ids")
+    p_glide.add_argument("--start", type=float, help="Pitch offset at the note start (semitones)")
+    p_glide.add_argument("--end", type=float, help="Pitch offset at the note end (semitones)")
+
     p_settings = sub.add_parser(
         "settings",
         help="Show or change application settings (audio, midi, plugins, mcp, UI, library)",
@@ -589,6 +696,227 @@ def main() -> int:
                 print("Usage: markers add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID",
                       file=sys.stderr)
                 return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "clip":
+            a = args.args
+            ref = lambda s: {"track_id": int(s.split(":")[0]), "clip_id": int(s.split(":")[1])}
+            try:
+                if args.action == "split" and len(a) == 3:
+                    res = client.call_tool("clip_split", {"track_id": int(a[0]), "clip_id": int(a[1]),
+                                                          "at_beat": float(a[2])})
+                elif args.action == "merge" and len(a) >= 3:
+                    res = client.call_tool("clip_merge", {"track_id": int(a[0]),
+                                                          "clip_ids": [int(x) for x in a[1:]]})
+                elif args.action == "merge-all" and len(a) == 1:
+                    res = client.call_tool("track_merge_clips", {"track_id": int(a[0])})
+                elif args.action == "duplicate" and a:
+                    res = client.call_tool("clip_duplicate", {"clips": [ref(x) for x in a],
+                                                              "offset_beats": args.offset})
+                elif args.action == "paste" and len(a) >= 2:
+                    res = client.call_tool("clip_paste", {"at_beat": float(a[0]),
+                                                          "clips": [ref(x) for x in a[1:]],
+                                                          "target_track_id": args.target})
+                elif args.action == "rename" and len(a) >= 3:
+                    res = client.call_tool("clip_rename", {"track_id": int(a[0]), "clip_id": int(a[1]),
+                                                           "name": " ".join(a[2:])})
+                elif args.action == "trim" and len(a) == 3:
+                    res = client.call_tool("clip_trim_start", {"track_id": int(a[0]),
+                                                               "clip_id": int(a[1]),
+                                                               "new_start_beat": float(a[2])})
+                elif args.action == "params" and len(a) == 2:
+                    payload = {"track_id": int(a[0]), "clip_id": int(a[1])}
+                    if args.gain is not None:
+                        payload["gain_db"] = args.gain
+                    if args.fade_in is not None:
+                        payload["fade_in_beats"] = args.fade_in
+                    if args.fade_out is not None:
+                        payload["fade_out_beats"] = args.fade_out
+                    res = client.call_tool("clip_set_audio_params", payload)
+                else:
+                    raise ValueError("bad arguments")
+            except (ValueError, IndexError):
+                print("Usage: clip split TRACK CLIP BEAT | merge TRACK CLIP CLIP ... | merge-all TRACK | duplicate T:C ... | paste BEAT T:C ... | "
+                      "rename TRACK CLIP NAME | trim TRACK CLIP NEW_START | params TRACK CLIP "
+                      "[--gain DB] [--fade-in B] [--fade-out B]", file=sys.stderr)
+                return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "track":
+            a = args.args
+            try:
+                if args.action == "move" and len(a) == 2:
+                    res = client.call_tool("track_move", {"track_id": int(a[0]), "to_index": int(a[1])})
+                elif args.action == "duplicate" and len(a) == 1:
+                    res = client.call_tool("track_duplicate", {"track_id": int(a[0])})
+                elif args.action == "color" and len(a) == 2:
+                    hex_ = a[1].lstrip("#")
+                    rgba = int(hex_ + ("FF" if len(hex_) == 6 else ""), 16)
+                    res = client.call_tool("track_set_color", {"track_id": int(a[0]), "color_rgba": rgba})
+                elif args.action == "output" and len(a) == 2:
+                    target = 0 if a[1].lower() in ("master", "0") else int(a[1])
+                    res = client.call_tool("track_set_output", {"track_id": int(a[0]),
+                                                                "output_track_id": target})
+                elif args.action in ("freeze", "unfreeze", "bounce") and len(a) == 1:
+                    res = client.call_tool("track_" + args.action, {"track_id": int(a[0])})
+                elif args.action == "group" and len(a) >= 1:
+                    res = client.call_tool("track_group", {"track_ids": [int(x) for x in a],
+                                                           "name": args.name})
+                else:
+                    raise ValueError("bad arguments")
+            except (ValueError, IndexError):
+                print("Usage: track move TRACK INDEX | duplicate TRACK | color TRACK #RRGGBB | "
+                      "output TRACK GROUP|master | group TRACK... [--name NAME] | "
+                      "freeze TRACK | unfreeze TRACK | bounce TRACK",
+                      file=sys.stderr)
+                return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "export-stems":
+            payload = {"format": args.format, "include_master": not args.no_master}
+            if args.directory:
+                payload["directory"] = os.path.abspath(args.directory)
+            res = client.call_tool("export_stems", payload)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "midi-learn":
+            a = args.args
+            if args.action == "list":
+                print(json.dumps(client.read_resource("baccan://midi/mappings"), indent=2))
+                return 0
+            if args.action == "cancel":
+                res = client.call_tool("midi_learn_cancel", {})
+            elif args.action == "remove":
+                res = client.call_tool("midi_learn_remove", {"mapping_id": int(a[0])} if a else {})
+            elif args.action == "inject" and len(a) >= 2:
+                res = client.call_tool("midi_inject_cc", {"cc": int(a[0]), "value": int(a[1]),
+                                                          "channel": args.channel or 0})
+            elif args.action in ("set", "start") and len(a) >= (3 if args.action == "set" else 2):
+                payload = {"track_id": int(a[0]), "target": a[1]}
+                if args.action == "set":
+                    payload["cc"] = int(a[2])
+                    if args.channel is not None:
+                        payload["channel"] = args.channel
+                if a[1] == "device_param":
+                    if args.instrument:
+                        payload["slot_role"] = "instrument"
+                    else:
+                        payload["slot_index"] = args.slot
+                    if args.param is not None:
+                        key = "param_id" if args.param.isdigit() else "param_name"
+                        payload[key] = int(args.param) if args.param.isdigit() else args.param
+                if a[1] == "send_gain":
+                    payload["send_index"] = args.send
+                res = client.call_tool("midi_learn_set" if args.action == "set" else "midi_learn_start", payload)
+            else:
+                print("Usage: midi-learn set TRACK TARGET CC | start TRACK TARGET | remove [ID] | list | inject CC VALUE | cancel",
+                      file=sys.stderr)
+                return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if args.cmd == "controller":
+            rest = list(args.rest)
+            number = 1
+            if args.kind == "cc" and rest and ":" not in rest[0]:
+                number = int(rest.pop(0))
+            pts = []
+            for item in rest:
+                beat, value = item.split(":")
+                pts.append({"beat": float(beat), "value": float(value)})
+            res = client.call_tool("midi_set_controller", {"track_id": args.track, "clip_id": args.clip,
+                                                           "kind": "pitch_bend" if args.kind == "bend" else "cc",
+                                                           "number": number, "points": pts})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if args.cmd == "record-automation":
+            res = client.call_tool("automation_record_mode", {"mode": args.mode})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if args.cmd == "midi-import":
+            res = client.call_tool("midi_import", {"path": os.path.abspath(args.path), "replace_tempo": not args.keep_tempo})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if args.cmd == "midi-export":
+            res = client.call_tool("midi_export", {"path": os.path.abspath(args.path)})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "tempo":
+            a = args.args
+            try:
+                if args.action == "set" and len(a) == 2:
+                    res = client.call_tool("tempo_set_point", {"beat": float(a[0]), "bpm": float(a[1]), "ramp": args.ramp})
+                elif args.action == "delete" and len(a) == 1:
+                    res = client.call_tool("tempo_delete_point", {"beat": float(a[0])})
+                elif args.action == "move" and len(a) == 2:
+                    res = client.call_tool("tempo_move_point", {"from_beat": float(a[0]), "to_beat": float(a[1])})
+                elif args.action == "signature" and len(a) == 2:
+                    num, den = a[1].split("/")
+                    res = client.call_tool("signature_set", {"beat": float(a[0]), "numerator": int(num), "denominator": int(den)})
+                elif args.action == "unsignature" and len(a) == 1:
+                    res = client.call_tool("signature_delete", {"beat": float(a[0])})
+                else:
+                    raise ValueError("bad arguments")
+            except (ValueError, IndexError):
+                print("Usage: tempo set BEAT BPM [--ramp] | delete BEAT | move FROM TO | signature BEAT NUM/DEN | unsignature BEAT",
+                      file=sys.stderr)
+                return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "sidechain":
+            key = 0 if args.key.lower() in ("off", "none", "0") else int(args.key)
+            res = client.call_tool("plugin_set_sidechain", {"track_id": args.track,
+                                                            "slot_index": args.slot,
+                                                            "key_track_id": key})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "preset":
+            name = " ".join(args.name)
+            base = {"track_id": args.track, "slot_index": args.slot}
+            if args.action == "list":
+                res = client.call_tool("plugin_list_presets", base)
+                if res.get("ok"):
+                    print(f"Plugin {res['plugin_id']}")
+                    for f in res.get("factory", []):
+                        print(f"  factory  #{f['index']:<3} {f['name']}")
+                    for u in res.get("user", []):
+                        print(f"  user           {u['name']}")
+                    return 0
+            elif not name:
+                print("Usage: preset save|load|delete TRACK NAME [--slot N]", file=sys.stderr)
+                return 2
+            elif args.action == "save":
+                res = client.call_tool("plugin_save_preset", {**base, "name": name})
+            elif args.action == "load":
+                res = client.call_tool("plugin_load_preset", {**base, "preset_name": name})
+            else:
+                res = client.call_tool("plugin_delete_preset", {**base, "name": name})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "quantize":
+            payload = {"track_id": args.track, "clip_id": args.clip, "grid_beats": args.grid,
+                       "strength": args.strength}
+            if args.notes:
+                payload["note_ids"] = [int(x) for x in args.notes.split(",") if x]
+            res = client.call_tool("midi_quantize", payload)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "glide":
+            payload = {"track_id": args.track, "clip_id": args.clip,
+                       "note_ids": [int(x) for x in args.notes.split(",") if x]}
+            if args.start is not None:
+                payload["bend_start"] = args.start
+            if args.end is not None:
+                payload["bend_end"] = args.end
+            res = client.call_tool("midi_set_glide", payload)
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
 

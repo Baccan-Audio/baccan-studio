@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/tempo_map.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +36,15 @@ public:
         return recording_.load(std::memory_order_acquire);
     }
 
+    /// Tempo map used by the **main-thread** conversions below (UI, offline setup). The audio
+    /// thread never reads it: it uses the map of the active `GraphPlan` through the overloads that
+    /// take a `TempoMap` (D-017). Main thread only.
+    void set_tempo_map(core::TempoMap map) { ui_map_ = std::move(map); }
+    [[nodiscard]] const core::TempoMap& tempo_map() const noexcept { return ui_map_; }
+    /// Convenience (tests): a constant tempo, clamped to [kMinBpm, kMaxBpm]. Main thread only.
     void set_bpm(double bpm) noexcept;
-    [[nodiscard]] double bpm() const noexcept { return bpm_.load(std::memory_order_acquire); }
+    /// Tempo at beat 0 of the main-thread map.
+    [[nodiscard]] double bpm() const noexcept { return ui_map_.base_bpm(); }
 
     void set_sample_rate(double sample_rate) noexcept;
     [[nodiscard]] double sample_rate() const noexcept {
@@ -78,17 +87,29 @@ public:
     /// Stops playback/recording and rewinds to sample 0.
     void stop_and_rewind() noexcept;
 
-    /// Called by the RT thread once per audio block. Advances sample position when playing.
-    void advance(std::uint32_t nframes) noexcept;
+    /// Called by the RT thread once per audio block with the active plan's tempo map. Advances the
+    /// sample position when playing (loop wrap included).
+    void advance(std::uint32_t nframes, const core::TempoMap& map) noexcept;
 
+    /// Main-thread / offline convenience: advances with the main-thread map. The audio thread must
+    /// use the overload above.
+    void advance(std::uint32_t nframes) noexcept { advance(nframes, ui_map_); }
+
+    // ---- Conversions. The overloads with a `map` are RT-safe (pass the active plan's map); the
+    // ---- ones without use the main-thread map and must not be called from the audio thread.
     /// Current playhead position in quarter-note beats.
-    [[nodiscard]] double beat_position() const noexcept;
-
-    /// Converts a beat position to samples at the current BPM and sample rate.
-    [[nodiscard]] std::uint64_t beats_to_samples(double beats) const noexcept;
-
-    /// Converts a sample count to quarter-note beats at the current BPM and sample rate.
-    [[nodiscard]] double samples_to_beats(std::uint64_t samples) const noexcept;
+    [[nodiscard]] double beat_position(const core::TempoMap& map) const noexcept;
+    [[nodiscard]] double beat_position() const noexcept { return beat_position(ui_map_); }
+    /// Converts a beat position to samples at the sample rate.
+    [[nodiscard]] std::uint64_t beats_to_samples(double beats, const core::TempoMap& map) const noexcept;
+    [[nodiscard]] std::uint64_t beats_to_samples(double beats) const noexcept {
+        return beats_to_samples(beats, ui_map_);
+    }
+    /// Converts a sample count to quarter-note beats.
+    [[nodiscard]] double samples_to_beats(std::uint64_t samples, const core::TempoMap& map) const noexcept;
+    [[nodiscard]] double samples_to_beats(std::uint64_t samples) const noexcept {
+        return samples_to_beats(samples, ui_map_);
+    }
 
     /// Formats the current position as "bar.beat.tick" (1-based bar & beat, 0..959 tick) without
     /// heap allocation.
@@ -98,7 +119,7 @@ private:
     std::atomic<bool> playing_{false};
     std::atomic<bool> recording_{false};
     std::atomic<bool> metronome_enabled_{false};
-    std::atomic<double> bpm_{kDefaultBpm};
+    core::TempoMap ui_map_{kDefaultBpm};
     std::atomic<double> sample_rate_{kDefaultSampleRate};
     std::atomic<std::uint64_t> sample_pos_{0};
     std::atomic<std::uint8_t> time_sig_num_{4};

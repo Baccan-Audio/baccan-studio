@@ -175,6 +175,9 @@ void BasicSynth::reset() noexcept {
         v = Voice{};
     }
     lfo_phase_ = 0.0F;
+    bend_semitones_ = 0.0F;
+    mod_wheel_ = 0.0F;
+    sustain_down_ = false;
 }
 
 ParamInfo BasicSynth::param_info(std::uint32_t index) const noexcept {
@@ -330,6 +333,37 @@ void BasicSynth::handle_note_event(const NoteEvent& ev) noexcept {
     case NoteEventType::AllNotesOff:
         all_notes_off();
         break;
+    case NoteEventType::NoteTuning:
+        for (Voice& v : voices_) { // glide notes: the voices of that key follow the curve
+            if (v.active && v.key == ev.key && v.channel == ev.channel &&
+                v.env_stage != EnvStage::Release) {
+                v.tuning_target = std::clamp(ev.velocity, -48.0F, 48.0F);
+                if (v.tuning_fresh) { // the note's first tuning is its starting pitch: no scoop
+                    v.tuning = v.tuning_target;
+                    v.tuning_fresh = false;
+                }
+            }
+        }
+        break;
+    case NoteEventType::PitchBend:
+        bend_semitones_ = std::clamp(ev.velocity, -1.0F, 1.0F) * kBendRangeSemitones;
+        break;
+    case NoteEventType::ControlChange:
+        if (ev.key == 1) {
+            mod_wheel_ = std::clamp(ev.velocity, 0.0F, 1.0F);
+        } else if (ev.key == 64) {
+            const bool down = ev.velocity >= 0.5F;
+            if (sustain_down_ && !down) {
+                for (Voice& v : voices_) { // pedal up: release the notes that were being held
+                    if (v.active && v.held_by_pedal) {
+                        v.held_by_pedal = false;
+                        v.env_stage = EnvStage::Release;
+                    }
+                }
+            }
+            sustain_down_ = down;
+        }
+        break;
     }
 }
 
@@ -369,6 +403,10 @@ void BasicSynth::note_on(std::uint8_t channel, std::uint8_t key, float velocity)
     last_triggered_key_ = static_cast<float>(key);
     target->start_order = ++voice_counter_;
     target->env_stage   = EnvStage::Attack;
+    target->held_by_pedal = false;
+    target->tuning        = 0.0F;
+    target->tuning_target = 0.0F;
+    target->tuning_fresh  = true;
 
     if (!was_active) {
         for (std::size_t u = 0; u < kMaxUnisonVoices; ++u) {
@@ -391,13 +429,19 @@ void BasicSynth::note_on(std::uint8_t channel, std::uint8_t key, float velocity)
 void BasicSynth::note_off(std::uint8_t channel, std::uint8_t key) noexcept {
     for (Voice& v : voices_) {
         if (v.active && v.key == key && v.channel == channel && v.env_stage != EnvStage::Release) {
-            v.env_stage = EnvStage::Release;
+            if (sustain_down_) {
+                v.held_by_pedal = true; // keep sounding until the pedal is released
+            } else {
+                v.env_stage = EnvStage::Release;
+            }
         }
     }
 }
 
 void BasicSynth::all_notes_off() noexcept {
+    sustain_down_ = false;
     for (Voice& v : voices_) {
+        v.held_by_pedal = false;
         if (v.active) {
             v.env_stage = EnvStage::Release;
         }
@@ -432,6 +476,10 @@ void BasicSynth::process(const ProcessContext& ctx) noexcept {
     const float glide_coeff          = (glide_ms <= 0.5F)
                                            ? 1.0F
                                            : (1.0F - std::exp(-1.0F / (sr * glide_ms * 0.001F)));
+
+    // Per-note tuning (glide notes) follows its target with a ~4 ms one-pole smoother, which rounds
+    // the staircase of tuning events into a continuous slide.
+    const float tuning_coeff = 1.0F - std::exp(-1.0F / (sr * 0.004F));
 
     const float vel_sens = params_[VelocitySens].load(std::memory_order_relaxed);
 
@@ -494,7 +542,7 @@ void BasicSynth::process(const ProcessContext& ctx) noexcept {
         const float base_cutoff_hz = map_cutoff_hz(cutoff_norm);
         const float svf_k          = 2.0F - 2.0F * res;
         const float mod_pw         = std::clamp(pw_base + (lfo_val * lfo_depth * 0.25F), 0.08F, 0.92F);
-        const float lfo_pitch_semi = lfo_val * lfo_depth * 0.15F;
+        const float lfo_pitch_semi = lfo_val * (lfo_depth * 0.15F + mod_wheel_ * 0.5F);
 
         float mix_l = 0.0F;
         float mix_r = 0.0F;
@@ -537,11 +585,12 @@ void BasicSynth::process(const ProcessContext& ctx) noexcept {
             }
 
             v.current_key += glide_coeff * (static_cast<float>(v.key) - v.current_key);
+            v.tuning += tuning_coeff * (v.tuning_target - v.tuning);
 
             const float base_pitch1 =
-                v.current_key + static_cast<float>(octave_shift1 * 12) + fine_semitones + lfo_pitch_semi;
+                v.current_key + v.tuning + static_cast<float>(octave_shift1 * 12) + fine_semitones + lfo_pitch_semi + bend_semitones_;
             const float base_pitch2 =
-                v.current_key + static_cast<float>(octave_shift2 * 12) + osc2_detune_semis + lfo_pitch_semi;
+                v.current_key + v.tuning + static_cast<float>(octave_shift2 * 12) + osc2_detune_semis + lfo_pitch_semi + bend_semitones_;
 
             float voice_l = 0.0F;
             float voice_r = 0.0F;

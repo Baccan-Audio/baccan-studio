@@ -434,7 +434,9 @@ void BrowserPanel::add_sample_as_clip(const SampleEntry& entry) const {
     const double dur_sec =
         static_cast<double>(buf->frame_count()) /
         std::max(1.0, static_cast<double>(buf->sample_rate));
-    const double dur_beats = std::max(0.25, dur_sec * (proj.transport.bpm / 60.0));
+    const auto tempo = proj.transport.tempo_map();
+    const double dur_beats = std::max(
+        0.25, tempo.beat_at_seconds(tempo.seconds_at(start_beat) + dur_sec) - start_beat);
     (void)bus_.create_audio_clip(target_tid, entry.path.stem().string(), start_beat, dur_beats,
                                  entry.path_str, std::move(buf));
 }

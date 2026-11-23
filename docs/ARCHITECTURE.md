@@ -19,7 +19,7 @@ flowchart TB
     end
     subgraph RT["Real-time audio thread (JACK/PipeWire)"]
         AE["AudioEngine::process"]
-        AG["AudioGraph: Source → Aux → Master"]
+        AG["AudioGraph: Source → Group → Aux → Master"]
     end
     Maint["Maintenance thread (graveyard)"]
     AIW["AiDspWorkerPool (Layer 2, post-0.1)"]
