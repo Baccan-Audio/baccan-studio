@@ -355,6 +355,60 @@ TEST_CASE("MCP settings resource and settings_set tool use the host bridge", "[m
     CHECK(payload["vsync"] == false);
 }
 
+TEST_CASE("MCP project_set_title is undoable and project_save writes the project", "[mcp][project]") {
+    Fixture f;
+    const std::string original = f.bus.model().title;
+
+    // Title: one undo step, empty titles rejected, unchanged titles accepted as no-ops.
+    auto res = call_tool(f.mcp, "project_set_title", {{"title", "Scrapyard Orbit"}});
+    REQUIRE(res["ok"].get<bool>());
+    CHECK(res["changed"].get<bool>());
+    CHECK(f.bus.model().title == "Scrapyard Orbit");
+    CHECK_FALSE(call_tool(f.mcp, "project_set_title", {{"title", "Scrapyard Orbit"}})["changed"].get<bool>());
+    CHECK(call_tool(f.mcp, "project_set_title", {{"title", ""}}).contains("error"));
+    REQUIRE(call_tool(f.mcp, "command_undo", json::object())["ok"].get<bool>());
+    CHECK(f.bus.model().title == original);
+    REQUIRE(call_tool(f.mcp, "command_redo", json::object())["ok"].get<bool>());
+    CHECK(f.bus.model().title == "Scrapyard Orbit");
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("baccan_mcp_save_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    // Headless (no host saver): a path is required; `.baccan` is appended and a container written.
+    CHECK(call_tool(f.mcp, "project_save", json::object()).contains("error"));
+    res = call_tool(f.mcp, "project_save", {{"path", (dir / "song").string()}});
+    REQUIRE(res["ok"].get<bool>());
+    const std::filesystem::path written = res["path"].get<std::string>();
+    CHECK(written == dir / "song.baccan");
+    std::string err;
+    const auto loaded = baccan::core::load_project_file(written, &err);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->title == "Scrapyard Orbit");
+
+    // Host saver: the request is forwarded as-is and its errors are reported.
+    std::filesystem::path seen{"unset"};
+    f.mcp.set_project_saver([&seen, &dir](const std::filesystem::path& requested, std::filesystem::path& saved,
+                                         std::string& error) {
+        seen = requested;
+        if (requested.empty()) {
+            error = "never saved";
+            return false;
+        }
+        saved = dir / "via_host.baccan";
+        return true;
+    });
+    res = call_tool(f.mcp, "project_save", json::object());
+    CHECK(seen.empty());
+    CHECK(res["error"] == "never saved");
+    res = call_tool(f.mcp, "project_save", {{"path", "x"}});
+    CHECK(seen == "x");
+    CHECK(res["path"] == (dir / "via_host.baccan").string());
+
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("MCP loop and marker tools (M14)", "[mcp][m14]") {
     Fixture f;
     auto r = call_tool(f.mcp, "transport_set_loop",

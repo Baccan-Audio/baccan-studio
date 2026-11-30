@@ -1,4 +1,6 @@
 #include "ui/panels/device_panel.hpp"
+
+#include "audio/sampler_service.hpp"
 #include "ui/midi_learn_menu.hpp"
 
 #include "audio/device_presets.hpp"
@@ -18,7 +20,8 @@ namespace baccan::ui {
 
 DevicePanel::DevicePanel(audio::AudioEngine& engine, core::CommandBus& command_bus) noexcept
     : engine_(engine)
-    , bus_(command_bus) {
+    , bus_(command_bus)
+    , drum_pads_(engine, command_bus) {
 }
 
 void DevicePanel::select_slot(std::uint32_t track_id, int slot_index) noexcept {
@@ -151,7 +154,7 @@ void DevicePanel::draw() {
     const char* current_dev_name =
         dev != nullptr ? dev->name() : (loading ? "Loading plugin..." : "(Empty Slot)");
     if (ImGui::BeginCombo("##device_loader", current_dev_name)) {
-        const auto all_plugins = plugins::PluginScanner::global().descriptors();
+        const auto all_plugins = plugins::PluginScanner::global().listed_descriptors();
         const bool want_instrument = (selected_slot_index_ == -1);
 
         for (const auto& pd : all_plugins) {
@@ -334,6 +337,18 @@ void DevicePanel::draw() {
         }
     }
 
+    if (dev != nullptr && plugin_editors_ != nullptr && dev->has_imgui_editor()) { // M26
+        ImGui::SameLine();
+        const bool is_open = plugin_editors_->is_open(strip->track_id(), selected_slot_index_);
+        if (ImGui::SmallButton(is_open ? "Close editor" : "Open editor")) {
+            if (is_open) {
+                plugin_editors_->close(strip->track_id(), selected_slot_index_);
+            } else {
+                plugin_editors_->open(strip->track_id(), selected_slot_index_);
+            }
+        }
+    }
+
     if (dev != nullptr && dev->has_gui() && plugin_windows_ != nullptr) {
         ImGui::SameLine();
         const bool is_open = plugin_windows_->is_window_open(dev);
@@ -363,18 +378,136 @@ void DevicePanel::draw() {
     draw_piano_strip(engine_.active_midi_track_id());
 }
 
+void DevicePanel::draw_parameter(audio::ChannelStrip& strip, audio::AudioDevice& device,
+                                 const audio::ParamInfo& info) {
+    const float scale = ImGui::GetStyle().FontScaleDpi;
+    float val = device.get_param_normalized(info.id);
+    char formatted[48]{};
+    device.format_param(info.id, val, formatted, sizeof(formatted));
+
+    ImGui::PushID(static_cast<int>(info.id));
+    ImGui::BeginGroup();
+    widgets::KnobExtras extras;
+    const auto format_fn = [&device, id = info.id](float v, char* buf, std::size_t size) {
+        device.format_param(id, v, buf, size);
+    };
+    extras.hooks.format = format_fn;
+    extras.hooks.parse = [&device, id = info.id, format_fn](const char* text, float* out) {
+        float parsed = 0.0F;
+        if (device.parse_param_text(id, text, parsed) ||
+            core::parse_param_text(format_fn, text, parsed)) {
+            *out = std::clamp(parsed, 0.0F, 1.0F);
+            return true;
+        }
+        return false;
+    };
+    const audio::MidiLearn::Target learn_target{core::AutomationTargetKind::DeviceParam, strip.track_id(),
+                                                selected_slot_index_, info.id};
+    extras.hooks.menu_extra = midi_learn_menu(midi_learn_, bus_, learn_target);
+    if (widgets::knob(info.name, &val, 0.0F, 1.0F, info.default_normalized, "%.2f",
+                      40.0F * scale, &extras)) {
+        if (extras.committed) {
+            bus_.break_coalescing();
+        }
+        bus_.set_device_param(strip.track_id(), selected_slot_index_, info.id, val,
+                              !extras.committed);
+        if (extras.committed) {
+            bus_.break_coalescing();
+        }
+        engine_.submit_command(audio::EngineCommand::make_device_param(
+            strip.track_id(), static_cast<std::int8_t>(selected_slot_index_), info.id, val));
+        device.format_param(info.id, val, formatted, sizeof(formatted));
+    }
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", formatted);
+    if (midi_learn_ != nullptr) { // M25: tiny badge for bound / learning controls
+        if (midi_learn_->learning_target().has_value() && *midi_learn_->learning_target() == learn_target) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "learning...");
+        } else if (const auto* map = midi_learn_->mapping_for(learn_target)) {
+            ImGui::TextDisabled("CC %u", static_cast<unsigned>(map->cc));
+        }
+    }
+    ImGui::EndGroup();
+    ImGui::PopID();
+}
+
+void DevicePanel::draw_sampler_summary(std::uint32_t track_id) {
+    const core::TrackModel* track = bus_.model().find_track(track_id);
+    if (track == nullptr || !track->instrument.has_value() || !core::is_sampler(*track->instrument)) {
+        return;
+    }
+    const std::size_t zones = track->instrument->samples.size();
+    const std::string first = zones == 0 ? std::string("No sample: open the sampler, or drop an audio file here")
+                              : zones == 1 ? track->instrument->samples.front().name
+                                           : std::to_string(zones) + " zones";
+    const bool frozen = track->frozen;
+    if (ImGui::Button("Open Sampler") && open_sampler_) {
+        open_sampler_(track_id);
+    }
+    ImGui::SetItemTooltip("Waveform, loop points, slices, zones and recording");
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", first.c_str());
+    if (!frozen && ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("BACCAN_WAV_PATH")) {
+            const auto* path = static_cast<const char*>(payload->Data);
+            if (path != nullptr && payload->DataSize > 1) {
+                const std::filesystem::path file(path);
+                if (audio::sampler::load_sample(bus_, track_id, file).ok && open_sampler_) {
+                    open_sampler_(track_id);
+                }
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+}
+
+void DevicePanel::draw_player_summary(std::uint32_t track_id) {
+    const core::TrackModel* track = bus_.model().find_track(track_id);
+    if (track == nullptr || !track->instrument.has_value() || !core::is_player(*track->instrument)) {
+        return;
+    }
+    if (ImGui::Button("Open Player") && open_player_) {
+        open_player_(track_id);
+    }
+    ImGui::SetItemTooltip("Pick a sound, see who made it, shape it");
+    ImGui::SameLine();
+    const auto& sound = track->instrument->sound;
+    if (sound.has_value()) {
+        ImGui::TextDisabled("%s  -  %s", sound->instrument_name.c_str(),
+                            sound->authors.empty() ? "author not stated" : sound->authors.front().c_str());
+    } else {
+        ImGui::TextDisabled("No sound loaded: open the player");
+    }
+}
+
 void DevicePanel::draw_parameters(audio::ChannelStrip& strip, audio::AudioDevice& device) {
     const float scale = ImGui::GetStyle().FontScaleDpi;
     const float cell_w = 88.0F * scale;
+    const std::uint32_t count = device.param_count();
+
+    // Devices with sample slots (the drum machine) get the pad editor first; the parameters that
+    // shape one slot's sample are shown there instead of in the grid below.
+    const bool has_slots = device.sample_slot_count() > 0U && selected_slot_index_ == -1;
+    if (has_slots) {
+        drum_pads_.draw(strip.track_id(), device, [&](const audio::ParamInfo& info) {
+            draw_parameter(strip, device, info);
+        });
+    }
+    if (device.accepts_sample_zones() && selected_slot_index_ == -1) {
+        draw_sampler_summary(strip.track_id());
+        draw_player_summary(strip.track_id());
+    }
+
     const float avail_w = ImGui::GetContentRegionAvail().x;
     const int cols = std::max(1, static_cast<int>(avail_w / cell_w));
-    const std::uint32_t count = device.param_count();
 
     std::string_view current_group;
     int col_in_group = 0;
 
     for (std::uint32_t i = 0; i < count; ++i) {
         const audio::ParamInfo info = device.param_info(i);
+        if (has_slots && info.sample_slot >= 0) {
+            continue;
+        }
         const std::string_view grp = (info.group != nullptr && *info.group != '\0')
                                          ? std::string_view(info.group)
                                          : std::string_view("General");
@@ -387,53 +520,7 @@ void DevicePanel::draw_parameters(audio::ChannelStrip& strip, audio::AudioDevice
             col_in_group = 0;
         }
 
-        float val = device.get_param_normalized(info.id);
-        char formatted[48]{};
-        device.format_param(info.id, val, formatted, sizeof(formatted));
-
-        ImGui::PushID(static_cast<int>(info.id));
-        ImGui::BeginGroup();
-        widgets::KnobExtras extras;
-        const auto format_fn = [&device, id = info.id](float v, char* buf, std::size_t size) {
-            device.format_param(id, v, buf, size);
-        };
-        extras.hooks.format = format_fn;
-        extras.hooks.parse = [&device, id = info.id, format_fn](const char* text, float* out) {
-            float parsed = 0.0F;
-            if (device.parse_param_text(id, text, parsed) ||
-                core::parse_param_text(format_fn, text, parsed)) {
-                *out = std::clamp(parsed, 0.0F, 1.0F);
-                return true;
-            }
-            return false;
-        };
-        const audio::MidiLearn::Target learn_target{core::AutomationTargetKind::DeviceParam, strip.track_id(),
-                                                    selected_slot_index_, info.id};
-        extras.hooks.menu_extra = midi_learn_menu(midi_learn_, bus_, learn_target);
-        if (widgets::knob(info.name, &val, 0.0F, 1.0F, info.default_normalized, "%.2f",
-                          40.0F * scale, &extras)) {
-            if (extras.committed) {
-                bus_.break_coalescing();
-            }
-            bus_.set_device_param(strip.track_id(), selected_slot_index_, info.id, val,
-                                  !extras.committed);
-            if (extras.committed) {
-                bus_.break_coalescing();
-            }
-            engine_.submit_command(audio::EngineCommand::make_device_param(
-                strip.track_id(), static_cast<std::int8_t>(selected_slot_index_), info.id, val));
-            device.format_param(info.id, val, formatted, sizeof(formatted));
-        }
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", formatted);
-        if (midi_learn_ != nullptr) { // M25: tiny badge for bound / learning controls
-            if (midi_learn_->learning_target().has_value() && *midi_learn_->learning_target() == learn_target) {
-                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "learning...");
-            } else if (const auto* map = midi_learn_->mapping_for(learn_target)) {
-                ImGui::TextDisabled("CC %u", static_cast<unsigned>(map->cc));
-            }
-        }
-        ImGui::EndGroup();
-        ImGui::PopID();
+        draw_parameter(strip, device, info);
 
         ++col_in_group;
         const bool next_same_group =

@@ -2,6 +2,7 @@
 
 #include "core/project_model.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -16,6 +17,19 @@ namespace baccan::core {
 /// WSOLA time-stretch: returns a buffer `1 / rate` times as long as `in` with the same pitch.
 /// `rate` is clamped to [0.25, 4]. Non-RT (allocates).
 std::shared_ptr<AudioClipBuffer> time_stretch(const AudioClipBuffer& in, double rate);
+
+/// The same along a time warp (clips that follow the tempo, D-022): a buffer `output_seconds` long
+/// that plays at output second `u` what `in` holds around second `source_at_output(u)` (increasing),
+/// with the same pitch. Unlike `time_stretch` it keeps attacks (drum hits) whole and on time.
+/// `keep_going`, when set, is polled with the progress (0..1); returning false abandons the work. Null when abandoned,
+/// or when the result would be longer than kMaxStretchedSeconds. Non-RT (allocates).
+/// The longest audio a tempo stretch makes: as long as the longest file that is decoded (AUDIT_2 M6:
+/// a received project could ask for a hundred hours).
+inline constexpr double kMaxStretchedSeconds = 2.0 * 3600.0;
+
+std::shared_ptr<AudioClipBuffer> time_warp(const AudioClipBuffer& in, double output_seconds,
+                                           const std::function<double(double)>& source_at_output,
+                                           const std::function<bool(float)>& keep_going = {});
 
 /// Returns the buffer a clip should play: the source itself, or a time-stretched rendering
 /// (cached by `cache_key` + rate so clips sharing a sample share the memory). Non-RT.

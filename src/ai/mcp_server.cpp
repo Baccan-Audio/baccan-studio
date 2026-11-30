@@ -1,5 +1,13 @@
 #include "ai/mcp_server.hpp"
+#include "ai/mcp_listen.hpp"
+#include "ai/mcp_refusals.hpp"
+#include "ai/mcp_schema.hpp"
+#include "ai/mcp_tune.hpp"
+#include "ai/mcp_drums.hpp"
+#include "ai/mcp_sampler.hpp"
 #include "audio/device_presets.hpp"
+#include "core/app_settings.hpp"
+#include "core/param_text.hpp"
 #include "core/user_presets.hpp"
 
 #include "ai/ai_dsp_worker_pool.hpp"
@@ -9,17 +17,23 @@
 #include "core/flp_import.hpp"
 #include "core/midi_file.hpp"
 #include "core/paths.hpp"
+#include "core/project_io.hpp"
+#include "core/project_harmony.hpp"
+#include "core/sample_library.hpp"
+#include "core/project_session.hpp"
 #include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
 
 #include <nlohmann/json.hpp>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -38,29 +52,6 @@ namespace baccan::ai {
 namespace {
 
 using json = nlohmann::json;
-
-std::string make_param_slug(std::string_view name) {
-    std::string slug;
-    slug.reserve(name.size());
-    bool prev_underscore = true;
-    for (const char c : name) {
-        const auto uc = static_cast<unsigned char>(c);
-        if ((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9')) {
-            slug.push_back(c);
-            prev_underscore = false;
-        } else if (uc >= 'A' && uc <= 'Z') {
-            slug.push_back(static_cast<char>(uc - 'A' + 'a'));
-            prev_underscore = false;
-        } else if (!prev_underscore) {
-            slug.push_back('_');
-            prev_underscore = true;
-        }
-    }
-    if (!slug.empty() && slug.back() == '_') {
-        slug.pop_back();
-    }
-    return slug;
-}
 
 bool equals_case_insensitive(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) {
@@ -93,12 +84,12 @@ bool contains_case_insensitive(std::string_view haystack, std::string_view needl
 std::optional<std::uint32_t> resolve_param_id_by_name(
     const audio::AudioDevice& dev,
     std::string_view          query) {
-    const std::string query_slug = make_param_slug(query);
+    const std::string query_slug = core::param_slug(query);
     const std::uint32_t count = dev.param_count();
     for (std::uint32_t i = 0; i < count; ++i) {
         const audio::ParamInfo info = dev.param_info(i);
         if (equals_case_insensitive(info.name, query) ||
-            make_param_slug(info.name) == query_slug) {
+            core::param_slug(info.name) == query_slug) {
             return info.id;
         }
     }
@@ -151,6 +142,52 @@ std::optional<std::uint32_t> parse_u32(std::string_view sv) noexcept {
     return std::nullopt;
 }
 
+/// `baccan://analysis/harmony[?tracks=1,2&clips=3]`: nullopt for a malformed query (a typo must not
+/// silently analyse the whole project).
+std::optional<core::HarmonySelection> parse_harmony_query(std::string_view uri) {
+    constexpr std::string_view kBase = "baccan://analysis/harmony";
+    if (!uri.starts_with(kBase)) {
+        return std::nullopt;
+    }
+    uri.remove_prefix(kBase.size());
+    core::HarmonySelection out;
+    if (uri.empty()) {
+        return out;
+    }
+    if (uri.front() != '?') {
+        return std::nullopt;
+    }
+    uri.remove_prefix(1);
+    while (!uri.empty()) {
+        const std::size_t amp = uri.find('&');
+        const std::string_view pair = uri.substr(0, amp);
+        uri = amp == std::string_view::npos ? std::string_view{} : uri.substr(amp + 1);
+        const std::size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view name = pair.substr(0, eq);
+        std::string_view value = pair.substr(eq + 1);
+        if (name != "tracks" && name != "clips") {
+            return std::nullopt;
+        }
+        std::vector<std::uint32_t>& ids = name == "tracks" ? out.track_ids : out.clip_ids;
+        while (true) {
+            const std::size_t comma = value.find(',');
+            const auto id = parse_u32(value.substr(0, comma));
+            if (!id.has_value()) {
+                return std::nullopt;
+            }
+            ids.push_back(*id);
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            value.remove_prefix(comma + 1);
+        }
+    }
+    return out;
+}
+
 json make_jsonrpc_result(const json& id, json result) {
     return json{
         {"jsonrpc", "2.0"},
@@ -173,6 +210,385 @@ json make_tool_response(const json& payload, bool is_error = false) {
         {"structuredContent", payload},
         {"isError", is_error},
     };
+}
+
+/// Units of the normalized 0..1 values tools take, for descriptions and error messages.
+constexpr const char* kParamUnits =
+    "plugin parameter values are normalized, not Hz, dB or seconds: read the current value and its "
+    "display from baccan://plugins/{instance_id}/parameters";
+constexpr const char* kAutomationUnits =
+    "automation values are normalized: volume and send level 0 = -60 dB, 0.909 = 0 dB, 1 = +6 dB; "
+    "pan 0 = left, 0.5 = centre, 1 = right; device_param = the parameter's normalized value";
+
+/// A normalized argument. A value outside 0..1 (usually Hz or dB sent by mistake) is refused with
+/// `units` in the message, never clamped in silence; only rounding noise is absorbed.
+std::optional<float> normalized_value(const json& value, std::string_view what, const char* units,
+                                      std::string& error) {
+    constexpr double kSlack = 1e-6;
+    if (!value.is_number()) {
+        error = std::string(what) + " must be a number from 0 to 1: " + units;
+        return std::nullopt;
+    }
+    const double v = value.get<double>();
+    if (!std::isfinite(v) || v < -kSlack || v > 1.0 + kSlack) {
+        error = std::string(what) + " " + value.dump() + " is outside 0..1: " + units; // as it was sent
+        return std::nullopt;
+    }
+    return static_cast<float>(std::clamp(v, 0.0, 1.0));
+}
+
+/// A value in physical units that the project limits to [lo, hi]: applied clamped, and the reply
+/// says so in `clamped`.
+float limited(float requested, float lo, float hi, const char* name, json& clamped) {
+    const float applied = std::clamp(requested, lo, hi);
+    if (applied != requested) {
+        clamped.push_back({{"argument", name},
+                           {"requested", requested},
+                           {"applied", applied},
+                           {"min", lo},
+                           {"max", hi}});
+    }
+    return applied;
+}
+
+json automation_points_schema() {
+    json beat = {{"type", "number"}, {"description", "Timeline position in beats"}};
+    json value = {{"type", "number"}, {"minimum", 0}, {"maximum", 1}};
+    value["description"] = std::string("0..1; ") + kAutomationUnits;
+    json point = {{"type", "object"}, {"required", json::array({"beat", "value"})}};
+    point["properties"] = {{"beat", std::move(beat)}, {"value", std::move(value)}};
+    json points = {{"type", "array"}, {"description", "Every value must be 0..1, else nothing changes"}};
+    points["items"] = std::move(point);
+    return points;
+}
+
+/// Whether a device can be made from this id: built-in (also the old `builtin.*` ids) or a plugin
+/// the scanner found working.
+bool is_known_plugin_id(const std::string& plugin_id) {
+    return audio::create_builtin_device(plugin_id, false) != nullptr ||
+           plugins::PluginScanner::global().find_descriptor(plugin_id).has_value();
+}
+
+/// The first name in `object` that is not in `known`, as `"name"`; empty when all are known.
+std::string unknown_field(const json& object, std::initializer_list<std::string_view> known) {
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        if (std::ranges::find(known, std::string_view(it.key())) == known.end()) {
+            return json(it.key()).dump();
+        }
+    }
+    return {};
+}
+
+/// A value as it was sent, shortened for an error message.
+std::string shown(const json& value) {
+    std::string text = value.dump(-1, ' ', false, json::error_handler_t::replace);
+    if (text.size() > 48) {
+        text.resize(48);
+        text += "...";
+    }
+    return text;
+}
+
+constexpr const char* kNoteShape = "a note is {pitch, start_beat, length_beats, velocity} (also bend_start, bend_end)";
+
+/// The notes of `clip_create_midi`. A note that is not exactly what it says refuses the whole clip: a
+/// default put in its place would be a note nobody wrote.
+std::optional<std::vector<core::MidiNote>> read_midi_notes(const json& args, json& clamped, std::string& error) {
+    const auto list = args.find("notes_array");
+    if (list == args.end() || !list->is_array()) {
+        error = std::string("notes_array is required, an array of notes: ") + kNoteShape;
+        return std::nullopt;
+    }
+    std::vector<core::MidiNote> notes;
+    notes.reserve(list->size());
+    for (const json& item : *list) {
+        const std::string where = "notes_array[" + std::to_string(notes.size()) + "]";
+        if (!item.is_object()) {
+            error = where + " is " + shown(item) + ", not a note: " + kNoteShape;
+            return std::nullopt;
+        }
+        // note_id is what the track resource reports; new notes get new ids.
+        if (const std::string other = unknown_field(item, {"pitch", "velocity", "start_beat", "length_beats",
+                                                           "bend_start", "bend_end", "note_id"});
+            !other.empty()) {
+            error = where + " has an unknown field " + other + ": " + kNoteShape;
+            return std::nullopt;
+        }
+        const auto number = [&](const char* key, double lo, double hi, const char* meaning,
+                                std::optional<double> fallback) -> std::optional<double> {
+            const auto it = item.find(key);
+            if (it == item.end()) {
+                if (!fallback.has_value()) {
+                    error = where + " has no " + key + " (" + meaning + ")";
+                }
+                return fallback;
+            }
+            const double v = it->is_number() ? it->get<double>() : 0.0;
+            if (!it->is_number() || !std::isfinite(v) || v < lo || v > hi) {
+                error = where + "." + key + " " + shown(*it) + " is not valid: " + meaning;
+                return std::nullopt;
+            }
+            return v;
+        };
+        constexpr double kAny = 1e7;
+        constexpr const char* kPitch = "a MIDI note number, a whole number from 0 to 127 (60 = C4)";
+        constexpr const char* kVelocity = "a whole number from 1 to 127, not a fraction of 1";
+        const auto pitch = number("pitch", 0.0, 127.0, kPitch, std::nullopt);
+        const auto velocity = pitch ? number("velocity", 1.0, 127.0, kVelocity, 100.0) : std::nullopt;
+        const auto start = velocity
+                               ? number("start_beat", 0.0, kAny, "beats from the clip start, 0 or more", std::nullopt)
+                               : std::nullopt;
+        const auto length = start ? number("length_beats", 0.0, kAny, "the note's length in beats, above 0",
+                                           std::nullopt)
+                                  : std::nullopt;
+        const double glide = core::kMaxGlideSemitones;
+        const auto bend_start = length ? number("bend_start", -glide, glide, "semitones of glide", 0.0) : std::nullopt;
+        const auto bend_end = bend_start ? number("bend_end", -glide, glide, "semitones of glide", 0.0) : std::nullopt;
+        if (!bend_end.has_value()) {
+            return std::nullopt;
+        }
+        if (std::floor(*pitch) != *pitch || std::floor(*velocity) != *velocity) {
+            const bool bad_pitch = std::floor(*pitch) != *pitch;
+            error = where + (bad_pitch ? ".pitch " : ".velocity ") + shown(item[bad_pitch ? "pitch" : "velocity"]) +
+                    " is not valid: " + (bad_pitch ? kPitch : kVelocity);
+            return std::nullopt;
+        }
+        if (!(*length > 0.0)) {
+            error = where + ".length_beats must be above 0";
+            return std::nullopt;
+        }
+        core::MidiNote n{};
+        n.note_id = static_cast<std::uint32_t>(notes.size() + 1U);
+        n.pitch = static_cast<std::uint8_t>(*pitch);
+        n.velocity = static_cast<std::uint8_t>(*velocity);
+        n.start_beat = *start;
+        constexpr double kShortest = 0.05;
+        n.length_beats = std::max(*length, kShortest);
+        if (*length < kShortest) {
+            clamped.push_back({{"argument", where + ".length_beats"},
+                               {"requested", *length},
+                               {"applied", kShortest},
+                               {"min", kShortest}});
+        }
+        n.bend_start = static_cast<float>(*bend_start);
+        n.bend_end = static_cast<float>(*bend_end);
+        notes.push_back(n);
+    }
+    return notes;
+}
+
+/// "#RRGGBB", "#RRGGBBAA" (the '#' or "0x" optional) as 0xRRGGBBAA.
+std::optional<std::uint32_t> parse_hex_color(std::string_view text) {
+    if (text.starts_with("#")) {
+        text.remove_prefix(1);
+    } else if (text.starts_with("0x") || text.starts_with("0X")) {
+        text.remove_prefix(2);
+    }
+    if (text.size() != 6 && text.size() != 8) {
+        return std::nullopt;
+    }
+    std::uint32_t value = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value, 16);
+    if (ec != std::errc{} || end != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return text.size() == 6 ? (value << 8U) | 0xFFU : value;
+}
+
+/// The colour of `track_set_color`: `color_hex`, or `color_rgba` as 0xRRGGBBAA. A fully transparent
+/// colour is refused: it is what an 0xRRGGBB number (or 0) turns into.
+std::optional<std::uint32_t> read_track_color(const json& args, std::string& error) {
+    constexpr const char* kShape =
+        "give color_hex as \"#RRGGBB\" (red is \"#FF0000\"), or color_rgba as the number 0xRRGGBBAA "
+        "(opaque red is 4278190335)";
+    const bool hex = args.contains("color_hex");
+    if (hex == args.contains("color_rgba")) {
+        error = std::string(hex ? "give one of color_hex and color_rgba, not both: " : "no colour: ") + kShape;
+        return std::nullopt;
+    }
+    const json& value = args[hex ? "color_hex" : "color_rgba"];
+    std::optional<std::uint32_t> color;
+    if (value.is_string()) {
+        color = parse_hex_color(value.get<std::string>());
+    } else if (!hex && value.is_number_unsigned() && value.get<std::uint64_t>() <= 0xFFFFFFFFULL) {
+        color = value.get<std::uint32_t>();
+    }
+    if (!color.has_value() || (*color & 0xFFU) == 0U) {
+        error = std::string(hex ? "color_hex " : "color_rgba ") + shown(value) +
+                (color.has_value() ? " is fully transparent: " : " is not a colour: ") + kShape;
+        return std::nullopt;
+    }
+    return color;
+}
+
+/// Ids `plugin_load` takes for a slot: the built-ins (installed CLAP / VST3 plugins are in the catalog).
+json builtin_plugin_ids(bool instrument) {
+    json ids = json::array();
+    for (const auto& d : plugins::PluginScanner::global().listed_descriptors()) {
+        if (d.format == plugins::PluginFormat::Builtin && (instrument ? d.is_instrument : d.is_effect)) {
+            ids.push_back(d.id);
+        }
+    }
+    return ids;
+}
+
+/// Why the project refused to put a device in that slot.
+std::string load_refusal(const core::ProjectModel& project, std::uint32_t track_id, int slot_index) {
+    const std::string track = "track " + std::to_string(track_id);
+    const core::TrackModel* t = project.find_track(track_id);
+    if (track_id != 0U && t == nullptr) {
+        return "there is no " + track;
+    }
+    if (slot_index == -1 && (t == nullptr || t->kind != core::TrackCategory::Instrument)) {
+        return (t == nullptr ? std::string("the Master") : track + " is not an instrument track and") +
+               " has no instrument slot: use slot_role \"insert_fx\"";
+    }
+    const int slots = static_cast<int>(core::TrackModel::kMaxInserts);
+    if (slot_index >= slots || slot_index < -1) {
+        return "slot_index must be 0.." + std::to_string(slots - 1);
+    }
+    if (t != nullptr && t->frozen) {
+        return track + " is frozen: unfreeze it first";
+    }
+    return "the project refused the change";
+}
+
+/// The device slot `plugin_load` writes to (-1 = the instrument); nullptr when there is no such slot.
+const std::optional<core::DeviceInstanceModel>* device_slot(const core::ProjectModel& project, std::uint32_t track_id,
+                                                            int slot_index) {
+    if (track_id == 0U) {
+        return slot_index >= 0 && std::cmp_less(slot_index, core::MasterModel::kMaxInserts)
+                   ? &project.master.inserts[static_cast<std::size_t>(slot_index)]
+                   : nullptr;
+    }
+    const core::TrackModel* t = project.find_track(track_id);
+    if (t == nullptr) {
+        return nullptr;
+    }
+    if (slot_index == -1) {
+        return &t->instrument;
+    }
+    return slot_index >= 0 && std::cmp_less(slot_index, core::TrackModel::kMaxInserts)
+               ? &t->inserts[static_cast<std::size_t>(slot_index)]
+               : nullptr;
+}
+
+std::string track_label(std::uint32_t track_id) {
+    return track_id == 0U ? std::string("the Master") : "track " + std::to_string(track_id);
+}
+
+/// The effect slots of a track (or the Master) with nothing in them.
+std::vector<int> free_inserts(const core::ProjectModel& project, std::uint32_t track_id) {
+    std::vector<int> free;
+    for (int i = 0; const auto* slot = device_slot(project, track_id, i); ++i) {
+        if (!slot->has_value()) {
+            free.push_back(i);
+        }
+    }
+    return free;
+}
+
+/// Why an effect was not put into the slot that holds `held`, and what to do instead.
+std::string occupied_refusal(const core::ProjectModel& project, std::uint32_t track_id, int slot_index,
+                             const core::DeviceInstanceModel& held) {
+    std::string free;
+    for (const int i : free_inserts(project, track_id)) {
+        free += (free.empty() ? "" : ", ") + std::to_string(i);
+    }
+    return "slot " + std::to_string(slot_index) + " of " + track_label(track_id) + " already holds " +
+           held.plugin_id + " (instance " + std::to_string(held.instance_id) + "). " +
+           (free.empty() ? std::string("No slot is free: ")
+                         : "To add an effect, leave slot_index out or give a free one (free: " + free + "). Only to swap it, ") +
+           "pass replace: true, which drops that effect and its settings";
+}
+
+/// Why `plugin_load` without a `slot_index` found no place for an effect.
+std::string full_refusal(const core::ProjectModel& project, std::uint32_t track_id) {
+    std::string held;
+    for (int i = 0; const auto* slot = device_slot(project, track_id, i); ++i) {
+        if (slot->has_value()) {
+            held += (held.empty() ? "" : ", ") + std::to_string(i) + " " + (*slot)->plugin_id;
+        }
+    }
+    return "every effect slot of " + track_label(track_id) + " is taken (" + held +
+           "): only to swap one, give its slot_index and replace: true";
+}
+
+/// Why `clip_split` cut nothing.
+std::string split_refusal(const core::ProjectModel& project, std::uint32_t track_id, std::uint32_t clip_id,
+                          double at_beat) {
+    const core::TrackModel* t = project.find_track(track_id);
+    if (t == nullptr) {
+        return "there is no " + track_label(track_id);
+    }
+    const auto end_of = [](const core::ClipModel& c) { return c.start_beat + c.length_beats; };
+    const core::ClipModel* clip = project.find_clip(track_id, clip_id);
+    if (clip == nullptr) {
+        if (t->clips.empty()) {
+            return track_label(track_id) + " has no clips";
+        }
+        constexpr std::size_t kListed = 12;
+        std::string listed;
+        for (std::size_t i = 0; i < std::min(t->clips.size(), kListed); ++i) {
+            const core::ClipModel& c = t->clips[i];
+            listed += (listed.empty() ? "" : ", ") + std::to_string(c.clip_id) + " (beats " + shown(c.start_beat) +
+                      " to " + shown(end_of(c)) + ")";
+        }
+        if (t->clips.size() > kListed) {
+            listed += ", ... (baccan://tracks/" + std::to_string(track_id) + " has them all)";
+        }
+        return track_label(track_id) + " has no clip " + std::to_string(clip_id) + ". Its clips: " + listed;
+    }
+    if (t->frozen) {
+        return track_label(track_id) + " is frozen: unfreeze it first";
+    }
+    return "at_beat " + shown(at_beat) + " does not cut clip " + std::to_string(clip_id) + ", which runs from beat " +
+           shown(clip->start_beat) + " to " + shown(end_of(*clip)) +
+           ": at_beat is a beat of the timeline (not counted from the clip's start) and must lie more than " +
+           shown(core::CommandBus::kSplitMarginBeats) + " beats inside both ends";
+}
+
+/// Where a track sits in its part of the track list: source and aux tracks are ordered apart.
+struct ListPlace {
+    std::size_t index{0};
+    std::size_t count{0};
+    bool aux{false};
+};
+
+std::optional<ListPlace> list_place(const core::ProjectModel& project, std::uint32_t track_id) {
+    const core::TrackModel* t = project.find_track(track_id);
+    if (t == nullptr) {
+        return std::nullopt;
+    }
+    ListPlace place{0, 0, t->kind == core::TrackCategory::Aux};
+    for (const core::TrackModel& other : project.tracks) {
+        if ((other.kind == core::TrackCategory::Aux) != place.aux) {
+            continue;
+        }
+        if (&other == t) {
+            place.index = place.count;
+        }
+        ++place.count;
+    }
+    return place;
+}
+
+/// Why `track_move` moved nothing.
+std::string move_refusal(const core::ProjectModel& project, std::uint32_t track_id, std::size_t to_index) {
+    if (track_id == 0U) {
+        return "the Master cannot be moved";
+    }
+    const auto place = list_place(project, track_id);
+    if (!place.has_value()) {
+        return "there is no " + track_label(track_id);
+    }
+    if (std::min(to_index, place->count - 1) != place->index) {
+        return "the project refused the change";
+    }
+    return track_label(track_id) + " is already at index " + std::to_string(place->index) + " of the " +
+           (place->aux ? "aux" : "source") + " tracks (indexes 0.." + std::to_string(place->count - 1) +
+           "; source and aux tracks are ordered apart), so nothing moved. track_move only reorders the track list: "
+           "to pan a track use mixer_set_strip";
 }
 
 struct DeviceSlotRef {
@@ -321,6 +737,87 @@ std::optional<DeviceSlotRef> resolve_device_slot(
     return std::nullopt;
 }
 
+/// The choices of a switch-like parameter (filter type, mode, shape...): what it shows and the
+/// normalized value that selects it. Empty for a continuous one. Found by asking the device to format
+/// the whole range, so it is for the built-in devices only.
+json parameter_choices(const audio::AudioDevice& device, std::uint32_t param_id) {
+    constexpr int kSteps = 512;
+    constexpr std::size_t kMaxChoices = 64;
+    struct Run {
+        std::string label;
+        int first = 0;
+        int last = 0;
+    };
+    std::vector<Run> runs;
+    for (int k = 0; k <= kSteps; ++k) {
+        std::array<char, 64> text{};
+        device.format_param(param_id, static_cast<float>(k) / static_cast<float>(kSteps), text.data(), text.size());
+        if (runs.empty() || runs.back().label != text.data()) {
+            if (runs.size() >= kMaxChoices) {
+                return json::array();
+            }
+            runs.push_back({text.data(), k, k});
+        } else {
+            runs.back().last = k;
+        }
+    }
+    json out = json::array();
+    if (runs.size() < 2) {
+        return out;
+    }
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        // The ends select themselves; in between, the middle of the stretch that shows the label.
+        const double at = i == 0                  ? 0.0
+                          : i + 1 == runs.size()  ? 1.0
+                                                  : 0.5 * (runs[i].first + runs[i].last) / kSteps;
+        out.push_back({{"label", runs[i].label}, {"normalized_value", at}});
+    }
+    return out;
+}
+
+/// The value a text selects: a choice's label, or what the parameter displays ("1.2 kHz", "-6 dB").
+/// A number outside the range takes the nearest end, which `clamped` then says; a unit the parameter
+/// does not use is refused.
+std::optional<float> value_from_text(const audio::AudioDevice& device, std::uint32_t param_id,
+                                     const std::string& text, std::string& error, json& clamped) {
+    const core::ParamFormatFn format = [&device, param_id](float v, char* buf, std::size_t size) {
+        device.format_param(param_id, v, buf, size);
+    };
+    const auto shown_at = [&format](float v) {
+        std::array<char, 64> buf{};
+        format(v, buf.data(), buf.size());
+        return std::string(buf.data());
+    };
+    core::ParamTextReport report;
+    if (float value = 0.0F; core::parse_param_text(format, text, value, &report)) {
+        if (report.clamped) {
+            clamped.push_back({{"argument", "value_text"},
+                               {"param_id", param_id},
+                               {"requested", text},
+                               {"applied", shown_at(value)}});
+        }
+        return value;
+    }
+    if (report.foreign_unit) {
+        error = "value_text \"" + text + "\" is in a unit this parameter does not use: it shows \"" + shown_at(0.0F) +
+                "\" to \"" + shown_at(1.0F) + "\"";
+        return std::nullopt;
+    }
+    std::string examples;
+    std::size_t listed = 0;
+    for (const json& choice : parameter_choices(device, param_id)) {
+        if (listed++ < 24) {
+            examples += (examples.empty() ? "" : ", ") + choice.at("label").get<std::string>();
+        }
+    }
+    std::array<char, 64> shown_now{};
+    device.format_param(param_id, device.get_param_normalized(param_id), shown_now.data(), shown_now.size());
+    error = "value_text \"" + text + "\" means nothing to this parameter" +
+            (examples.empty() ? std::string(": write it as the parameter shows it, e.g. \"") + shown_now.data() + "\""
+                              : ". Choices: " + examples);
+    return std::nullopt;
+}
+
 json build_resource_project_summary(
     const core::ProjectModel& project,
     const audio::AudioEngine& engine) {
@@ -401,9 +898,24 @@ json build_resource_project_summary(
     };
 }
 
+/// D-022: the tempo settings of an audio clip, as the resources and clip_set_tempo report them.
+void add_clip_tempo(json& out, const core::ClipModel& clip, std::uint32_t track_id,
+                    const audio::TempoStretchService* stretcher) {
+    out["follow_tempo"] = core::clip_follows_tempo(clip);
+    out["source_bpm"] = clip.source_tempo.known() ? json(clip.source_tempo.bpm) : json(nullptr);
+    if (!clip.source_tempo.points.empty()) {
+        out["source_tempo_changes"] = clip.source_tempo.points.size();
+    }
+    if (stretcher != nullptr && core::clip_follows_tempo(clip) && clip.preserve_pitch) {
+        const audio::StretchStatus status = stretcher->status(track_id, clip.clip_id);
+        out["tempo_stretch"] = audio::stretch_state_name(status.state);
+    }
+}
+
 std::optional<json> build_resource_track_detail(
     const core::ProjectModel& project,
-    std::uint32_t             track_id) {
+    std::uint32_t             track_id,
+    const audio::TempoStretchService* stretcher) {
     const core::TrackModel* tm = project.find_track(track_id);
     if (tm == nullptr) {
         return std::nullopt;
@@ -431,6 +943,7 @@ std::optional<json> build_resource_track_detail(
             {"kind", clip.kind == core::ClipKind::Midi ? "midi" : "audio"},
             {"start_beat", clip.start_beat},
             {"length_beats", clip.length_beats},
+            {"muted", clip.muted},
             {"notes", std::move(notes_arr)},
             {"controllers", [&] {
                 json lanes = json::array();
@@ -439,7 +952,9 @@ std::optional<json> build_resource_track_detail(
                     for (const auto& pt : lane.points) {
                         pts.push_back({{"point_id", pt.point_id}, {"beat", pt.beat}, {"value", pt.value}});
                     }
-                    lanes.push_back({{"kind", lane.kind == core::ControllerKind::PitchBend ? "pitch_bend" : "cc"},
+                    lanes.push_back({{"kind", lane.kind == core::ControllerKind::PitchBend        ? "pitch_bend"
+                                              : lane.kind == core::ControllerKind::ChannelPressure ? "channel_pressure"
+                                                                                                    : "cc"},
                                      {"number", lane.number}, {"points", std::move(pts)}});
                 }
                 return lanes;
@@ -449,6 +964,9 @@ std::optional<json> build_resource_track_detail(
             {"playback_rate", clip.playback_rate},
             {"preserve_pitch", clip.preserve_pitch},
         });
+        if (clip.kind == core::ClipKind::Audio) {
+            add_clip_tempo(clips_arr.back(), clip, track_id, stretcher);
+        }
     }
 
     json sends_arr = json::array();
@@ -534,7 +1052,14 @@ std::optional<json> build_resource_track_detail(
 }
 
 json build_resource_plugins_catalog() {
-    const auto all_descs = plugins::PluginScanner::global().descriptors();
+    auto all_descs = plugins::PluginScanner::global().listed_descriptors();
+    for (const char* alias : {"builtin.basic_synth", "builtin.delay", "builtin.reverb"}) {
+        if (std::ranges::none_of(all_descs, [alias](const auto& d) { return d.id == alias; })) {
+            if (auto d = plugins::PluginScanner::global().find_descriptor(alias)) {
+                all_descs.push_back(std::move(*d)); // older projects use these ids
+            }
+        }
+    }
     json plugins_arr = json::array();
 
     for (const auto& d : all_descs) {
@@ -555,12 +1080,20 @@ json build_resource_plugins_catalog() {
                 params_arr.push_back({
                     {"id", info.id},
                     {"name", info.name},
-                    {"slug", make_param_slug(info.name)},
+                    {"slug", core::param_slug(info.name)},
                     {"group", info.group != nullptr ? info.group : "General"},
                     {"unit", info.unit},
                     {"default_normalized", info.default_normalized},
                     {"default_display", formatted.data()},
                 });
+                if (info.sample_slot >= 0) {
+                    params_arr.back()["pad"] = info.sample_slot;
+                }
+                if (d.format == plugins::PluginFormat::Builtin) {
+                    if (json choices = parameter_choices(*proto, info.id); !choices.empty()) {
+                        params_arr.back()["choices"] = std::move(choices);
+                    }
+                }
             }
             const std::uint32_t prcount = proto->preset_count();
             for (std::uint32_t i = 0; i < prcount; ++i) {
@@ -582,6 +1115,8 @@ json build_resource_plugins_catalog() {
                                d.id.starts_with("baccan.")},
             {"is_instrument", d.is_instrument},
             {"is_effect", d.is_effect},
+            {"legacy_alias", d.id.starts_with("builtin.") &&
+                                 (d.id == "builtin.basic_synth" || d.id == "builtin.delay" || d.id == "builtin.reverb")},
             {"parameter_count", params_arr.size()},
             {"parameters", std::move(params_arr)},
             {"preset_count", presets_arr.size()},
@@ -634,13 +1169,22 @@ std::optional<json> build_resource_plugin_parameters(
         params_arr.push_back({
             {"id", info.id},
             {"name", info.name},
-            {"slug", make_param_slug(info.name)},
+            {"slug", core::param_slug(info.name)},
             {"group", info.group != nullptr ? info.group : "General"},
             {"unit", info.unit},
             {"normalized_value", norm},
             {"default_normalized", info.default_normalized},
             {"display", std::string(info.name) + ": " + formatted.data()},
         });
+        if (info.sample_slot >= 0) {
+            params_arr.back()["pad"] = info.sample_slot;
+        }
+        const std::string_view device_id = dev.id();
+        if (device_id.starts_with("baccan.") || device_id.starts_with("builtin.")) {
+            if (json choices = parameter_choices(dev, info.id); !choices.empty()) {
+                params_arr.back()["choices"] = std::move(choices);
+            }
+        }
     }
 
     json presets_arr = json::array();
@@ -789,12 +1333,113 @@ json build_resource_mixer_analysis(const core::ProjectModel& project,
     };
 }
 
+/// Why `patch` names a setting that does not exist; empty when every key does. Panel states are
+/// keyed by window ids, so they are not checked.
+std::string unknown_setting(const json& current, const json& patch, const std::string& at) {
+    if (!current.is_object() || current.empty() || !patch.is_object() || at == "panels") {
+        return {};
+    }
+    for (const auto& [key, value] : patch.items()) {
+        const std::string path = at.empty() ? key : at + "." + key;
+        const auto it = current.find(key);
+        if (it == current.end()) {
+            std::string keys;
+            for (const auto& [name, ignored] : current.items()) {
+                keys += (keys.empty() ? "" : ", ") + name;
+            }
+            return "unknown setting \"" + path + "\". Keys " + (at.empty() ? std::string("at the top") : "of " + at) +
+                   ": " + keys;
+        }
+        if (std::string why = unknown_setting(*it, value, path); !why.empty()) {
+            return why;
+        }
+    }
+    return {};
+}
+
+/// Why a value of `patch` is of the wrong kind for its setting; empty when every one fits. A null
+/// puts a setting back to its default.
+std::string mistyped_setting(const json& current, const json& patch, const std::string& at) {
+    if (patch.is_null() || at == "panels") {
+        return {};
+    }
+    const auto wrong = [&at](const char* wanted) { return "setting \"" + at + "\" takes " + wanted; };
+    if (current.is_object()) {
+        if (!patch.is_object()) {
+            return wrong("an object");
+        }
+        for (const auto& [key, value] : patch.items()) {
+            const auto it = current.find(key);
+            if (it != current.end()) {
+                if (std::string why = mistyped_setting(*it, value, at.empty() ? key : at + "." + key); !why.empty()) {
+                    return why;
+                }
+            }
+        }
+        return {};
+    }
+    if (current.is_boolean()) {
+        return patch.is_boolean() ? std::string() : wrong("true or false");
+    }
+    if (current.is_number_float()) {
+        return patch.is_number() ? std::string() : wrong("a number");
+    }
+    if (current.is_number()) { // every whole setting is a count or a size
+        return patch.is_number_integer() && patch.get<double>() >= 0.0 && patch.get<double>() <= 4294967295.0
+                   ? std::string()
+                   : wrong("a whole number, 0 or more");
+    }
+    if (current.is_string()) {
+        return patch.is_string() ? std::string() : wrong("a text");
+    }
+    if (current.is_array()) {
+        return patch.is_array() && std::ranges::all_of(patch, [](const json& v) { return v.is_string(); })
+                   ? std::string()
+                   : wrong("a list of texts");
+    }
+    return {};
+}
+
+/// Compares what `patch` asks with the settings it leads to: a number the application limits is listed
+/// in `clamped`, any other value it does not keep is the reason returned.
+std::string unkept_setting(const json& result, const json& patch, const std::string& at, json& clamped) {
+    if (patch.is_null() || at == "panels") {
+        return {};
+    }
+    if (patch.is_object() && result.is_object()) {
+        for (const auto& [key, value] : patch.items()) {
+            const auto it = result.find(key);
+            if (it != result.end()) {
+                if (std::string why = unkept_setting(*it, value, at.empty() ? key : at + "." + key, clamped);
+                    !why.empty()) {
+                    return why;
+                }
+            }
+        }
+        return {};
+    }
+    if (patch.is_number() && result.is_number()) {
+        if (std::fabs(patch.get<double>() - result.get<double>()) > 1e-5) {
+            if (at == "mcp.http_port") {
+                return "setting \"mcp.http_port\" takes a port from 1024 to 65535";
+            }
+            clamped.push_back({{"argument", at}, {"requested", patch}, {"applied", result}});
+        }
+        return {};
+    }
+    return patch == result ? std::string()
+                           : "setting \"" + at + "\" does not take " + patch.dump() + " (it would stay " + result.dump() +
+                                 ")";
+}
+
 /// Tool definition helper for the M22 editing tools.
 json edit_tool(const char* name, const char* description, json properties, json required) {
     return json{
         {"name", name},
         {"description", description},
-        {"inputSchema", {{"type", "object"}, {"required", std::move(required)}, {"properties", std::move(properties)}}},
+        {"inputSchema", {{"type", "object"},
+                         {"required", std::move(required)},
+                         {"properties", properties.is_object() ? std::move(properties) : json::object()}}},
     };
 }
 
@@ -804,8 +1449,9 @@ void append_edit_tools(json& tools) {
     const json number{{"type", "number"}};
     const json clip_ref{{"type", "object"}, {"properties", {{"track_id", integer}, {"clip_id", integer}}}};
     tools.push_back(edit_tool("clip_split",
-        "Splits a clip at an absolute timeline beat; returns the id of the new right-hand clip. "
-        "MIDI notes crossing the cut continue in the right clip; audio keeps source continuity.",
+        "Splits a clip at an absolute timeline beat; returns the id of the new right-hand clip. at_beat "
+        "counts from the start of the timeline, not of the clip, and must lie inside the clip, not at "
+        "its ends. MIDI notes crossing the cut continue in the right clip; audio keeps source continuity.",
         {{"track_id", integer}, {"clip_id", integer}, {"at_beat", number}},
         json::array({"track_id", "clip_id", "at_beat"})));
     tools.push_back(edit_tool("clip_merge",
@@ -818,6 +1464,23 @@ void append_edit_tools(json& tools) {
         "\"Merge all\": MIDI track -> one clip; audio track -> every seamless run joined. Returns "
         "how many clips were merged away (0 = nothing to do). One undo step.",
         {{"track_id", integer}}, json::array({"track_id"})));
+    tools.push_back(edit_tool("clip_set_tempo",
+        "Audio clips and the project tempo, for one clip (track_id, clip_id) or several (clips), as one undo step. "
+        "follow_tempo: true = the clip keeps its musical position and length in beats when the tempo changes; false = "
+        "it plays at the file's own speed. preserve_pitch: true = time-stretch, false = the pitch follows the speed. "
+        "source_bpm: the tempo the audio was made at, for files that carry none (a constant tempo; it does not switch "
+        "following on by itself). Following a clip whose tempo is unknown assumes it sounds right at the current tempo. "
+        "The clip keeps playing the same part of its file, so its length in beats can change. While a stretch is being "
+        "made (tempo_stretch in baccan://tracks/{track_id}) the clip already plays in time, with the pitch off.",
+        {{"track_id", integer}, {"clip_id", integer}, {"clips", {{"type", "array"}, {"items", clip_ref}}},
+         {"follow_tempo", {{"type", "boolean"}}}, {"preserve_pitch", {{"type", "boolean"}}}, {"source_bpm", number}},
+        json::array()));
+    tools.push_back(edit_tool("clip_save_sample",
+        "Saves what an audio clip plays on its own (trim, rate, gain, fades; no track effects) as a "
+        "WAV in the user's sample save folder and returns its path. Never overwrites. Does not "
+        "change the project. MIDI clips: bounce the track first.",
+        {{"track_id", integer}, {"clip_id", integer}, {"name", {{"type", "string"}}}},
+        json::array({"track_id", "clip_id"})));
     tools.push_back(edit_tool("clip_duplicate",
         "Duplicates clips on their own tracks, right after the selection (or shifted by offset_beats).",
         {{"clips", {{"type", "array"}, {"items", clip_ref}}}, {"offset_beats", number}},
@@ -827,6 +1490,11 @@ void append_edit_tools(json& tools) {
         "target_track_id (optional) puts them all on one track (MIDI -> instrument, audio -> audio).",
         {{"clips", {{"type", "array"}, {"items", clip_ref}}}, {"at_beat", number}, {"target_track_id", integer}},
         json::array({"clips", "at_beat"})));
+    tools.push_back(edit_tool("clip_set_muted",
+        "Mutes (deactivates) or unmutes clips: a muted clip stays on the timeline but is neither played nor "
+        "rendered. One undo step. Returns how many changed.",
+        {{"clips", {{"type", "array"}, {"items", clip_ref}}}, {"muted", {{"type", "boolean"}}}},
+        json::array({"clips", "muted"})));
     tools.push_back(edit_tool("clip_rename", "Renames a clip.",
         {{"track_id", integer}, {"clip_id", integer}, {"name", {{"type", "string"}}}},
         json::array({"track_id", "clip_id", "name"})));
@@ -846,11 +1514,11 @@ void append_edit_tools(json& tools) {
         json::array({"track_id", "clip_id", "grid_beats"})));
     tools.push_back(edit_tool("midi_set_controller",
         "Draws a controller curve in a MIDI clip: kind cc (with `number`, e.g. 1 = mod wheel, 11 = "
-        "expression, 64 = sustain) or pitch_bend; `points` are {beat (relative to the clip), value} with "
-        "value 0..1 (CC 0..127; pitch bend 0.5 = centre). Replaces the whole lane; an empty list removes "
+        "expression, 64 = sustain), pitch_bend or channel_pressure (aftertouch); `points` are {beat (relative to the clip), value} with "
+        "value 0..1 (CC 0..127; pitch bend 0.5 = centre; pressure 0..127). Replaces the whole lane; an empty list removes "
         "it. The instrument receives the events during playback (the built-in synth uses mod wheel, "
-        "sustain and pitch bend; CLAP / VST3 plugins receive them as MIDI). One undo step.",
-        {{"track_id", integer}, {"clip_id", integer}, {"kind", {{"type", "string"}, {"enum", json::array({"cc", "pitch_bend"})}}},
+        "channel pressure (vibrato), sustain and pitch bend; CLAP / VST3 plugins receive them as MIDI). One undo step.",
+        {{"track_id", integer}, {"clip_id", integer}, {"kind", {{"type", "string"}, {"enum", json::array({"cc", "pitch_bend", "channel_pressure"})}}},
          {"number", integer}, {"points", {{"type", "array"}}}},
         json::array({"track_id", "clip_id", "kind", "points"})));
     tools.push_back(edit_tool("midi_set_glide",
@@ -938,10 +1606,12 @@ void append_edit_tools(json& tools) {
     tools.push_back(edit_tool("track_unfreeze", "Unfreezes a frozen track (restores editing and the live chain).",
         {{"track_id", integer}}, json::array({"track_id"})));
     tools.push_back(edit_tool("track_bounce",
-        "Bounce in place: renders a Source track (after inserts, before fader) into an audio clip on a "
-        "new Audio track right after it (same fader, pan, output and sends) and mutes the original. "
-        "Returns new_track_id. One undo step.",
-        {{"track_id", integer}, {"tail_beats", number}}, json::array({"track_id"})));
+        "Render in place: renders a Source track (after inserts, before fader) into an audio clip on a "
+        "new Audio track right below it (same fader, pan, output, sends and their automation, no effects) "
+        "and mutes the original. With clip_ids only those clips are rendered and muted, the rest of the "
+        "track keeps playing. Returns new_track_id. One undo step.",
+        {{"track_id", integer}, {"tail_beats", number}, {"clip_ids", {{"type", "array"}, {"items", integer}}}},
+        json::array({"track_id"})));
     tools.push_back(edit_tool("export_stems",
         "Writes one audio file per Source / Group / Aux track (post-fader, aligned to the timeline, mute "
         "and solo ignored) plus the Master mix into a folder. format: wav16 | wav24 | float32 | flac | "
@@ -956,7 +1626,9 @@ void append_edit_tools(json& tools) {
         {{"track_ids", {{"type", "array"}, {"items", integer}}}, {"name", {{"type", "string"}}}},
         json::array({"track_ids"})));
     tools.push_back(edit_tool("track_move",
-        "Moves a track to a zero-based index within its group (source tracks stay before aux tracks).",
+        "Reorders the track list: moves a track to a zero-based index within its group (source tracks "
+        "stay before aux tracks). It does not pan. The reply holds the index the track ended at; an "
+        "index past the last place is limited to it and listed in `clamped`.",
         {{"track_id", integer}, {"to_index", integer}}, json::array({"track_id", "to_index"})));
     tools.push_back(edit_tool("plugin_list_presets",
         "Lists the factory presets and the user presets of the plugin in a slot (track_id + slot_index "
@@ -970,11 +1642,23 @@ void append_edit_tools(json& tools) {
     tools.push_back(edit_tool("plugin_delete_preset", "Deletes a user preset of the plugin in a slot.",
         {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}, {"name", {{"type", "string"}}}},
         json::array({"name"})));
+    tools.push_back(edit_tool("plugin_open_editor",
+        "Shows (open: true, default) or hides the editor window of a first-party device that draws its "
+        "own (Baccan Spectrum, Scope, Vectorscope, Meter, Equalizer, Voice), selected by track_id + slot_index or "
+        "instance_id. Only changes what is on screen; needs the application window.",
+        {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer},
+         {"open", {{"type", "boolean"}}}},
+        json::array()));
     tools.push_back(edit_tool("track_duplicate",
         "Duplicates a source track with its instrument, effects (state included), clips, automation and sends.",
         {{"track_id", integer}}, json::array({"track_id"})));
-    tools.push_back(edit_tool("track_set_color", "Sets a track colour (0xRRGGBBAA).",
-        {{"track_id", integer}, {"color_rgba", integer}}, json::array({"track_id", "color_rgba"})));
+    tools.push_back(edit_tool("track_set_color",
+        "Sets a track colour. Give color_hex (\"#RRGGBB\", e.g. \"#FF0000\" for red), or color_rgba as the "
+        "number 0xRRGGBBAA (alpha 255 = opaque).",
+        {{"track_id", integer},
+         {"color_hex", {{"type", "string"}, {"description", "\"#RRGGBB\" or \"#RRGGBBAA\""}}},
+         {"color_rgba", {{"type", "integer"}, {"description", "0xRRGGBBAA as a number"}}}},
+        json::array({"track_id"})));
 }
 
 json build_tools_list() {
@@ -989,7 +1673,30 @@ json build_tools_list() {
                         {"playing", {{"type", "boolean"}}},
                         {"bpm", {{"type", "number"}}},
                         {"position_beats", {{"type", "number"}}},
+                        {"metronome", {{"type", "boolean"}}},
                     }},
+                }},
+            },
+            {
+                {"name", "transport_audition"},
+                {"description", "Plays a note on a track's instrument live, as clicking a key does: on true starts it, on false releases it. Changes nothing in the project; heard only while the application has an audio device."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"track_id", "note", "on"})},
+                    {"properties", {
+                        {"track_id", {{"type", "integer"}}},
+                        {"note", {{"type", "integer"}, {"minimum", 0}, {"maximum", 127}}},
+                        {"on", {{"type", "boolean"}}},
+                        {"velocity", {{"type", "integer"}, {"minimum", 1}, {"maximum", 127}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "automation_clear_all"},
+                {"description", "Deletes every automation lane of a track (track_id 0 or omitted: of the whole project), one undo step."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {{"track_id", {{"type", "integer"}}}}},
                 }},
             },
             {
@@ -1017,16 +1724,20 @@ json build_tools_list() {
                         {"start_beat", {{"type", "number"}}},
                         {"length_beats", {{"type", "number"}}},
                         {"notes_array", {{"type", "array"},
-                            {"description", "Items: pitch, velocity, start_beat, length_beats and optional "
-                                            "bend_start / bend_end (glide, semitones)."}}},
+                            {"description", "Objects {pitch (0..127, 60 = C4), start_beat (from the clip start), "
+                                            "length_beats, velocity (1..127, default 100), optional bend_start / "
+                                            "bend_end (glide, semitones)}. One wrong note refuses the whole clip."},
+                            {"items", {{"type", "object"}, {"required", json::array({"pitch", "start_beat", "length_beats"})}}}}},
                     }},
                 }},
             },
             {
                 {"name", "clip_create_audio"},
                 {"description",
-                 "Imports a WAV file as an Audio Clip on an Audio track. length_beats defaults to the "
-                 "file duration at the current tempo; source_offset_beats skips into the file."},
+                 "Imports an audio file (WAV, FLAC, MP3, Ogg...) as an Audio Clip on an Audio track. length_beats defaults to the "
+                 "file duration at the current tempo; source_offset_beats skips into the file. The clip plays at "
+                 "its own speed unless follow_tempo is set (then source_bpm says what tempo the file was made at; "
+                 "without it the file is taken to be at the project tempo, and playback_rate is ignored)."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"required", json::array({"track_id", "audio_path", "start_beat"})},
@@ -1041,6 +1752,9 @@ json build_tools_list() {
                                            {"description", "Source speed (1 = original, 2 = twice as fast)"}}},
                         {"preserve_pitch", {{"type", "boolean"},
                                             {"description", "true: time-stretch; false: varispeed"}}},
+                        {"follow_tempo", {{"type", "boolean"},
+                                          {"description", "Follow the project tempo (default false)"}}},
+                        {"source_bpm", {{"type", "number"}, {"description", "Tempo of the file, 20..999"}}},
                     }},
                 }},
             },
@@ -1193,6 +1907,33 @@ json build_tools_list() {
                 }},
             },
             {
+                {"name", "project_set_title"},
+                {"description", "Sets the project title (undoable). It is stored in the project file and shown "
+                                "in the status bar; it is not the file name."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"title"})},
+                    {"properties", {
+                        {"title", {{"type", "string"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "project_save"},
+                {"description", "Saves the project. Without `path` it saves to the project's current file "
+                                "(like File > Save; fails while the project has never been saved). With "
+                                "`path` it saves there (like File > Save As; `.baccan` is appended when "
+                                "missing, relative paths resolve against the app's working directory) and "
+                                "that file becomes the current project. A `.baccan` file is a self-contained "
+                                "container with every audio source."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}}},
+                    }},
+                }},
+            },
+            {
                 {"name", "track_remove"},
                 {"description", "Removes a track (its channel strip, clips and sends targeting it)."},
                 {"inputSchema", {
@@ -1205,24 +1946,25 @@ json build_tools_list() {
             },
             {
                 {"name", "plugin_load"},
-                {"description", "Loads a built-in, CLAP, or VST3 plugin into a track's instrument or FX insert slot."},
+                {"description", "Loads a built-in, CLAP, or VST3 plugin into a track's instrument or FX insert slot. plugin_id must be one listed by baccan://plugins/catalog (an empty string empties the slot). To add an effect leave slot_index out: it goes into the first free slot. An effect slot that holds something is refused unless replace is true. A track has one instrument, so loading one swaps it. The reply names what left the slot in `replaced`."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"required", json::array({"track_id", "slot_role", "plugin_id"})},
                     {"properties", {
                         {"track_id", {{"type", "integer"}}},
                         {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
-                        {"slot_index", {{"type", "integer"}}},
+                        {"slot_index", {{"type", "integer"}, {"description", "Effect slot, from 0. Omit to add an effect in the first free one; required to empty a slot"}}},
                         {"plugin_id", {{"type", "string"}}},
+                        {"replace", {{"type", "boolean"}, {"description", "true to swap the effect already in slot_index, dropping its settings. Only when the user asked to swap it"}}},
                     }},
                 }},
             },
             {
                 {"name", "plugin_set_param"},
-                {"description", "Sets a normalized parameter [0.0, 1.0] on a plugin instance by numeric param_id or human/slug param_name."},
+                {"description", "Sets one parameter of a plugin instance, by numeric param_id or human/slug param_name, to normalized_value (0..1) or to value_text (as it shows it)."},
                 {"inputSchema", {
                     {"type", "object"},
-                    {"required", json::array({"normalized_value"})},
+                    {"required", json::array()},
                     {"properties", {
                         {"instance_id", {{"type", "integer"}}},
                         {"track_id", {{"type", "integer"}}},
@@ -1230,7 +1972,9 @@ json build_tools_list() {
                         {"slot_index", {{"type", "integer"}}},
                         {"param_id", {{"type", "integer"}}},
                         {"param_name", {{"type", "string"}}},
-                        {"normalized_value", {{"type", "number"}}},
+                        {"normalized_value", {{"type", "number"}, {"minimum", 0}, {"maximum", 1}, {"description", std::string("0..1; ") + kParamUnits + ". Values outside 0..1 are refused."}}},
+                        {"value_text", {{"type", "string"}, {"description", "Instead of normalized_value: as the parameter shows it, e.g. \"1.2 kHz\", \"-6 dB\", \"Low Pass 24\" (switches list their choices in the parameters resource)"}}},
+                        {"merge", {{"type", "boolean"}, {"description", "Default true: consecutive changes of this parameter share one undo step"}}},
                     }},
                 }},
             },
@@ -1245,7 +1989,7 @@ json build_tools_list() {
                         {"track_id", {{"type", "integer"}}},
                         {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
                         {"slot_index", {{"type", "integer"}}},
-                        {"params", {{"description", "Object mapping param_name/slug -> normalized_value, or array of {param_id|param_name, normalized_value}"}}},
+                        {"params", {{"description", std::string("Object mapping param_name/slug -> value, or array of {param_id|param_name, normalized_value | value_text}. A number is normalized 0..1 (") + kParamUnits + "); a string is the value as the parameter shows it. One wrong entry refuses the whole batch."}}},
                     }},
                 }},
             },
@@ -1280,14 +2024,14 @@ json build_tools_list() {
             },
             {
                 {"name", "mixer_set_strip"},
-                {"description", "Updates fader gain_db, pan, mute, or solo on a track channel strip."},
+                {"description", "Updates fader gain_db, pan, mute, or solo on a track channel strip. To silence a track set mute: true, not a low gain_db. A gain or pan outside its range is limited to it and listed in `clamped`."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"required", json::array({"track_id"})},
                     {"properties", {
                         {"track_id", {{"type", "integer"}}},
-                        {"gain_db", {{"type", "number"}}},
-                        {"pan", {{"type", "number"}}},
+                        {"gain_db", {{"type", "number"}, {"description", "Fader in dB, -60..6"}}},
+                        {"pan", {{"type", "number"}, {"description", "-1 = left, 0 = centre, 1 = right"}}},
                         {"mute", {{"type", "boolean"}}},
                         {"solo", {{"type", "boolean"}}},
                     }},
@@ -1304,26 +2048,27 @@ json build_tools_list() {
                         {"aux_track_id", {{"type", "integer"}}},
                         {"send_index", {{"type", "integer"}}},
                         {"enabled", {{"type", "boolean"}}},
-                        {"gain_db", {{"type", "number"}}},
+                        {"gain_db", {{"type", "number"}, {"description", "Send level in dB, -60..6; limited to it and listed in `clamped`"}}},
                         {"pre_fader", {{"type", "boolean"}}},
                     }},
                 }},
             },
             {
                 {"name", "automation_set_lane"},
-                {"description", "Creates or replaces a piecewise-linear automation curve for Track Volume (gain_db), Pan (pan), or any plugin parameter (by param_id or param_name/slug) in a single CommandBus undo step."},
+                {"description", std::string("Creates or replaces a piecewise-linear automation curve for Track Volume (gain_db), Pan (pan), a send level (send_gain) or any plugin parameter (by param_id or param_name/slug) in a single CommandBus undo step. Units: ") + kAutomationUnits + "."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"required", json::array({"track_id", "target", "points"})},
                     {"properties", {
                         {"track_id", {{"type", "integer"}}},
-                        {"target", {{"type", "string"}, {"enum", json::array({"gain_db", "pan", "device_param"})}}},
+                        {"target", {{"type", "string"}, {"enum", json::array({"gain_db", "pan", "send_gain", "device_param"})}}},
+                        {"send_index", {{"type", "integer"}, {"description", "For send_gain"}}},
                         {"slot_role", {{"type", "string"}, {"enum", json::array({"instrument", "insert_fx"})}}},
                         {"slot_index", {{"type", "integer"}}},
                         {"param_id", {{"type", "integer"}}},
                         {"param_name", {{"type", "string"}}},
                         {"enabled", {{"type", "boolean"}}},
-                        {"points", {{"type", "array"}}},
+                        {"points", automation_points_schema()},
                     }},
                 }},
             },
@@ -1356,7 +2101,7 @@ json build_tools_list() {
             {
                 {"name", "ai_separate_stems"},
                 {"description",
-                 "Separates an Audio Clip into 3 stems (Bass, Mid/Harmonic, High/Percussive), exports WAV files, and creates 3 undoable Audio tracks/clips."},
+                 "Splits an Audio Clip into 3 FREQUENCY BANDS (below 250 Hz, middle, above 3.5 kHz; method \"band_split\") - this is a filter, not instrument separation - writes WAV files next to the project's recordings (or output_dir) and creates 3 undoable Audio tracks/clips."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"required", json::array({"track_id"})},
@@ -1392,14 +2137,66 @@ json build_tools_list() {
         })},
     };
     append_edit_tools(result["tools"]);
+    append_tune_tools(result["tools"]);
+    append_drum_tools(result["tools"]);
+    append_sampler_tools(result["tools"]);
+    append_player_tools(result["tools"]);
+    append_compose_tools(result["tools"]);
+    append_listen_tools(result["tools"]);
+    append_app_tools(result["tools"]);
+    append_audio_edit_tools(result["tools"]);
     return result;
 }
 
 } // namespace
 
+audio::TuneService& McpServer::tune_service() {
+    if (tune_service_ == nullptr) {
+        own_tune_service_ = std::make_unique<audio::TuneService>();
+        tune_service_ = own_tune_service_.get();
+    }
+    return *tune_service_;
+}
+
+audio::sampler::Recorder& McpServer::sampler_recorder() {
+    if (sampler_recorder_ == nullptr) {
+        own_sampler_recorder_ = std::make_unique<audio::sampler::Recorder>(engine_);
+        sampler_recorder_ = own_sampler_recorder_.get();
+    }
+    return *sampler_recorder_;
+}
+
+audio::player::PlayerService& McpServer::player_service() {
+    if (player_service_ == nullptr) {
+        own_player_service_ = std::make_unique<audio::player::PlayerService>(bus_);
+        player_service_ = own_player_service_.get();
+    }
+    return *player_service_;
+}
+
+audio::AudioEditService& McpServer::audio_edit_service() {
+    if (audio_edit_service_ == nullptr) {
+        own_audio_edit_service_ = std::make_unique<audio::AudioEditService>(bus_);
+        own_audio_edit_service_->set_output_directory([this] {
+            return recordings_dir_ ? recordings_dir_()
+                                   : std::filesystem::temp_directory_path() / "baccan-edits";
+        });
+        own_audio_edit_service_->set_sample_directory(
+            [this] { return sample_dir_ ? sample_dir_() : core::default_sample_dir(); },
+            [this] {
+                if (sample_saved_) {
+                    sample_saved_();
+                }
+            });
+        audio_edit_service_ = own_audio_edit_service_.get();
+    }
+    return *audio_edit_service_;
+}
+
 McpServer::McpServer(core::CommandBus& command_bus, audio::AudioEngine& audio_engine)
     : bus_(command_bus)
-    , engine_(audio_engine) {
+    , engine_(audio_engine)
+    , saved_revision_(command_bus.revision()) {
 }
 
 McpServer::~McpServer() {
@@ -1413,8 +2210,86 @@ void McpServer::set_settings_handlers(SettingsGetter getter, SettingsSetter sett
     settings_setter_ = std::move(setter);
 }
 
-std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
+void McpServer::set_project_saver(ProjectSaver saver) {
     const std::scoped_lock lock(dispatch_mutex_);
+    project_saver_ = std::move(saver);
+}
+
+std::string McpServer::handle_jsonrpc_message(std::string_view request_json, bool over_http) {
+    try {
+        return process_message(request_json, over_http);
+    } catch (const std::exception& e) {
+        const json req = json::parse(request_json, nullptr, false);
+        const json id = req.is_object() && req.contains("id") ? req["id"] : json(nullptr);
+        return make_jsonrpc_error(id, -32602, std::string("Invalid request: ") + e.what())
+            .dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+}
+
+std::string McpServer::process_message(std::string_view request_json, bool over_http) {
+    const std::scoped_lock lock(dispatch_mutex_);
+    return with_reason(request_json, dispatch_message(request_json, over_http));
+}
+
+std::string McpServer::with_reason(std::string_view request_json, std::string reply) const {
+    json response = json::parse(reply, nullptr, false);
+    if (!response.is_object() || !response.contains("result") || !response["result"].is_object() ||
+        !response["result"].value("isError", false) || !response["result"].contains("structuredContent")) {
+        return reply;
+    }
+    json payload = response["result"]["structuredContent"];
+    if (!payload.is_object() || payload.contains("error")) {
+        return reply;
+    }
+    const json request = json::parse(request_json, nullptr, false);
+    const json params = request.is_object() ? request.value("params", json::object()) : json::object();
+    const std::string tool = params.value("name", std::string{});
+    const json arguments = params.value("arguments", json::object());
+    if (already_as_asked(tool, arguments, bus_)) {
+        payload["ok"] = true;
+        payload["changed"] = false;
+        response["result"] = make_tool_response(payload, false);
+        return response.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+    const std::string message = payload.value("message", std::string{});
+    payload["ok"] = false;
+    payload["error"] = !message.empty() ? message : explain_refusal(tool, arguments, bus_);
+    response["result"] = make_tool_response(payload, true);
+    return response.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+std::string McpServer::unknown_argument(const std::string& tool, const json& args) {
+    if (!args.is_object()) {
+        return {};
+    }
+    if (argument_names_.empty()) {
+        json listed = build_tools_list();
+        complete_tool_schemas(listed["tools"]);
+        for (const json& entry : listed["tools"]) {
+            std::vector<std::string>& names = argument_names_[entry.value("name", std::string{})];
+            for (const auto& [name, property] : entry["inputSchema"]["properties"].items()) {
+                names.push_back(name);
+            }
+        }
+    }
+    const auto found = argument_names_.find(tool);
+    if (found == argument_names_.end()) {
+        return {}; // an unknown tool is answered below
+    }
+    for (const auto& [name, value] : args.items()) {
+        if (std::ranges::find(found->second, name) == found->second.end()) {
+            std::string valid;
+            for (const std::string& known : found->second) {
+                valid += (valid.empty() ? "" : ", ") + known;
+            }
+            return "unknown argument \"" + name + "\" for " + tool + ". Arguments: " +
+                   (valid.empty() ? std::string("none") : valid);
+        }
+    }
+    return {};
+}
+
+std::string McpServer::dispatch_message(std::string_view request_json, bool over_http) {
 
     const json req = json::parse(request_json, nullptr, false);
     if (req.is_discarded() || !req.is_object()) {
@@ -1467,6 +2342,21 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     {"mimeType", "application/json"},
                 },
                 {
+                    {"uri", kDrumPadsUri},
+                    {"name", "Drum machine pads: names, MIDI notes, loaded samples (file, missing) and per-pad sample parameters"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", kSamplerZonesUri},
+                    {"name", "Baccan Sampler zones: layout, files, key and velocity ranges, root, loop points and playback settings"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", kPlayerCreditsUri},
+                    {"name", "Preset player: the loaded sounds with the author, source and licence of every sample in use"},
+                    {"mimeType", "application/json"},
+                },
+                {
                     {"uri", "baccan://mixer/routing"},
                     {"name", "Mixer Routing & Meters"},
                     {"mimeType", "application/json"},
@@ -1491,8 +2381,49 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     {"name", "Mixer Loudness (LUFS / True Peak) & 3-Band Spectral Analysis"},
                     {"mimeType", "application/json"},
                 },
+                {
+                    {"uri", "baccan://autosaves"},
+                    {"name", "Autosaves left by instances that did not close cleanly (autosave_recover)"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", "baccan://extensions"},
+                    {"name", "Actions of the Extensions menu (extension_action_run)"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", "baccan://history"},
+                    {"name", "Undo and redo history: what each step does, the next one first"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", "baccan://player/map"},
+                    {"name", "Each preset player's zones: keys, velocities and root of every sample"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", "baccan://analysis/harmony"},
+                    {"name", "Harmony analysis of the MIDI: key, chords per bar, progression. Select with ?tracks=1,2&clips=3"},
+                    {"mimeType", "application/json"},
+                },
+                tune_resource_entry(),
             })},
         }).dump();
+    }
+
+    if (method == "resources/templates/list") {
+        // The resources whose address holds an id (resources/list names them too).
+        const json listed = json::parse(dispatch_message(
+            R"({"jsonrpc":"2.0","id":0,"method":"resources/list"})", over_http));
+        json templates = json::array();
+        for (const json& r : listed["result"]["resources"]) {
+            const std::string uri = r.value("uri", std::string{});
+            if (uri.find('{') != std::string::npos) {
+                templates.push_back({{"uriTemplate", uri}, {"name", r.value("name", std::string{})},
+                                     {"mimeType", r.value("mimeType", std::string{"application/json"})}});
+            }
+        }
+        return make_jsonrpc_result(id, {{"resourceTemplates", std::move(templates)}}).dump();
     }
 
     if (method == "resources/read") {
@@ -1501,6 +2432,10 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
 
         if (uri == "baccan://project/summary") {
             payload = build_resource_project_summary(bus_.model(), engine_);
+            const std::filesystem::path file = project_host_.file ? project_host_.file() : saved_file_;
+            (*payload)["file"] = file.empty() ? json(nullptr) : json(file.string());
+            (*payload)["unsaved_changes"] =
+                project_host_.modified ? project_host_.modified() : bus_.revision() != saved_revision_;
         } else if (uri == "baccan://mixer/routing") {
             payload = build_resource_mixer_routing(bus_.model(), engine_.graph());
         } else if (uri == "baccan://midi/mappings") {
@@ -1543,12 +2478,33 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     payload = std::move(parsed);
                 }
             }
+        } else if (uri == "baccan://autosaves") {
+            payload = build_resource_autosaves(app_host_);
+        } else if (uri == "baccan://extensions") {
+            payload = build_resource_extensions(app_host_);
+        } else if (uri == "baccan://history") {
+            payload = json{{"undo", bus_.history(false)}, {"redo", bus_.history(true)}};
+        } else if (uri == "baccan://player/map") {
+            payload = build_resource_player_map(bus_.model());
+        } else if (uri.starts_with("baccan://analysis/harmony")) {
+            if (const auto selection = parse_harmony_query(uri); selection.has_value()) {
+                payload = core::analyze_project_harmony(bus_.model(), *selection).to_json();
+            }
+        } else if (uri.starts_with("baccan://tune/")) {
+            TuneContext tc{bus_, tune_service(), tune_editor_opener_, tune_renderer_};
+            payload = read_tune_resource(uri, tc);
+        } else if (uri == kPlayerCreditsUri) {
+            payload = build_resource_player_credits(bus_.model());
+        } else if (uri == kSamplerZonesUri) {
+            payload = build_resource_sampler_zones(bus_.model());
+        } else if (uri == kDrumPadsUri) {
+            payload = build_resource_drum_pads(bus_.model());
         } else if (uri == "baccan://plugins/catalog") {
             payload = build_resource_plugins_catalog();
         } else if (uri.starts_with("baccan://tracks/")) {
             const std::string_view id_part = std::string_view(uri).substr(16);
             if (const auto tid = parse_u32(id_part); tid.has_value()) {
-                payload = build_resource_track_detail(bus_.model(), *tid);
+                payload = build_resource_track_detail(bus_.model(), *tid, engine_.graph().stretch_service());
             }
         } else if (uri.starts_with("baccan://plugins/") && uri.ends_with("/parameters")) {
             std::string_view mid = std::string_view(uri).substr(17);
@@ -1572,12 +2528,61 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
     }
 
     if (method == "tools/list") {
-        return make_jsonrpc_result(id, build_tools_list()).dump();
+        json listed = build_tools_list();
+        complete_tool_schemas(listed["tools"]);
+        return make_jsonrpc_result(id, std::move(listed)).dump();
     }
 
     if (method == "tools/call") {
         const std::string tool_name = params.value("name", std::string{});
         const json args = params.value("arguments", json::object());
+        // An argument the tool does not know is a mistake: obeying the rest would answer "ok" to a
+        // request that was not followed.
+        if (std::string unknown = unknown_argument(tool_name, args); !unknown.empty()) {
+            return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", unknown}}, true)).dump();
+        }
+
+        if (is_audio_edit_tool(tool_name)) { // Audio Editor (mcp_audio_edit.cpp)
+            AudioEditContext ac{bus_, audio_edit_service(), audio_editor_opener_, audio_zone_editor_opener_};
+            const AudioEditReply reply = call_audio_edit_tool(tool_name, args, ac);
+            return make_jsonrpc_result(id, make_tool_response(reply.payload, reply.error)).dump();
+        }
+
+        if (is_compose_tool(tool_name)) { // notes, clips and projects (mcp_compose.cpp)
+            ComposeContext cc{bus_, project_host_, saved_revision_, saved_file_};
+            const ComposeReply reply = call_compose_tool(tool_name, args, cc);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
+        if (is_app_tool(tool_name)) { // previews, extensions, recovery, scans, meter readings (mcp_app.cpp)
+            AppContext app{bus_, engine_, app_host_, tune_renderer_,
+                           [this](std::uint32_t instance_id) -> const audio::AudioDevice* {
+                               const auto slot =
+                                   find_device_by_instance_id(bus_.model(), engine_.graph(), instance_id);
+                               return slot.has_value() ? slot->device : nullptr;
+                           },
+                           project_host_.modified ? project_host_.modified() : bus_.revision() != saved_revision_,
+                           over_http};
+            const std::uint64_t before = bus_.revision();
+            const AppReply reply = call_app_tool(tool_name, args, app);
+            if (tool_name == "autosave_recover" && !reply.is_error && !project_host_.modified &&
+                bus_.revision() != before) {
+                saved_file_.clear(); // recovered work is not saved anywhere yet
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
+        if (is_listen_tool(tool_name)) { // measuring, waveforms, mixdown (mcp_listen.cpp)
+            ListenContext lc{bus_, engine_};
+            const ListenReply reply = call_listen_tool(tool_name, args, lc);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
+        if (is_tune_tool(tool_name)) { // Baccan Tune (mcp_tune.cpp)
+            TuneContext tc{bus_, tune_service(), tune_editor_opener_, tune_renderer_};
+            const TuneReply reply = call_tune_tool(tool_name, args, tc);
+            return make_jsonrpc_result(id, make_tool_response(reply.payload, reply.error)).dump();
+        }
 
         // Shared by automation_set_lane and the MIDI learn tools: turns the target arguments
         // (target, slot_role / slot_index, param_id / param_name, send_index) into an identity.
@@ -1622,9 +2627,32 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             return std::nullopt;
         };
 
+        if (is_sampler_tool(tool_name)) { // Baccan Sampler (mcp_sampler.cpp)
+            SamplerContext sc{
+                bus_, sampler_recorder(),
+                [this] {
+                    return (recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings") / "Sampler";
+                },
+                static_cast<std::uint32_t>(std::max(8000.0, engine_.transport().sample_rate())),
+                sampler_editor_opener_};
+            const SamplerToolResult reply = call_sampler_tool(tool_name, args, sc);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+        if (is_player_tool(tool_name)) { // the preset player (mcp_player.cpp)
+            PlayerContext pc{bus_, player_service(), sound_folders_, player_editor_opener_};
+            const PlayerToolResult reply = call_player_tool(tool_name, args, pc);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+        if (auto drum = handle_drum_tool(tool_name, args, bus_); drum.has_value()) {
+            return make_jsonrpc_result(id, make_tool_response(drum->content, drum->is_error)).dump();
+        }
         if (tool_name == "transport_set_state") {
+            json clamped = json::array();
             if (args.contains("bpm") && args["bpm"].is_number()) {
                 const double bpm = std::clamp(args["bpm"].get<double>(), 20.0, 999.0);
+                if (bpm != args["bpm"].get<double>()) {
+                    clamped.push_back("bpm");
+                }
                 (void)bus_.set_transport_bpm(bpm, false); // tempo reaches the engine through the plan
             }
             if (args.contains("position_beats") && args["position_beats"].is_number()) {
@@ -1633,16 +2661,55 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 engine_.transport().set_sample_position(samples);
                 engine_.submit_command(audio::EngineCommand::make_seek_samples(samples));
             }
+            if (args.contains("metronome") && args["metronome"].is_boolean()) {
+                const bool click = args["metronome"].get<bool>();
+                engine_.transport().set_metronome_enabled(click);
+                engine_.submit_command(audio::EngineCommand::make_metronome(click));
+            }
             if (args.contains("playing") && args["playing"].is_boolean()) {
                 const bool play = args["playing"].get<bool>();
                 engine_.transport().set_playing(play);
                 engine_.submit_command(audio::EngineCommand::make_play(play));
             }
-            return make_jsonrpc_result(id, make_tool_response({
-                {"ok", true},
-                {"bpm", bus_.model().transport.bpm},
-                {"playing", engine_.transport().is_playing()},
-            })).dump();
+            json reply = {{"ok", true},
+                          {"bpm", bus_.model().transport.bpm},
+                          {"playing", engine_.transport().is_playing()},
+                          {"metronome", engine_.transport().metronome_enabled()}};
+            if (!clamped.empty()) {
+                reply["clamped"] = std::move(clamped);
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply)).dump();
+        }
+
+        if (tool_name == "transport_audition") {
+            const auto note = args.find("note");
+            const auto on = args.find("on");
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const core::TrackModel* t = bus_.model().find_track(track_id);
+            if (t == nullptr || t->kind != core::TrackCategory::Instrument || note == args.end() ||
+                !note->is_number_integer() || note->get<std::int64_t>() < 0 || note->get<std::int64_t>() > 127 ||
+                on == args.end() || !on->is_boolean()) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false}, {"error", "give track_id of an instrument track, note 0..127 and on true or false"}},
+                    true)).dump();
+            }
+            const auto key = static_cast<std::uint8_t>(note->get<std::int64_t>());
+            const float velocity = static_cast<float>(std::clamp(args.value("velocity", 100), 1, 127)) / 127.0F;
+            const bool sent = engine_.submit_command(
+                on->get<bool>() ? audio::EngineCommand::make_note_on(track_id, key, velocity)
+                                : audio::EngineCommand::make_note_off(track_id, key));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", sent}, {"note", key}}, !sent)).dump();
+        }
+
+        if (tool_name == "automation_clear_all") {
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::size_t before = bus_.undo_count();
+            (void)bus_.remove_all_automation(track_id);
+            const bool changed = bus_.undo_count() != before;
+            if (track_id != 0 && bus_.model().find_track(track_id) == nullptr) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}}, true)).dump();
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", changed}})).dump();
         }
 
         if (tool_name == "track_create") {
@@ -1669,35 +2736,36 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const double length_beats    = args.value("length_beats", 4.0);
             const std::string name       = args.value("name", std::string{"AI Clip"});
 
-            std::vector<core::MidiNote> notes;
-            if (args.contains("notes_array") && args["notes_array"].is_array()) {
-                std::uint32_t next_nid = 1U;
-                for (const auto& item : args["notes_array"]) {
-                    if (!item.is_object()) {
-                        continue;
-                    }
-                    core::MidiNote n{};
-                    n.note_id      = next_nid++;
-                    n.pitch        = static_cast<std::uint8_t>(
-                        std::clamp(item.value("pitch", 60), 0, 127));
-                    n.velocity     = static_cast<std::uint8_t>(
-                        std::clamp(item.value("velocity", 100), 1, 127));
-                    n.start_beat   = std::max(0.0, item.value("start_beat", 0.0));
-                    n.length_beats = std::max(0.05, item.value("length_beats", 1.0));
-                    n.bend_start = std::clamp(item.value("bend_start", 0.0F), -core::kMaxGlideSemitones,
-                                              core::kMaxGlideSemitones);
-                    n.bend_end = std::clamp(item.value("bend_end", 0.0F), -core::kMaxGlideSemitones,
-                                            core::kMaxGlideSemitones);
-                    notes.push_back(n);
-                }
+            std::string note_error;
+            json clamped = json::array();
+            if (const std::string other =
+                    unknown_field(args, {"track_id", "name", "start_beat", "length_beats", "notes_array"});
+                !other.empty()) {
+                note_error = "unknown argument " + other + ": the notes go in notes_array";
             }
+            auto notes = note_error.empty() ? read_midi_notes(args, clamped, note_error) : std::nullopt;
+            if (!notes.has_value()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"ok", false}, {"error", note_error}}, true)).dump();
+            }
+            const std::size_t note_count = notes->size();
             const std::uint32_t clip_id =
-                bus_.create_midi_clip(track_id, name, start_beat, length_beats, std::move(notes));
-            return make_jsonrpc_result(id, make_tool_response({
-                {"ok", clip_id != 0U},
-                {"clip_id", clip_id},
-                {"track_id", track_id},
-            }, clip_id == 0U)).dump();
+                bus_.create_midi_clip(track_id, name, start_beat, length_beats, std::move(*notes));
+            json reply = {{"ok", clip_id != 0U}, {"clip_id", clip_id}, {"track_id", track_id}};
+            if (clip_id == 0U) {
+                const core::TrackModel* t = bus_.model().find_track(track_id);
+                reply["error"] = t == nullptr ? "there is no track " + std::to_string(track_id)
+                                 : t->kind != core::TrackCategory::Instrument
+                                     ? "MIDI clips go on instrument tracks"
+                                 : t->frozen ? "the track is frozen: unfreeze it first"
+                                             : "the project refused the clip (check start_beat and length_beats)";
+            } else {
+                reply["note_count"] = note_count;
+            }
+            if (!clamped.empty()) {
+                reply["clamped"] = std::move(clamped);
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, clip_id == 0U)).dump();
         }
 
         if (tool_name == "clip_create_audio") {
@@ -1709,7 +2777,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 audio_path.empty() ? nullptr : core::load_audio_file(audio_path);
             if (buf == nullptr || buf->frame_count() == 0) {
                 return make_jsonrpc_result(id, make_tool_response(
-                    {{"error", "Cannot read WAV file: " + audio_path}}, true)).dump();
+                    {{"error", "Cannot read the audio file (WAV, FLAC, MP3, Ogg...): " + audio_path}}, true)).dump();
             }
             const core::TempoMap tempo = bus_.model().transport.tempo_map();
             const double file_seconds = static_cast<double>(buf->frame_count()) /
@@ -1717,19 +2785,36 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             // beats the file spans from the clip start (follows the tempo map, D-017)
             const double file_beats =
                 tempo.beat_at_seconds(tempo.seconds_at(start_beat) + file_seconds) - start_beat;
-            const double rate = std::clamp(args.value("playback_rate", 1.0), 0.25, 4.0);
+            const bool follow = args.value("follow_tempo", false); // D-022
+            const double rate = follow ? 1.0 : std::clamp(args.value("playback_rate", 1.0), 0.25, 4.0);
             const double offset_seconds = offset_beats * 60.0 / tempo.base_bpm();
-            const double length_beats =
-                args.contains("length_beats") && args["length_beats"].is_number()
-                    ? args["length_beats"].get<double>()
-                    : std::max(0.25, tempo.beat_at_seconds(tempo.seconds_at(start_beat) +
-                                                           std::max(0.0, file_seconds - offset_seconds) / rate) -
-                                         start_beat);
+            core::SourceTempo made_at;
+            if (const auto it = args.find("source_bpm"); it != args.end() && it->is_number() &&
+                                                         it->get<double>() > 0.0) {
+                made_at.bpm = std::clamp(it->get<double>(), core::kMinTempoBpm, core::kMaxTempoBpm);
+            }
+            double clip_offset = offset_beats; // in the unit the clip stores
+            double default_length = tempo.beat_at_seconds(tempo.seconds_at(start_beat) +
+                                                          std::max(0.0, file_seconds - offset_seconds) / rate) -
+                                    start_beat;
+            if (follow) {
+                const double zero_s = tempo.seconds_at(start_beat) - offset_seconds;
+                if (!made_at.known()) {
+                    made_at = core::source_tempo_from_project(tempo, zero_s, file_seconds);
+                    clip_offset = std::max(0.0, start_beat - tempo.beat_at_seconds(zero_s));
+                } else {
+                    clip_offset = made_at.map().beat_at_seconds(offset_seconds);
+                    default_length = made_at.map().beat_at_seconds(file_seconds) - clip_offset;
+                }
+            }
+            const double length_beats = args.contains("length_beats") && args["length_beats"].is_number()
+                                            ? args["length_beats"].get<double>()
+                                            : std::max(0.25, default_length);
             const std::string name = args.value(
                 "name", std::filesystem::path(audio_path).stem().string());
             const std::uint32_t clip_id = bus_.create_audio_clip(
-                track_id, name, start_beat, length_beats, audio_path, std::move(buf), offset_beats,
-                rate, args.value("preserve_pitch", true));
+                track_id, name, start_beat, length_beats, audio_path, std::move(buf), clip_offset,
+                rate, args.value("preserve_pitch", true), std::move(made_at), follow);
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", clip_id != 0U},
                 {"clip_id", clip_id},
@@ -1786,13 +2871,16 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const auto& tp = bus_.model().transport;
             const bool en = args.value("enabled", tp.loop_enabled);
             const double s = std::max(0.0, args.value("start_beat", tp.loop_start_beats));
-            const double e = std::max(s + 0.25, args.value("end_beat", tp.loop_end_beats));
+            const double wanted_end = args.value("end_beat", tp.loop_end_beats);
+            const double e = std::max(s + 0.25, wanted_end);
             const bool ok = bus_.set_transport_loop(en, s, e);
             engine_.submit_command(audio::EngineCommand::make_loop(en, static_cast<float>(s),
                                                                    static_cast<float>(e)));
-            return make_jsonrpc_result(id, make_tool_response({
-                {"ok", ok}, {"enabled", en}, {"start_beat", s}, {"end_beat", e},
-            }, !ok)).dump();
+            json reply = {{"ok", ok}, {"enabled", en}, {"start_beat", s}, {"end_beat", e}};
+            if (e != wanted_end) {
+                reply["clamped"] = json::array({"end_beat"}); // a loop spans at least a quarter beat
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, !ok)).dump();
         }
 
         if (tool_name == "marker_add") {
@@ -1810,6 +2898,10 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 return make_jsonrpc_result(id, make_tool_response(
                     {{"error", "Unknown marker_id"}}, true)).dump();
             }
+            if (!args.contains("beat") && !args.contains("name") && !args.contains("color")) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", false}, {"error", "give what to change: beat, name or color"}}, true)).dump();
+            }
             const bool ok = bus_.update_marker(mid, args.value("beat", m->beat),
                                                args.value("name", m->name),
                                                args.value("color", m->color_rgba));
@@ -1822,6 +2914,13 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         }
 
         if (tool_name == "settings_set") {
+            // Settings include the folders plugins are loaded from: whoever can change them can run
+            // code. Over HTTP any local user can connect, so it is refused there.
+            if (over_http) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"error", "Settings cannot be changed over HTTP: use the app, the local socket or stdio"}},
+                    true)).dump();
+            }
             if (!settings_setter_) {
                 return make_jsonrpc_result(id, make_tool_response(
                     {{"error", "Settings are not available in this mode (headless)"}}, true)).dump();
@@ -1849,9 +2948,32 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 return make_jsonrpc_result(id, make_tool_response(
                     {{"error", "Provide `patch` or `path` + `value`"}}, true)).dump();
             }
+            json clamped = json::array();
+            if (settings_getter_) {
+                const json current = json::parse(settings_getter_(), nullptr, false);
+                std::string why = unknown_setting(current, patch, {});
+                // A getter that shows nothing (no settings to compare with) leaves the checks to the setter.
+                if (why.empty() && current.is_object() && !current.empty()) {
+                    why = mistyped_setting(current, patch, {});
+                    if (why.empty()) {
+                        const auto next = core::apply_settings_patch(core::settings_from_json(current.dump()),
+                                                                     patch.dump());
+                        if (next.has_value()) {
+                            why = unkept_setting(json::parse(core::to_json(*next), nullptr, false), patch, {},
+                                                 clamped);
+                        }
+                    }
+                }
+                if (!why.empty()) {
+                    return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+                }
+            }
             std::string err;
             const bool ok = settings_setter_(patch.dump(), err);
             json out{{"ok", ok}};
+            if (ok && !clamped.empty()) {
+                out["clamped"] = std::move(clamped);
+            }
             if (!ok) {
                 out["error"] = err;
             } else if (settings_getter_) {
@@ -1907,10 +3029,123 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         }
 
         // ---- M22 editing tools ---------------------------------------------------------------
+        if (tool_name == "clip_set_tempo") { // D-022
+            const auto fail_tempo = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const auto integer_of = [](const json& j, const char* key) -> std::uint32_t {
+                const auto it = j.find(key);
+                return it != j.end() && it->is_number_unsigned() ? it->get<std::uint32_t>() : 0U;
+            };
+            std::vector<core::CommandBus::ClipRef> refs;
+            if (const auto it = args.find("clips"); it != args.end() && it->is_array()) {
+                for (const json& r : *it) {
+                    if (!r.is_object()) {
+                        return fail_tempo("clips must be a list of {track_id, clip_id}");
+                    }
+                    refs.push_back({integer_of(r, "track_id"), integer_of(r, "clip_id"), 0.0});
+                }
+            } else if (args.contains("clip_id")) {
+                refs.push_back({integer_of(args, "track_id"), integer_of(args, "clip_id"), 0.0});
+            }
+            if (refs.empty()) {
+                return fail_tempo("Give track_id and clip_id, or clips");
+            }
+            for (const auto& r : refs) {
+                const core::TrackModel* track = bus_.model().find_track(r.track_id);
+                const core::ClipModel* clip = bus_.model().find_clip(r.track_id, r.clip_id);
+                if (track == nullptr || clip == nullptr || clip->kind != core::ClipKind::Audio) {
+                    return fail_tempo("No audio clip " + std::to_string(r.clip_id) + " on track " +
+                                      std::to_string(r.track_id));
+                }
+                if (track->frozen) {
+                    return fail_tempo("Track " + std::to_string(r.track_id) + " is frozen: unfreeze it first");
+                }
+            }
+            core::ClipTempoChange change;
+            for (const char* key : {"follow_tempo", "preserve_pitch"}) {
+                if (const auto it = args.find(key); it != args.end()) {
+                    if (!it->is_boolean()) {
+                        return fail_tempo(std::string(key) + " must be true or false");
+                    }
+                    (std::string_view(key) == "follow_tempo" ? change.follow_tempo : change.preserve_pitch) =
+                        it->get<bool>();
+                }
+            }
+            if (const auto it = args.find("source_bpm"); it != args.end()) {
+                if (!it->is_number() || !(it->get<double>() >= core::kMinTempoBpm) ||
+                    !(it->get<double>() <= core::kMaxTempoBpm)) {
+                    return fail_tempo("source_bpm must be a number between 20 and 999");
+                }
+                change.source_bpm = it->get<double>();
+            }
+            if (change.empty()) {
+                return fail_tempo("Give follow_tempo, preserve_pitch or source_bpm");
+            }
+            const int changed = bus_.set_clips_tempo(refs, change);
+            json list = json::array();
+            for (const auto& r : refs) {
+                if (const core::ClipModel* clip = bus_.model().find_clip(r.track_id, r.clip_id)) {
+                    json c{{"track_id", r.track_id}, {"clip_id", r.clip_id},
+                           {"preserve_pitch", clip->preserve_pitch},
+                           {"source_offset_beats", clip->source_offset_beats},
+                           {"length_beats", clip->length_beats}};
+                    add_clip_tempo(c, *clip, r.track_id, engine_.graph().stretch_service());
+                    list.push_back(std::move(c));
+                }
+            }
+            return make_jsonrpc_result(id, make_tool_response(
+                {{"ok", true}, {"changed", changed}, {"clips", std::move(list)}})).dump();
+        }
+
         if (tool_name == "clip_split") {
-            const std::uint32_t right = bus_.split_clip(args.value("track_id", 0U), args.value("clip_id", 0U),
-                                                         args.value("at_beat", 0.0));
-            return make_jsonrpc_result(id, make_tool_response({{"ok", right != 0U}, {"new_clip_id", right}}, right == 0U)).dump();
+            const auto beat = args.find("at_beat");
+            if (beat == args.end() || !beat->is_number()) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false}, {"new_clip_id", 0},
+                    {"error", "at_beat is required: the beat of the timeline to cut at"}}, true)).dump();
+            }
+            const std::uint32_t split_track = args.value("track_id", 0U);
+            const std::uint32_t split_id = args.value("clip_id", 0U);
+            const std::uint32_t right = bus_.split_clip(split_track, split_id, beat->get<double>());
+            json reply = {{"ok", right != 0U}, {"new_clip_id", right}};
+            if (right == 0U) {
+                reply["error"] = split_refusal(bus_.model(), split_track, split_id, beat->get<double>());
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, right == 0U)).dump();
+        }
+        if (tool_name == "clip_save_sample") {
+            const auto fail_sample = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const core::ClipModel* clip =
+                bus_.model().find_clip(args.value("track_id", 0U), args.value("clip_id", 0U));
+            if (clip == nullptr) {
+                return fail_sample("No such clip");
+            }
+            // Save what the clip plays, pitch edits included.
+            const auto heard = audio::tuned_clip(*clip, bus_.model().transport.tempo_map());
+            if (!heard.has_value()) {
+                return fail_sample("Cannot render the pitch edits of the clip");
+            }
+            const auto sample = core::render_clip_sample(*heard, bus_.model().transport);
+            if (sample == nullptr) {
+                return fail_sample("The clip has no audio to save (MIDI clips: bounce the track first)");
+            }
+            std::string name = args.value("name", std::string{});
+            if (name.empty()) {
+                name = clip->name;
+            }
+            std::string error;
+            const auto file = core::save_sample(
+                *sample, sample_dir_ ? sample_dir_() : core::default_sample_dir(), name, &error);
+            if (file.empty()) {
+                return fail_sample(error);
+            }
+            if (sample_saved_) {
+                sample_saved_();
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"path", file.string()}})).dump();
         }
         if (tool_name == "clip_merge") {
             std::vector<std::uint32_t> ids;
@@ -1937,6 +3172,28 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     }
                 }
             }
+            // Every clip asked for, or none: a missing one, or one that does not fit the destination, is not
+            // skipped in silence.
+            const std::uint32_t destination = tool_name == "clip_paste" ? args.value("target_track_id", 0U) : 0U;
+            for (const auto& r : refs) {
+                const core::ClipModel* src = bus_.model().find_clip(r.track_id, r.clip_id);
+                const core::TrackModel* into =
+                    bus_.model().find_track(destination != 0U ? destination : r.track_id);
+                std::string why;
+                if (src == nullptr || into == nullptr) {
+                    why = explain_refusal(tool_name, args, bus_);
+                } else if (into->frozen) {
+                    why = "track " + std::to_string(into->track_id) + " is frozen: unfreeze it first (track_unfreeze)";
+                } else if (into->kind != (src->kind == core::ClipKind::Midi ? core::TrackCategory::Instrument
+                                                                             : core::TrackCategory::Audio)) {
+                    why = "clip " + std::to_string(r.clip_id) + " cannot go to track " +
+                          std::to_string(into->track_id) +
+                          ": MIDI clips go on instrument tracks, audio clips on audio tracks";
+                }
+                if (!why.empty()) {
+                    return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+                }
+            }
             std::vector<core::CommandBus::ClipRef> made;
             if (tool_name == "clip_duplicate") {
                 made = bus_.duplicate_clips(refs, args.value("offset_beats", 0.0));
@@ -1955,16 +3212,74 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             }
             return make_jsonrpc_result(id, make_tool_response({{"ok", !made.empty()}, {"clips", out}}, made.empty())).dump();
         }
+        if (tool_name == "clip_set_muted") {
+            std::vector<core::CommandBus::ClipRef> refs;
+            const auto list = args.find("clips");
+            const auto flag = args.find("muted");
+            bool valid = list != args.end() && list->is_array() && !list->empty() && flag != args.end() &&
+                         flag->is_boolean();
+            if (valid) {
+                for (const json& r : *list) {
+                    const std::uint32_t track = r.is_object() ? r.value("track_id", 0U) : 0U;
+                    const std::uint32_t clip = r.is_object() ? r.value("clip_id", 0U) : 0U;
+                    valid = valid && bus_.model().find_clip(track, clip) != nullptr;
+                    refs.push_back({track, clip, 0.0});
+                }
+            }
+            if (!valid) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", false}, {"error", "Give clips (existing {track_id, clip_id}) and muted (true or false)"}},
+                    true)).dump();
+            }
+            for (const auto& r : refs) {
+                if (bus_.model().find_track(r.track_id)->frozen) {
+                    return make_jsonrpc_result(id, make_tool_response(
+                        {{"ok", false},
+                         {"error", "track " + std::to_string(r.track_id) +
+                                       " is frozen: unfreeze it first (track_unfreeze)"}},
+                        true)).dump();
+                }
+            }
+            const std::size_t changed = bus_.set_clips_muted(refs, flag->get<bool>());
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", changed}})).dump();
+        }
         if (tool_name == "clip_rename") {
             const bool ok = bus_.rename_clip(args.value("track_id", 0U), args.value("clip_id", 0U),
                                              args.value("name", std::string{}));
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
         }
         if (tool_name == "clip_trim_start") {
-            const bool ok = bus_.trim_clip_start(args.value("track_id", 0U), args.value("clip_id", 0U),
-                                                 args.value("new_start_beat", 0.0));
-            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const std::uint32_t track_id = args.value("track_id", 0U);
+            const std::uint32_t clip_id = args.value("clip_id", 0U);
+            const double wanted = args.value("new_start_beat", 0.0);
+            const core::ClipModel* c = bus_.model().find_clip(track_id, clip_id);
+            if (wanted < 0.0) {
+                return refuse("new_start_beat must be 0 or more");
+            }
+            if (c != nullptr && wanted >= c->start_beat + c->length_beats - 0.0625) {
+                return refuse("new_start_beat is at or past the clip's end (beat " +
+                              json(c->start_beat + c->length_beats).dump() + "): nothing would be left of it");
+            }
+            const bool earlier = c != nullptr && wanted < c->start_beat - 1e-9;
+            const bool frozen = c != nullptr && bus_.model().find_track(track_id)->frozen;
+            const bool ok = bus_.trim_clip_start(track_id, clip_id, wanted);
+            if (!ok && earlier && !frozen) {
+                return refuse("the clip cannot start earlier: its audio begins where the clip does now");
+            }
+            json reply{{"ok", ok}};
+            if (const core::ClipModel* now = bus_.model().find_clip(track_id, clip_id); ok && now != nullptr) {
+                reply["start_beat"] = now->start_beat;
+                if (std::fabs(now->start_beat - wanted) > 1e-9) { // the audio does not reach further back
+                    reply["clamped"] = json::array(
+                        {{{"argument", "new_start_beat"}, {"requested", wanted}, {"applied", now->start_beat}}});
+                }
+            }
+            return make_jsonrpc_result(id, make_tool_response(std::move(reply), !ok)).dump();
         }
+
         if (tool_name == "clip_set_audio_params") {
             const core::ClipModel* c = bus_.model().find_clip(args.value("track_id", 0U), args.value("clip_id", 0U));
             const bool ok = c != nullptr &&
@@ -1975,21 +3290,49 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
         }
         if (tool_name == "midi_quantize") {
-            std::vector<std::uint32_t> note_ids;
-            if (args.contains("note_ids") && args["note_ids"].is_array()) {
-                for (const auto& n : args["note_ids"]) {
-                    note_ids.push_back(n.get<std::uint32_t>());
-                }
-            }
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
             const std::uint32_t q_track = args.value("track_id", 0U);
             const std::uint32_t q_clip = args.value("clip_id", 0U);
             const core::ClipModel* q = bus_.model().find_clip(q_track, q_clip);
-            const bool valid = q != nullptr && q->kind == core::ClipKind::Midi && args.value("grid_beats", 0.25) > 0.0;
-            // "ok" means the request was valid; "changed" is false when every note was already on the grid.
-            const bool changed = valid && bus_.quantize_notes(q_track, q_clip, note_ids, args.value("grid_beats", 0.25),
-                                                              args.value("strength", 1.0F));
-            return make_jsonrpc_result(id, make_tool_response({{"ok", valid}, {"changed", changed}}, !valid)).dump();
+            if (q == nullptr) {
+                return refuse(explain_refusal(tool_name, args, bus_));
+            }
+            if (q->kind != core::ClipKind::Midi) {
+                return refuse("clip " + std::to_string(q_clip) + " is audio: only MIDI notes can be quantized");
+            }
+            if (bus_.model().find_track(q_track)->frozen) {
+                return refuse("track " + std::to_string(q_track) + " is frozen: unfreeze it first (track_unfreeze)");
+            }
+            const double grid = args.value("grid_beats", 0.25);
+            const double strength = args.value("strength", 1.0);
+            if (!(grid > 1e-6)) {
+                return refuse("grid_beats must be above 0");
+            }
+            if (strength < 0.0 || strength > 1.0) {
+                return refuse("strength must be from 0 to 1");
+            }
+            std::vector<std::uint32_t> note_ids;
+            if (const auto list = args.find("note_ids"); list != args.end()) {
+                if (!list->is_array() || list->empty()) {
+                    return refuse("note_ids is a list of note ids (omit it to quantize every note)");
+                }
+                for (const auto& n : *list) {
+                    if (!n.is_number_unsigned() || std::ranges::none_of(q->notes, [&](const core::MidiNote& note) {
+                            return note.note_id == n.get<std::uint32_t>();
+                        })) {
+                        return refuse("the clip has no note " + n.dump() + " (baccan://tracks/{id} lists the notes)");
+                    }
+                    note_ids.push_back(n.get<std::uint32_t>());
+                }
+            }
+            // "changed" is false when every note was already on the grid.
+            const bool changed =
+                bus_.quantize_notes(q_track, q_clip, note_ids, grid, static_cast<float>(strength));
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", changed}})).dump();
         }
+
         if (tool_name == "midi_set_controller") {
             std::vector<std::pair<double, float>> pts;
             if (args.contains("points") && args["points"].is_array()) {
@@ -1999,10 +3342,12 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     }
                 }
             }
-            const bool bend = args.value("kind", std::string{"cc"}) == "pitch_bend";
+            const std::string ctl_kind = args.value("kind", std::string{"cc"});
             const bool ok = bus_.set_controller_lane(
                 args.value("track_id", 0U), args.value("clip_id", 0U),
-                bend ? core::ControllerKind::PitchBend : core::ControllerKind::CC,
+                ctl_kind == "pitch_bend"         ? core::ControllerKind::PitchBend
+                : ctl_kind == "channel_pressure" ? core::ControllerKind::ChannelPressure
+                                                 : core::ControllerKind::CC,
                 static_cast<std::uint8_t>(std::clamp(args.value("number", 1), 0, 127)), pts);
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"points", pts.size()}}, !ok)).dump();
         }
@@ -2098,6 +3443,15 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         }
         if (tool_name == "midi_export") {
             const std::string path = args.value("path", std::string{});
+            // Only MIDI files: the tool must not be a way to overwrite any file (track names end up
+            // in it).
+            std::string extension = std::filesystem::path(path).extension().string();
+            std::ranges::transform(extension, extension.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (extension != ".mid" && extension != ".midi") {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", false}, {"error", "path must end in .mid or .midi"}}, true)).dump();
+            }
             const auto bytes = core::write_midi_file(core::project_to_midi_file(bus_.model()));
             std::ofstream out(path, std::ios::binary);
             const bool ok = out.good() &&
@@ -2141,7 +3495,18 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 const bool ok = audio::freeze_track(bus_, tid, dir, sr, tail);
                 return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"track_id", tid}}, !ok)).dump();
             }
-            const std::uint32_t copy = audio::bounce_track(bus_, tid, dir, sr, tail);
+            std::vector<std::uint32_t> clip_ids;
+            if (const auto it = args.find("clip_ids"); it != args.end()) {
+                const auto valid = [](const json& v) { return v.is_number_unsigned(); };
+                if (!it->is_array() || it->empty() || !std::all_of(it->begin(), it->end(), valid)) {
+                    return make_jsonrpc_result(id, make_tool_response(
+                        {{"ok", false}, {"error", "clip_ids must be a non-empty list of clip ids"}}, true)).dump();
+                }
+                for (const json& v : *it) {
+                    clip_ids.push_back(v.get<std::uint32_t>());
+                }
+            }
+            const std::uint32_t copy = audio::bounce_track(bus_, tid, dir, sr, tail, clip_ids);
             return make_jsonrpc_result(id, make_tool_response({{"ok", copy != 0U}, {"new_track_id", copy}},
                                                               copy == 0U)).dump();
         }
@@ -2199,8 +3564,32 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                                                               gid == 0U)).dump();
         }
         if (tool_name == "track_move") {
-            const bool ok = bus_.move_track(args.value("track_id", 0U), args.value("to_index", 0U));
-            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+            const auto to = args.find("to_index");
+            if (to == args.end() || !to->is_number_unsigned()) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "to_index is required: a whole number, 0 = the first place among the track's kind "
+                              "(source or aux)"}}, true)).dump();
+            }
+            const std::uint32_t moved = args.value("track_id", 0U);
+            const auto wanted = to->get<std::size_t>();
+            const bool ok = bus_.move_track(moved, wanted);
+            const auto place = list_place(bus_.model(), moved);
+            json reply = {{"ok", ok}};
+            if (!ok || !place.has_value()) {
+                reply["error"] = move_refusal(bus_.model(), moved, wanted);
+            } else {
+                reply["track_id"] = moved;
+                reply["index"] = place->index;
+                if (wanted != place->index) {
+                    reply["clamped"] = json::array({{{"argument", "to_index"},
+                                                     {"requested", wanted},
+                                                     {"applied", place->index},
+                                                     {"min", 0},
+                                                     {"max", place->count - 1}}});
+                }
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, !ok)).dump();
         }
         if (tool_name == "track_duplicate") {
             const std::uint32_t track_to_copy = args.value("track_id", 0U);
@@ -2208,14 +3597,70 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             return make_jsonrpc_result(id, make_tool_response({{"ok", copy != 0U}, {"new_track_id", copy}}, copy == 0U)).dump();
         }
         if (tool_name == "track_set_color") {
-            const bool ok = bus_.set_track_color(args.value("track_id", 0U), args.value("color_rgba", 0U));
-            return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+            std::string color_error;
+            const auto color = read_track_color(args, color_error);
+            if (!color.has_value()) {
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"ok", false}, {"error", color_error}}, true)).dump();
+            }
+            const std::uint32_t colored = args.value("track_id", 0U);
+            const core::TrackModel* t = bus_.model().find_track(colored);
+            // Setting the colour a track already has is not a failure.
+            const bool ok = t != nullptr && (t->color_rgba == *color || bus_.set_track_color(colored, *color));
+            json reply = {{"ok", ok}};
+            if (ok) {
+                reply["color_rgba"] = *color;
+            } else {
+                reply["error"] = "there is no track " + std::to_string(colored);
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, !ok)).dump();
         }
 
         if (tool_name == "track_rename") {
             const bool ok = bus_.rename_track(args.value("track_id", 0U),
                                               args.value("name", std::string{}));
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "project_set_title") {
+            const std::string title = args.value("title", std::string{});
+            if (title.empty()) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", "title is empty"}},
+                                                                  true)).dump();
+            }
+            const bool changed = bus_.set_project_title(title);
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", true}, {"changed", changed}, {"title", bus_.model().title}})).dump();
+        }
+
+        if (tool_name == "project_save") {
+            std::filesystem::path requested;
+            if (args.contains("path") && args["path"].is_string()) {
+                requested = args["path"].get<std::string>();
+            }
+            std::filesystem::path saved;
+            std::string err;
+            bool ok = false;
+            if (project_saver_) {
+                ok = project_saver_(requested, saved, err);
+            } else if (requested.empty()) {
+                err = "no current project file: pass `path`";
+            } else {
+                saved = std::filesystem::absolute(core::with_project_extension(requested));
+                core::ProjectModel snapshot = bus_.model();
+                engine_.graph().capture_plugin_states(snapshot);
+                ok = core::save_project_file(snapshot, saved, &err);
+                if (ok) {
+                    saved_revision_ = bus_.revision();
+                    saved_file_ = saved;
+                }
+            }
+            if (!ok) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", err}}, true)).dump();
+            }
+            bus_.break_coalescing(); // a later change is its own undo step: undo comes back to what was saved
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", true}, {"path", saved.string()}, {"title", bus_.model().title}})).dump();
         }
 
         if (tool_name == "track_remove") {
@@ -2226,40 +3671,141 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         if (tool_name == "plugin_load") {
             const std::uint32_t track_id = args.value("track_id", 0U);
             const std::string slot_role  = args.value("slot_role", std::string{"instrument"});
-            const int slot_index         = (slot_role == "instrument")
-                                               ? -1
-                                               : args.value("slot_index", 0);
-            const std::string plugin_id  = args.value("plugin_id", std::string{});
+            if (slot_role != "instrument" && slot_role != "insert_fx") {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false}, {"error", "slot_role must be \"instrument\" or \"insert_fx\""}}, true)).dump();
+            }
+            const auto refuse_load = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            if (!args.contains("plugin_id") || !args["plugin_id"].is_string()) {
+                return refuse_load("plugin_id is required (an empty string empties the slot)");
+            }
+            if (args.contains("replace") && !args["replace"].is_boolean()) {
+                return refuse_load("replace must be true or false");
+            }
+            const bool replace = args.value("replace", false);
+            const std::string plugin_id = args["plugin_id"].get<std::string>();
+            // Checked here, not in the CommandBus: a project or an import must still open with
+            // plugins that are not installed.
+            if (!plugin_id.empty() && !is_known_plugin_id(plugin_id)) {
+                const json ids = builtin_plugin_ids(slot_role == "instrument");
+                std::string listed;
+                for (const json& known : ids) {
+                    listed += (listed.empty() ? "" : ", ") + known.get<std::string>();
+                }
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "Unknown plugin_id " + shown(plugin_id) + ". Built-in ids for this slot: " + listed +
+                                  " (installed CLAP / VST3 plugins: baccan://plugins/catalog)"},
+                    {"valid_plugin_ids", ids}},
+                    true)).dump();
+            }
+
+            const core::TrackModel* kind_of = bus_.model().find_track(track_id);
+            const bool no_instrument_slot = // said by the load below, which knows the track
+                slot_role == "instrument" &&
+                (kind_of == nullptr || kind_of->kind != core::TrackCategory::Instrument);
+            if (!plugin_id.empty() && !no_instrument_slot) {
+                const bool instrument = slot_role == "instrument";
+                const auto lists = [&plugin_id](const json& ids) {
+                    return std::ranges::any_of(ids, [&](const json& known) { return known == plugin_id; });
+                };
+                const auto found = plugins::PluginScanner::global().find_descriptor(plugin_id);
+                const bool fits = lists(builtin_plugin_ids(instrument)) ||
+                                  (found.has_value() ? (instrument ? found->is_instrument : found->is_effect)
+                                                     : !lists(builtin_plugin_ids(!instrument)));
+                if (!fits) {
+                    const json ids = builtin_plugin_ids(instrument);
+                    std::string listed;
+                    for (const json& known : ids) {
+                        listed += (listed.empty() ? "" : ", ") + known.get<std::string>();
+                    }
+                    return make_jsonrpc_result(id, make_tool_response({
+                        {"ok", false},
+                        {"error", plugin_id + (instrument ? " is not an instrument" : " is not an effect") +
+                                      ": it cannot go into this slot. Built-in ids for it: " + listed},
+                        {"valid_plugin_ids", ids}},
+                        true)).dump();
+                }
+            }
+
+            // The effect slot: never one that holds something, unless the caller asks for that.
+            int slot_index = -1;
+            if (slot_role == "insert_fx") {
+                constexpr auto kSlots = static_cast<std::int64_t>(core::TrackModel::kMaxInserts);
+                if (const auto given = args.find("slot_index"); given != args.end()) {
+                    if (!given->is_number_integer() || given->get<std::int64_t>() < 0 ||
+                        given->get<std::int64_t>() >= kSlots) {
+                        return refuse_load("slot_index must be a whole number, 0.." + std::to_string(kSlots - 1) +
+                                           " (leave it out to use the first free slot)");
+                    }
+                    slot_index = given->get<int>();
+                } else if (plugin_id.empty()) {
+                    return refuse_load("slot_index is required to empty an effect slot");
+                } else {
+                    const std::vector<int> free = free_inserts(bus_.model(), track_id);
+                    const bool exists = device_slot(bus_.model(), track_id, 0) != nullptr;
+                    if (free.empty() && exists) {
+                        return refuse_load(full_refusal(bus_.model(), track_id));
+                    }
+                    slot_index = free.empty() ? 0 : free.front(); // no such track: the load below says so
+                }
+            }
+            std::optional<core::DeviceInstanceModel> held;
+            if (const auto* slot = device_slot(bus_.model(), track_id, slot_index); slot != nullptr) {
+                held = *slot;
+            }
+            const core::TrackModel* target = bus_.model().find_track(track_id);
+            const bool frozen = target != nullptr && target->frozen;
+            // A track holds one instrument, so loading one swaps it; effects are never swapped unasked.
+            if (slot_role == "insert_fx" && held.has_value() && !plugin_id.empty() && !replace && !frozen) {
+                return refuse_load(occupied_refusal(bus_.model(), track_id, slot_index, *held));
+            }
 
             const bool ok = bus_.load_device(track_id, slot_index, plugin_id);
             std::uint32_t instance_id = 0U;
             if (ok) {
-                if (const core::TrackModel* tm = bus_.model().find_track(track_id); tm != nullptr) {
-                    if (slot_index == -1) {
-                        if (const auto& inst_opt = tm->instrument; inst_opt.has_value()) {
-                            instance_id = inst_opt->instance_id;
-                        }
-                    } else if (slot_index >= 0 &&
-                               static_cast<std::size_t>(slot_index) < tm->inserts.size()) {
-                        if (const auto& ins_opt = tm->inserts[static_cast<std::size_t>(slot_index)];
-                            ins_opt.has_value()) {
-                            instance_id = ins_opt->instance_id;
-                        }
-                    }
+                if (const auto* slot = device_slot(bus_.model(), track_id, slot_index);
+                    slot != nullptr && slot->has_value()) {
+                    instance_id = (*slot)->instance_id;
                 }
             }
-            return make_jsonrpc_result(id, make_tool_response({
+            json reply = {
                 {"ok", ok},
                 {"track_id", track_id},
                 {"slot_index", slot_index},
                 {"plugin_id", plugin_id},
                 {"instance_id", instance_id},
-            }, !ok)).dump();
+            };
+            if (!ok) {
+                reply["error"] = load_refusal(bus_.model(), track_id, slot_index);
+            } else if (held.has_value()) {
+                reply["replaced"] = {{"plugin_id", held->plugin_id}, {"instance_id", held->instance_id}};
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, !ok)).dump();
         }
 
         if (tool_name == "plugin_set_param") {
-            const float norm_val = std::clamp(
-                args.value("normalized_value", 0.0F), 0.0F, 1.0F);
+            std::string value_error;
+            const bool by_text = args.contains("value_text");
+            if (by_text == args.contains("normalized_value")) {
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", false},
+                    {"error", "give normalized_value (0..1) or value_text (as the parameter shows it), one of them"}},
+                    true)).dump();
+            }
+            float norm_val = 0.0F;
+            json clamped = json::array();
+            if (!by_text) {
+                const auto checked =
+                    normalized_value(args["normalized_value"], "normalized_value", kParamUnits, value_error);
+                if (!checked.has_value()) {
+                    return make_jsonrpc_result(
+                        id, make_tool_response({{"ok", false}, {"error", value_error}}, true)).dump();
+                }
+                norm_val = *checked;
+            }
 
             auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
             if (!slot_opt.has_value()) {
@@ -2286,9 +3832,24 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     id, make_tool_response({{"error", "Unknown param_id or param_name"}}, true)).dump();
             }
             const std::uint32_t param_id = *resolved_param_id;
+            if (by_text) {
+                const json& text = args["value_text"];
+                std::optional<float> wanted;
+                if (dev_ptr == nullptr || !text.is_string()) {
+                    value_error = "value_text must be a string, for a plugin that is loaded";
+                } else {
+                    wanted = value_from_text(*dev_ptr, param_id, text.get<std::string>(), value_error, clamped);
+                }
+                if (!wanted.has_value()) {
+                    return make_jsonrpc_result(
+                        id, make_tool_response({{"ok", false}, {"error", value_error}}, true)).dump();
+                }
+                norm_val = *wanted;
+            }
 
             const bool ok = bus_.set_device_param(
-                slot_opt->track_id, slot_opt->slot_index, param_id, norm_val, false);
+                slot_opt->track_id, slot_opt->slot_index, param_id, norm_val,
+                args.value("merge", true)); // a run of changes to one parameter is one undo step
             std::string display_val;
             std::string param_name_str;
             if (ok) {
@@ -2308,7 +3869,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     param_id,
                     norm_val));
             }
-            return make_jsonrpc_result(id, make_tool_response({
+            json reply{
                 {"ok", ok},
                 {"instance_id", slot_opt->instance_id},
                 {"track_id", slot_opt->track_id},
@@ -2317,7 +3878,11 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"param_name", param_name_str},
                 {"normalized_value", norm_val},
                 {"display", display_val},
-            }, !ok)).dump();
+            };
+            if (!clamped.empty()) {
+                reply["clamped"] = std::move(clamped);
+            }
+            return make_jsonrpc_result(id, make_tool_response(std::move(reply), !ok)).dump();
         }
 
         if (tool_name == "plugin_set_params_batch") {
@@ -2333,39 +3898,61 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             }
 
             std::vector<std::pair<std::uint32_t, float>> batch;
+            std::string value_error;
+            json clamped = json::array();
             const json& pjson = args["params"];
+            const auto add = [&](const std::optional<std::uint32_t>& pid, const std::string& named, const json& value) {
+                if (!pid.has_value() || *pid >= dev_ptr->param_count()) {
+                    value_error = "unknown parameter " + named +
+                                  " (baccan://plugins/{instance_id}/parameters lists them)";
+                    return;
+                }
+                if (value.is_string()) { // as the parameter shows it
+                    if (const auto v =
+                            value_from_text(*dev_ptr, *pid, value.get<std::string>(), value_error, clamped)) {
+                        batch.emplace_back(*pid, *v);
+                    }
+                    return;
+                }
+                if (const auto v = normalized_value(value, named, kParamUnits, value_error)) {
+                    batch.emplace_back(*pid, *v);
+                }
+            };
             if (pjson.is_object()) {
-                for (auto it = pjson.begin(); it != pjson.end(); ++it) {
-                    if (!it.value().is_number()) {
-                        continue;
+                for (auto it = pjson.begin(); it != pjson.end() && value_error.empty(); ++it) {
+                    auto pid = parse_u32(it.key());
+                    if (!pid.has_value()) {
+                        pid = resolve_param_id_by_name(*dev_ptr, it.key());
                     }
-                    const float val = std::clamp(it.value().get<float>(), 0.0F, 1.0F);
-                    if (auto pid = parse_u32(it.key()); pid.has_value()) {
-                        batch.emplace_back(*pid, val);
-                    } else if (auto named_id = resolve_param_id_by_name(*dev_ptr, it.key());
-                               named_id.has_value()) {
-                        batch.emplace_back(*named_id, val);
-                    }
+                    add(pid, it.key(), it.value());
                 }
             } else if (pjson.is_array()) {
                 for (const auto& item : pjson) {
-                    if (!item.is_object() || !item.contains("normalized_value")) {
-                        continue;
+                    if (!value_error.empty()) {
+                        break;
                     }
-                    const float val = std::clamp(
-                        item.value("normalized_value", 0.0F), 0.0F, 1.0F);
+                    const bool by_text = item.is_object() && item.contains("value_text");
+                    if (!item.is_object() || (!by_text && !item.contains("normalized_value"))) {
+                        value_error = "every entry needs param_id or param_name, and normalized_value or value_text";
+                        break;
+                    }
+                    std::optional<std::uint32_t> pid;
+                    std::string named = "(none)";
                     if (item.contains("param_id") && item["param_id"].is_number_unsigned()) {
-                        batch.emplace_back(item["param_id"].get<std::uint32_t>(), val);
+                        pid = item["param_id"].get<std::uint32_t>();
+                        named = std::to_string(*pid);
                     } else if (item.contains("param_name") && item["param_name"].is_string()) {
-                        if (auto named_id = resolve_param_id_by_name(
-                                *dev_ptr, item["param_name"].get<std::string>());
-                            named_id.has_value()) {
-                            batch.emplace_back(*named_id, val);
-                        }
+                        named = item["param_name"].get<std::string>();
+                        pid = resolve_param_id_by_name(*dev_ptr, named);
                     }
+                    add(pid, named, by_text ? item["value_text"] : item["normalized_value"]);
                 }
             }
 
+            if (!value_error.empty()) { // all or nothing
+                return make_jsonrpc_result(
+                    id, make_tool_response({{"ok", false}, {"error", value_error}}, true)).dump();
+            }
             if (batch.empty()) {
                 return make_jsonrpc_result(
                     id, make_tool_response({{"error", "No valid parameters in batch"}}, true)).dump();
@@ -2385,13 +3972,17 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                         val));
                 }
             }
-            return make_jsonrpc_result(id, make_tool_response({
+            json reply{
                 {"ok", ok},
                 {"instance_id", slot_opt->instance_id},
                 {"track_id", slot_opt->track_id},
                 {"slot_index", slot_opt->slot_index},
                 {"updated_count", batch.size()},
-            }, !ok)).dump();
+            };
+            if (!clamped.empty()) {
+                reply["clamped"] = std::move(clamped);
+            }
+            return make_jsonrpc_result(id, make_tool_response(std::move(reply), !ok)).dump();
         }
 
         if (tool_name == "plugin_list_presets" || tool_name == "plugin_save_preset" ||
@@ -2430,6 +4021,28 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const auto file = core::find_user_preset(slot_opt->plugin_id, name);
             const bool ok = !file.empty() && core::delete_user_preset(file);
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}, {"name", name}}, !ok)).dump();
+        }
+
+        if (tool_name == "plugin_open_editor") {
+            auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+            const audio::AudioDevice* dev = slot_opt.has_value() ? ensure_slot_device(*slot_opt) : nullptr;
+            const bool open = args.value("open", true);
+            std::string error;
+            if (!slot_opt.has_value()) {
+                error = "Plugin instance or track slot not found";
+            } else if (dev == nullptr || !dev->has_imgui_editor()) {
+                error = "This plugin has no editor drawn by Baccan Studio";
+            } else if (!plugin_editor_opener_) {
+                error = "No application window in this session";
+            } else if (!plugin_editor_opener_(slot_opt->track_id, slot_opt->slot_index, open)) {
+                error = "The editor could not be opened (the plugin may still be loading)";
+            }
+            if (!error.empty()) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", error}}, true)).dump();
+            }
+            return make_jsonrpc_result(id, make_tool_response({
+                {"ok", true}, {"track_id", slot_opt->track_id}, {"slot_index", slot_opt->slot_index},
+                {"plugin_id", slot_opt->plugin_id}, {"open", open}})).dump();
         }
 
         if (tool_name == "plugin_set_sidechain") {
@@ -2489,7 +4102,7 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 for (std::uint32_t i = 0; i < proto->preset_count(); ++i) {
                     const char* pname = proto->preset_name(i);
                     if (equals_case_insensitive(pname, query) ||
-                        make_param_slug(pname) == make_param_slug(query) ||
+                        core::param_slug(pname) == core::param_slug(query) ||
                         contains_case_insensitive(pname, query)) {
                         resolved_preset = i;
                         break;
@@ -2508,6 +4121,9 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             batch.reserve(proto->param_count());
             for (std::uint32_t i = 0; i < proto->param_count(); ++i) {
                 const auto pinfo = proto->param_info(i);
+                if (pinfo.sample_slot >= 0) {
+                    continue; // a factory preset leaves the pad sample settings alone
+                }
                 batch.emplace_back(pinfo.id, proto->get_param_normalized(pinfo.id));
             }
 
@@ -2545,8 +4161,10 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const bool has_mute = args.contains("mute") && args["mute"].is_boolean();
             const bool has_solo = args.contains("solo") && args["solo"].is_boolean();
 
-            const float gain_db = has_gain ? args["gain_db"].get<float>() : 0.0F;
-            const float pan     = has_pan ? args["pan"].get<float>() : 0.0F;
+            json clamped = json::array();
+            const float gain_db =
+                has_gain ? limited(args["gain_db"].get<float>(), -60.0F, 6.0F, "gain_db", clamped) : 0.0F;
+            const float pan = has_pan ? limited(args["pan"].get<float>(), -1.0F, 1.0F, "pan", clamped) : 0.0F;
             const bool mute     = has_mute ? args["mute"].get<bool>() : false;
             const bool solo     = has_solo ? args["solo"].get<bool>() : false;
 
@@ -2564,11 +4182,11 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                     }
                     bool changed = false;
                     if (has_gain) {
-                        st->gain_db = std::clamp(gain_db, -60.0F, 6.0F);
+                        st->gain_db = gain_db;
                         changed     = true;
                     }
                     if (has_pan) {
-                        st->pan = std::clamp(pan, -1.0F, 1.0F);
+                        st->pan = pan;
                         changed = true;
                     }
                     if (has_mute) {
@@ -2584,17 +4202,24 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             if (ok && track_id != 0U) { // M25: lets automation recording see tool edits too
                 if (has_gain) {
                     bus_.notify_edit(core::AutomationTargetKind::StripGain, track_id, -1, 0,
-                                     core::gain_db_to_automation_norm(std::clamp(gain_db, -60.0F, 6.0F)));
+                                     core::gain_db_to_automation_norm(gain_db));
                 }
                 if (has_pan) {
                     bus_.notify_edit(core::AutomationTargetKind::StripPan, track_id, -1, 0,
-                                     core::pan_to_automation_norm(std::clamp(pan, -1.0F, 1.0F)));
+                                     core::pan_to_automation_norm(pan));
                 }
             }
-            return make_jsonrpc_result(id, make_tool_response({
-                {"ok", ok},
-                {"track_id", track_id},
-            }, !ok)).dump();
+            json reply = {{"ok", ok}, {"track_id", track_id}};
+            if (has_gain) {
+                reply["gain_db"] = gain_db;
+            }
+            if (has_pan) {
+                reply["pan"] = pan;
+            }
+            if (!clamped.empty()) {
+                reply["clamped"] = std::move(clamped);
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, !ok)).dump();
         }
 
         if (tool_name == "send_set_routing") {
@@ -2603,12 +4228,14 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const auto send_idx        = static_cast<std::size_t>(
                 std::clamp(args.value("send_index", 0), 0, 7));
             const bool enabled         = args.value("enabled", true);
-            const float gain_db        = args.value("gain_db", -6.0F);
+            json clamped = json::array();
+            const float gain_db =
+                limited(args.value("gain_db", -6.0F), -60.0F, 6.0F, "gain_db", clamped);
             const bool pre_fader       = args.value("pre_fader", false);
 
             const bool ok =
                 bus_.configure_send(src_id, send_idx, aux_id, gain_db, pre_fader, enabled, false);
-            return make_jsonrpc_result(id, make_tool_response({
+            json reply = {
                 {"ok", ok},
                 {"source_track_id", src_id},
                 {"aux_track_id", aux_id},
@@ -2616,13 +4243,33 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"enabled", enabled},
                 {"gain_db", gain_db},
                 {"pre_fader", pre_fader},
-            }, !ok)).dump();
+            };
+            if (!clamped.empty()) {
+                reply["clamped"] = std::move(clamped);
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, !ok)).dump();
         }
 
         if (tool_name == "automation_set_lane") {
             const std::uint32_t track_id = args.value("track_id", 0U);
             const std::string target_str = args.value("target", std::string{"gain_db"});
             const bool enabled = args.value("enabled", true);
+            const auto refuse = [&](const std::string& why) { // all or nothing: the lane stays as it was
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            if (const std::string other = unknown_field(args, {"track_id", "instance_id", "target", "points", "enabled",
+                                                               "send_index", "slot_role", "slot_index", "param_id",
+                                                               "param_name"});
+                !other.empty()) {
+                return refuse("unknown argument " + other + ": the curve goes in points, an array of {beat, value}");
+            }
+            if (target_str != "gain_db" && target_str != "pan" && target_str != "send_gain" &&
+                target_str != "device_param") {
+                return refuse("target must be gain_db, pan, send_gain or device_param");
+            }
+            if (!args.contains("points") || !args["points"].is_array()) {
+                return refuse("points is required, an array of {beat, value} (automation_clear_lane removes a lane)");
+            }
 
             core::AutomationTargetKind target_kind = core::AutomationTargetKind::StripGain;
             int slot_index = -1;
@@ -2632,21 +4279,32 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 return make_jsonrpc_result(id, make_tool_response({{"error", *err}}, true)).dump();
             }
 
+            if (const core::TrackModel* owner = bus_.model().find_track(track_id);
+                target_kind == core::AutomationTargetKind::DeviceParam && owner != nullptr && owner->frozen) {
+                return refuse("track " + std::to_string(track_id) +
+                              " is frozen: its devices are rendered into the frozen audio, so unfreeze it first "
+                              "(track_unfreeze)");
+            }
+
             std::vector<std::pair<double, float>> pts;
-            if (args.contains("points") && args["points"].is_array()) {
-                for (const auto& item : args["points"]) {
-                    if (!item.is_object()) {
-                        continue;
-                    }
-                    const double beat = std::max(0.0, item.value("beat", 0.0));
-                    const float val = std::clamp(item.value("value", 0.5F), 0.0F, 1.0F);
-                    pts.emplace_back(beat, val);
+            for (const auto& item : args["points"]) {
+                const std::string where = "points[" + std::to_string(pts.size()) + "]";
+                if (!item.is_object() || !unknown_field(item, {"beat", "value", "point_id"}).empty() ||
+                    !item.contains("beat") || !item["beat"].is_number() || item["beat"].get<double>() < 0.0) {
+                    return refuse(where + " " + shown(item) + " is not a point {beat (0 or more), value (0..1)}");
                 }
+                std::string value_error;
+                const auto val = normalized_value(item.contains("value") ? item["value"] : json(), where + ".value",
+                                                  kAutomationUnits, value_error);
+                if (!val.has_value()) {
+                    return refuse(value_error);
+                }
+                pts.emplace_back(item["beat"].get<double>(), *val);
             }
 
             const std::uint32_t lane_id = bus_.set_automation_lane_points(
                 track_id, target_kind, slot_index, param_id, pts, enabled);
-            return make_jsonrpc_result(id, make_tool_response({
+            json reply = {
                 {"ok", lane_id != 0U},
                 {"track_id", track_id},
                 {"lane_id", lane_id},
@@ -2654,7 +4312,14 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 {"slot_index", slot_index},
                 {"param_id", param_id},
                 {"point_count", pts.size()},
-            }, lane_id == 0U)).dump();
+            };
+            if (lane_id == 0U) {
+                reply["error"] = bus_.model().find_track(track_id) == nullptr
+                                     ? "there is no track " + std::to_string(track_id)
+                                     : std::string("the project refused the lane (a frozen track, or a target the "
+                                                   "track does not have)");
+            }
+            return make_jsonrpc_result(id, make_tool_response(reply, lane_id == 0U)).dump();
         }
 
         if (tool_name == "automation_clear_lane") {
@@ -2697,6 +4362,9 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             if (buf == nullptr && !src_clip->audio_path.empty()) {
                 buf = core::load_audio_file(src_clip->audio_path);
             }
+            if (audio::clip_needs_tune_render(*src_clip)) { // what the clip plays, pitch edits included
+                buf = audio::render_tuned_audio(*src_clip, bus_.model().transport.tempo_map());
+            }
             if (buf == nullptr || buf->frame_count() == 0U) {
                 return make_jsonrpc_result(id, make_tool_response({
                     {"ok", false},
@@ -2709,6 +4377,22 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const double dur_beats = std::max(1.0, src_clip->length_beats);
             const double bpm = bus_.model().transport.bpm;
             auto notes = AiDspWorkerPool::analyze_audio_to_midi(*buf, bpm);
+            if (core::clip_follows_tempo(*src_clip)) { // D-022: place the notes on the beats they sound on
+                const core::TempoMap made_at = src_clip->source_tempo.map();
+                const double offset = src_clip->source_offset_beats;
+                const double length = src_clip->length_beats;
+                std::vector<core::MidiNote> placed;
+                for (core::MidiNote n : notes) {
+                    const double from = made_at.beat_at_seconds(n.start_beat * 60.0 / bpm) - offset;
+                    const double to = made_at.beat_at_seconds((n.start_beat + n.length_beats) * 60.0 / bpm) - offset;
+                    if (to > 0.0 && from < length) {
+                        n.start_beat = std::max(0.0, from);
+                        n.length_beats = std::min(to, length) - n.start_beat;
+                        placed.push_back(n);
+                    }
+                }
+                notes = std::move(placed);
+            }
 
             if (target_track_id == 0U || bus_.model().find_track(target_track_id) == nullptr) {
                 target_track_id = bus_.create_track(core::TrackCategory::Instrument,
@@ -2768,6 +4452,9 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             if (buf == nullptr && !src_clip->audio_path.empty()) {
                 buf = core::load_audio_file(src_clip->audio_path);
             }
+            if (audio::clip_needs_tune_render(*src_clip)) { // what the clip plays, pitch edits included
+                buf = audio::render_tuned_audio(*src_clip, bus_.model().transport.tempo_map());
+            }
             if (buf == nullptr || buf->frame_count() == 0U) {
                 return make_jsonrpc_result(id, make_tool_response({
                     {"ok", false},
@@ -2778,10 +4465,18 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const std::string base_name = src_clip->name;
             const double start_beat = src_clip->start_beat;
             const double dur_beats = std::max(0.25, src_clip->length_beats);
+            // D-022: the stems of a clip that follows the tempo are placed on the same part of the audio
+            // and follow it too (copied now: adding tracks moves the clip).
+            const bool followed = core::clip_follows_tempo(*src_clip);
+            const double source_offset = followed ? src_clip->source_offset_beats : 0.0;
+            const bool keep_pitch = !followed || src_clip->preserve_pitch;
+            const core::SourceTempo made_at = followed ? src_clip->source_tempo : core::SourceTempo{};
             const StemSeparationResult separated = AiDspWorkerPool::separate_audio_stems(*buf);
 
+            // Default: next to the project's recordings, so the project owns the audio (D-014);
+            // never in a hidden config folder. An explicit output_dir still wins.
             const std::filesystem::path stems_dir =
-                out_dir_str.empty() ? (core::config_dir() / "stems")
+                out_dir_str.empty() ? (recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings") / "Stems"
                                     : std::filesystem::path(out_dir_str);
             std::error_code ec;
             std::filesystem::create_directories(stems_dir, ec);
@@ -2811,7 +4506,8 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                 const std::uint32_t stem_tid =
                     bus_.create_track(core::TrackCategory::Audio, stem_title, spec.color);
                 const std::uint32_t stem_cid = bus_.create_audio_clip(
-                    stem_tid, stem_title, start_beat, dur_beats, wav_path.string(), spec.buffer);
+                    stem_tid, stem_title, start_beat, dur_beats, wav_path.string(), spec.buffer, source_offset, 1.0,
+                    keep_pitch, made_at, followed);
                 stems_arr.push_back({
                     {"stem", spec.suffix},
                     {"track_id", stem_tid},
@@ -2823,6 +4519,8 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
             const bool is_empty = stems_arr.empty();
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", !is_empty},
+                {"method", "band_split"},
+                {"note", "Frequency bands (<250 Hz, middle, >3.5 kHz), not separated instruments."},
                 {"source_track_id", track_id},
                 {"stems", std::move(stems_arr)},
             }, is_empty)).dump();
@@ -2863,13 +4561,36 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
                                 (void)bus_.load_device(adj.track_id, eq_slot, "baccan.eq3");
                             }
                         }
-                        if (eq_slot >= 0) {
-                            const std::vector<std::pair<std::uint32_t, float>> eq_params{
-                                {0U, adj.eq_low_norm},
-                                {1U, adj.eq_mid_norm},
-                                {2U, adj.eq_high_norm},
+                        // The bands by name, and their values through the equalizer's own scale,
+                        // so that neither depends on parameter positions (AUDIT_2: the low value
+                        // went to the high-pass filter, the high one to the mid frequency).
+                        std::vector<std::pair<std::uint32_t, float>> eq_params;
+                        if (const auto eq = audio::create_builtin_device("baccan.eq3", false); eq_slot >= 0 && eq) {
+                            const auto add = [&](std::string_view slug, const std::optional<float>& db) {
+                                if (!db.has_value()) {
+                                    return;
+                                }
+                                for (std::uint32_t i = 0; i < eq->param_count(); ++i) {
+                                    const audio::ParamInfo info = eq->param_info(i);
+                                    if (core::param_slug(info.name) != slug) {
+                                        continue;
+                                    }
+                                    const core::ParamFormatFn format = [&](float v, char* buf, std::size_t size) {
+                                        eq->format_param(info.id, v, buf, size);
+                                    };
+                                    char text[32];
+                                    std::snprintf(text, sizeof text, "%+.1f dB", static_cast<double>(*db));
+                                    if (float norm = 0.0F; core::parse_param_text(format, text, norm)) {
+                                        eq_params.emplace_back(info.id, norm);
+                                    }
+                                    return;
+                                }
                             };
-                            (void)bus_.set_device_params_batch(adj.track_id, eq_slot, eq_params);
+                            add("low_gain", adj.eq_low_db);
+                            add("high_gain", adj.eq_high_db);
+                        }
+                        if (!eq_params.empty() &&
+                            bus_.set_device_params_batch(adj.track_id, eq_slot, eq_params, "Auto Mix EQ")) {
                             for (const auto& [pid, val] : eq_params) {
                                 engine_.submit_command(audio::EngineCommand::make_device_param(
                                     adj.track_id, static_cast<std::int8_t>(eq_slot), pid, val));
@@ -2898,18 +4619,22 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json) {
         }
 
         if (tool_name == "command_undo") {
+            const std::string step(bus_.undo_description());
             const bool ok = bus_.undo();
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", ok},
+                {"undone", ok ? json(step) : json(nullptr)},
                 {"undo_count", bus_.undo_count()},
                 {"redo_count", bus_.redo_count()},
             }, !ok)).dump();
         }
 
         if (tool_name == "command_redo") {
+            const std::string step(bus_.redo_description());
             const bool ok = bus_.redo();
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", ok},
+                {"redone", ok ? json(step) : json(nullptr)},
                 {"undo_count", bus_.undo_count()},
                 {"redo_count", bus_.redo_count()},
             }, !ok)).dump();
@@ -2944,7 +4669,7 @@ bool McpServer::start_unix_socket_server(const std::filesystem::path& socket_pat
         if (!S_ISSOCK(existing.st_mode)) {
             return false;
         }
-        const int probe = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        const int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (probe >= 0) {
             const bool alive =
                 ::connect(probe, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0;
@@ -2956,13 +4681,15 @@ bool McpServer::start_unix_socket_server(const std::filesystem::path& socket_pat
         (void)::unlink(path_str.c_str());
     }
 
-    listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    // Close-on-exec: plugin scanners and Wine helpers must not inherit the socket.
+    listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) {
         return false;
     }
 
+    // Owner only, whatever the umask says; set before anyone can connect.
     if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(listen_fd_, 4) != 0) {
+        ::chmod(path_str.c_str(), S_IRUSR | S_IWUSR) != 0 || ::listen(listen_fd_, 4) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
         return false;
@@ -2984,11 +4711,13 @@ void McpServer::stop() {
     running_.store(false, std::memory_order_release);
     if (listen_fd_ >= 0) {
         (void)::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
     }
     if (service_thread_.joinable()) {
         service_thread_.join();
+    }
+    if (listen_fd_ >= 0) { // closed only once no thread reads the descriptor
+        ::close(listen_fd_);
+        listen_fd_ = -1;
     }
     {
         const std::scoped_lock lock(pending_mutex_);
@@ -3024,19 +4753,21 @@ std::size_t McpServer::pump_main_thread_requests(std::size_t max_requests) {
             req = std::move(pending_.front());
             pending_.pop_front();
         }
-        req->response.set_value(handle_jsonrpc_message(req->request));
+        req->response.set_value(handle_jsonrpc_message(req->request, req->over_http));
         ++processed;
     }
     return processed;
 }
 
 std::string McpServer::dispatch_socket_request(std::string request_json,
-                                               const std::atomic<bool>& transport_alive) {
+                                               const std::atomic<bool>& transport_alive,
+                                               bool over_http) {
     if (!main_thread_dispatch_.load(std::memory_order_acquire)) {
-        return handle_jsonrpc_message(request_json);
+        return handle_jsonrpc_message(request_json, over_http);
     }
     auto req = std::make_shared<PendingRequest>();
     req->request = std::move(request_json);
+    req->over_http = over_http;
     std::future<std::string> fut = req->response.get_future();
     {
         const std::scoped_lock lock(pending_mutex_);
@@ -3079,14 +4810,18 @@ void McpServer::service_thread_loop() {
         if (::poll(&pfd, 1, 50) <= 0) {
             continue;
         }
-        const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+        const int client_fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
         if (client_fd < 0) {
             continue;
         }
+        // A client that stops reading must not keep this thread (and so quitting) waiting forever.
+        const timeval send_limit{5, 0};
+        (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof(send_limit));
+        bool client_alive = true;
 
         std::string line_buf;
         std::array<char, 1024> read_buf{};
-        while (running_.load(std::memory_order_acquire)) {
+        while (client_alive && running_.load(std::memory_order_acquire)) {
             pollfd cpfd{};
             cpfd.fd     = client_fd;
             cpfd.events = POLLIN;
@@ -3102,6 +4837,10 @@ void McpServer::service_thread_loop() {
                 break;
             }
             line_buf.append(read_buf.data(), static_cast<std::size_t>(n));
+            constexpr std::size_t kMaxRequestBytes = 64U << 20; // far above any real request
+            if (line_buf.size() > kMaxRequestBytes) {
+                break;
+            }
 
             for (;;) {
                 const std::size_t nl = line_buf.find('\n');
@@ -3118,7 +4857,17 @@ void McpServer::service_thread_loop() {
                 }
                 std::string resp = dispatch_socket_request(std::move(req_line), running_);
                 resp.push_back('\n');
-                (void)::send(client_fd, resp.data(), resp.size(), MSG_NOSIGNAL);
+                for (std::size_t sent = 0; sent < resp.size();) {
+                    const ssize_t w = ::send(client_fd, resp.data() + sent, resp.size() - sent, MSG_NOSIGNAL);
+                    if (w <= 0) {
+                        client_alive = false;
+                        break;
+                    }
+                    sent += static_cast<std::size_t>(w);
+                }
+                if (!client_alive) {
+                    break;
+                }
             }
         }
         ::close(client_fd);

@@ -176,8 +176,8 @@ TEST_CASE("McpServer exposes full First-Party Plugin Catalog and controls Baccan
             CHECK(plug["preset_count"].get<std::size_t>() == 4U);
         } else if (pid == "baccan.eq3") {
             found_eq3 = true;
-            CHECK(plug["parameter_count"].get<std::size_t>() == 7U);
-            CHECK(plug["preset_count"].get<std::size_t>() == 4U);
+            CHECK(plug["parameter_count"].get<std::size_t>() == 37U); // 7 original + 6 bands x 5
+            CHECK(plug["preset_count"].get<std::size_t>() == 10U);
         } else if (pid == "baccan.compressor") {
             found_comp = true;
             CHECK(plug["parameter_count"].get<std::size_t>() == 7U);

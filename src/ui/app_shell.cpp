@@ -1,6 +1,8 @@
 #include "ui/app_shell.hpp"
 
 #include "ai/mcp_server.hpp"
+#include "audio/audio_edit_service.hpp"
+#include "audio/tune_render.hpp"
 #include "audio/audio_engine.hpp"
 #include "baccan/version.hpp"
 #include "core/app_settings.hpp"
@@ -8,8 +10,11 @@
 #include "core/flp_import.hpp"
 #include "core/paths.hpp"
 #include "core/project_io.hpp"
+#include "core/sample_library.hpp"
+#include "core/sound_library.hpp"
 #include "core/project_model.hpp"
 #include "core/asset_cache.hpp"
+#include "core/user_presets.hpp"
 #include "core/video_driver.hpp"
 #include "ui/project_workflow.hpp"
 #include "ui/window_title.hpp"
@@ -21,6 +26,12 @@
 #include "ui/panels/device_panel.hpp"
 #include "ui/panels/mixer_view.hpp"
 #include "ui/panels/piano_roll_view.hpp"
+#include "ui/panels/audio_editor_view.hpp"
+#include "ui/panels/pitch_editor_view.hpp"
+#include "ui/panels/plugin_editors.hpp"
+#include "ui/instrument_windows.hpp"
+#include "ui/panels/player_view.hpp"
+#include "ui/panels/sampler_view.hpp"
 #include "ui/panels/plugin_window.hpp"
 #include "audio/automation_recorder.hpp"
 #include "audio/midi_learn.hpp"
@@ -205,14 +216,25 @@ struct AppShell::Impl {
     core::AppSettings settings;
     audio::AudioEngine audio_engine;
     core::CommandBus command_bus{core::make_first_playable_demo_project()};
+    audio::TuneService tune_service; ///< Baccan Tune background analysis (editor and MCP)
+    /// Baccan Tune live renderer (declared after the analysis it uses, so destroyed before it).
+    audio::TuneRenderService tune_renderer{tune_service};
+    audio::TempoStretchService tempo_stretch; ///< D-022: stretches followed clips in the background
+    audio::AudioEditService audio_edit{command_bus}; ///< Audio Editor jobs (panel and MCP)
+    audio::sampler::Recorder sampler_recorder{audio_engine}; ///< Baccan Sampler (window and MCP)
     ai::McpServer mcp_server{command_bus, audio_engine};
     extensions::ExtensionManager extension_manager{mcp_server};
     PanelHost panels{settings};
     panels::PluginWindowManager plugin_windows;
+    panels::PluginEditors plugin_editors{audio_engine, command_bus}; ///< M26 ImGui editors (analyzers)
     DevicePanel* device_panel = nullptr;
     PianoRollView* piano_roll = nullptr;
     BrowserPanel* browser_panel = nullptr;
     TimelineView* timeline = nullptr;
+    AudioEditorView* audio_editor = nullptr;
+    SamplerView* sampler_view = nullptr;
+    audio::player::PlayerService player_service{command_bus}; ///< the preset player (window and MCP)
+    PlayerView* player_view = nullptr;
     std::unique_ptr<audio::AutomationRecorder> automation_recorder;
     std::unique_ptr<audio::MidiLearn> midi_learn;
     TransportBar* transport_bar = nullptr;
@@ -237,6 +259,7 @@ struct AppShell::Impl {
     bool show_imgui_demo = false;
     bool settings_dirty = false;
     std::string status_banner;
+    std::uint64_t undo_steps_dropped = 0; ///< as last told to the user
     std::chrono::steady_clock::time_point last_settings_save;
 
     explicit Impl(AppOptions opts)
@@ -252,6 +275,9 @@ struct AppShell::Impl {
     [[nodiscard]] audio::AudioEngine::BackendConfig backend_config() const;
     [[nodiscard]] std::filesystem::path effective_socket_path() const;
     void restart_audio_engine();
+    /// M26: maps the ports a user picked in a strip's input menu to engine inputs, connects them
+    /// and points the track at them (see MixerView::set_input_source_handler).
+    bool assign_track_input(std::uint32_t track_id, const std::vector<std::string>& ports);
     void apply_midi_settings();
     void apply_mcp_settings();
     void apply_interface_settings();
@@ -259,6 +285,8 @@ struct AppShell::Impl {
     void apply_settings_diff(const core::AppSettings& before);
     void install_mcp_settings_bridge();
     void create_settings_window();
+    /// "Save as sample" from the timeline: writes the clip's audio to the sample save folder.
+    void save_clip_sample(std::uint32_t track_id, std::uint32_t clip_id);
     void poll_engine_events();
 
     // ---- FL Studio import (File → Import FL Studio Project) ----------------------------------
@@ -344,7 +372,23 @@ bool AppShell::Impl::init_window() {
     }
     const RendererPreference pref = parse_renderer_preference(pref_text);
     std::vector<std::unique_ptr<Renderer>> candidates;
-    if (pref != RendererPreference::OpenGL) {
+    // A Vulkan driver that crashes inside swapchain creation cannot be caught: the lock file is
+    // written before the attempt and removed after it, so a crash leaves it behind and "auto"
+    // falls back to OpenGL on the next start. Choosing Vulkan explicitly (setting, --renderer,
+    // BACCAN_RENDERER) removes the lock and tries again.
+    const std::filesystem::path vk_lock = config_dir / "vulkan-init.lock";
+    std::error_code lock_ec;
+    if (pref == RendererPreference::Vulkan) {
+        std::filesystem::remove(vk_lock, lock_ec);
+    }
+    const bool vulkan_crashed_before =
+        pref == RendererPreference::Auto && std::filesystem::exists(vk_lock, lock_ec);
+    if (vulkan_crashed_before) {
+        std::fprintf(stderr,
+                     "baccan: the last Vulkan start did not finish (driver crash?): using OpenGL. "
+                     "Choose Vulkan in Settings > Interface to try again.\n");
+    }
+    if (pref != RendererPreference::OpenGL && !vulkan_crashed_before) {
         if (auto vk = create_vulkan_renderer(settings.vulkan_gpu); vk != nullptr) {
             candidates.push_back(std::move(vk));
         } else if (pref == RendererPreference::Vulkan) {
@@ -366,7 +410,15 @@ bool AppShell::Impl::init_window() {
             continue;
         }
         std::string err;
-        if (candidate->init(window, vsync, &err)) {
+        const bool is_vulkan = candidate->backend() == RendererBackend::Vulkan;
+        if (is_vulkan) {
+            std::ofstream(vk_lock) << "vulkan init in progress\n";
+        }
+        const bool inited = candidate->init(window, vsync, &err);
+        if (is_vulkan) {
+            std::filesystem::remove(vk_lock, lock_ec); // returned (success or error): no crash
+        }
+        if (inited) {
             renderer = std::move(candidate);
             break;
         }
@@ -418,7 +470,10 @@ void AppShell::Impl::shutdown() {
     mcp_server.stop();
     extension_manager.unload_all();
     plugin_windows.close_all();
+    plugin_editors.close_all();
     audio_engine.stop();
+    audio_engine.set_tune_renderer(nullptr);
+    audio_engine.set_stretch_service(nullptr);
     maybe_save_settings(true);
     if (imgui_ready) {
         renderer->shutdown_imgui();
@@ -469,6 +524,82 @@ void AppShell::Impl::restart_audio_engine() {
                     std::to_string(audio_engine.telemetry().buffer_size.load()) + " frames)";
 }
 
+bool AppShell::Impl::assign_track_input(std::uint32_t track_id, const std::vector<std::string>& ports) {
+    constexpr std::size_t kMax = audio::AudioEngine::kMaxInputs;
+    if (ports.empty() || ports.size() > 2U) {
+        return false;
+    }
+    const core::TrackModel* tm = command_bus.model().find_track(track_id);
+    if (tm == nullptr || tm->kind != core::TrackCategory::Audio) {
+        return false;
+    }
+    std::vector<std::string> ins = settings.audio.input_ports;
+    if (ins.empty()) { // make the automatic mapping (physical ports in order) explicit first
+        for (const auto& p : audio_engine.list_ports(audio::AudioEngine::PortKind::AudioCapture)) {
+            if (p.physical && ins.size() < kMax) {
+                ins.push_back(p.name);
+            }
+        }
+    }
+    ins.resize(kMax);
+    const std::size_t need = ports.size();
+    int slot = -1;
+    for (std::size_t i = 0; i + need <= kMax && slot < 0; ++i) { // already mapped there?
+        bool same = true;
+        for (std::size_t k = 0; k < need; ++k) {
+            same = same && ins[i + k] == ports[k];
+        }
+        if (same) {
+            slot = static_cast<int>(i);
+        }
+    }
+    for (std::size_t i = 0; i + need <= kMax && slot < 0; ++i) { // free slots
+        bool free = true;
+        for (std::size_t k = 0; k < need; ++k) {
+            free = free && ins[i + k].empty();
+        }
+        if (free) {
+            slot = static_cast<int>(i);
+        }
+    }
+    if (slot < 0) { // reuse this track's own inputs when no other track records from them
+        const auto first = static_cast<std::size_t>(tm->input.first_channel);
+        bool usable = first + need <= kMax;
+        for (std::size_t k = 0; usable && k < need; ++k) {
+            const std::size_t s = first + k;
+            for (const core::TrackModel& other : command_bus.model().tracks) {
+                if (other.track_id == track_id || other.kind != core::TrackCategory::Audio) {
+                    continue;
+                }
+                const auto o_first = static_cast<std::size_t>(other.input.first_channel);
+                const std::size_t o_width = other.input.stereo ? 2U : 1U;
+                if (s >= o_first && s < o_first + o_width) {
+                    usable = false;
+                }
+            }
+        }
+        if (usable) {
+            slot = static_cast<int>(first);
+        }
+    }
+    if (slot < 0) {
+        status_banner = "All 8 recording inputs are in use: free one in Settings > Audio.";
+        return false;
+    }
+    for (std::size_t k = 0; k < need; ++k) {
+        ins[static_cast<std::size_t>(slot) + k] = ports[k];
+    }
+    while (!ins.empty() && ins.back().empty()) {
+        ins.pop_back();
+    }
+    settings.audio.input_ports = std::move(ins);
+    settings.audio.auto_connect_inputs = true;
+    settings_dirty = true;
+    audio_engine.set_backend_config(backend_config());
+    audio_engine.apply_connections(true, false);
+    return command_bus.set_track_input(track_id, slot, need == 2U, tm->input.monitor);
+}
+
 void AppShell::Impl::apply_midi_settings() {
     audio_engine.set_backend_config(backend_config());
     audio_engine.apply_connections(false, true);
@@ -484,10 +615,14 @@ void AppShell::Impl::apply_mcp_settings() {
     }
     if (!mcp_server.is_running() || mcp_server.socket_path() != sock) {
         if (!mcp_server.start_unix_socket_server(sock)) {
+            // A Unix socket address holds 107 characters.
+            const char* why = sock.string().size() > 107 ? "the path is longer than 107 characters"
+                                                         : "another instance is listening, or the folder cannot be "
+                                                           "written";
             std::fprintf(stderr,
-                         "baccan: MCP socket '%s' unavailable (another instance is listening?); "
-                         "use --mcp-socket=PATH or Settings → MCP to choose a different one\n",
-                         sock.string().c_str());
+                         "baccan: MCP socket '%s' unavailable (%s); use --mcp-socket=PATH or Settings → MCP to "
+                         "choose a different one\n",
+                         sock.string().c_str(), why);
         }
     }
     if (m.http_enabled) {
@@ -520,6 +655,35 @@ void AppShell::Impl::apply_interface_settings() {
     style.FontScaleMain = user;
 }
 
+void AppShell::Impl::save_clip_sample(std::uint32_t track_id, std::uint32_t clip_id) {
+    const core::ClipModel* clip = command_bus.model().find_clip(track_id, clip_id);
+    if (clip == nullptr) {
+        return;
+    }
+    // Save what the clip plays, pitch edits included.
+    const auto heard = audio::tuned_clip(*clip, command_bus.model().transport.tempo_map());
+    if (!heard.has_value()) {
+        status_banner = "Cannot render the pitch edits of the clip";
+        return;
+    }
+    const auto sample = core::render_clip_sample(*heard, command_bus.model().transport);
+    if (sample == nullptr) {
+        status_banner = "Nothing to save: the clip has no audio";
+        return;
+    }
+    std::string error;
+    const auto file = core::save_sample(*sample, core::effective_sample_dir(settings.sample_save_dir),
+                                        clip->name, &error);
+    if (file.empty()) {
+        status_banner = error;
+        return;
+    }
+    status_banner = "Sample saved: " + file.string();
+    if (browser_panel != nullptr) {
+        browser_panel->rescan_samples();
+    }
+}
+
 void AppShell::Impl::apply_library_settings() {
     if (browser_panel != nullptr) {
         std::vector<std::filesystem::path> roots;
@@ -527,6 +691,7 @@ void AppShell::Impl::apply_library_settings() {
             roots.emplace_back(d);
         }
         browser_panel->set_sample_roots(std::move(roots));
+        browser_panel->set_save_root(core::effective_sample_dir(settings.sample_save_dir));
     }
 }
 
@@ -542,7 +707,7 @@ void AppShell::Impl::apply_settings_diff(const core::AppSettings& before) {
     if (before.vsync != settings.vsync || before.ui_scale != settings.ui_scale) {
         apply_interface_settings();
     }
-    if (before.browser_dirs != settings.browser_dirs) {
+    if (before.browser_dirs != settings.browser_dirs || before.sample_save_dir != settings.sample_save_dir) {
         apply_library_settings();
     }
     if (!(before.plugins == settings.plugins) && settings_window != nullptr &&
@@ -553,6 +718,44 @@ void AppShell::Impl::apply_settings_diff(const core::AppSettings& before) {
 }
 
 void AppShell::Impl::install_mcp_settings_bridge() {
+    mcp_server.set_project_saver(
+        [this](const std::filesystem::path& requested, std::filesystem::path& saved, std::string& error) {
+            return workflow->save_for_mcp(requested, saved, error); // UI thread (main-thread dispatch)
+        });
+    mcp_server.set_project_host(
+        {[this]() { return workflow->is_modified(); },
+         [this]() { return workflow->path(); },
+         [this](const std::filesystem::path& file, std::string& error) { return workflow->open_for_mcp(file, error); },
+         [this](const std::string& demo, std::string& error) { return workflow->new_for_mcp(demo, error); }});
+    ai::AppHost app_host;
+    app_host.config_dir = [this]() { return config_dir; };
+    app_host.recover = [this](const core::AutosaveInfo& info, std::string& error) {
+        return workflow->recover_autosave(info, error);
+    };
+    app_host.autosaves_changed = [this]() { workflow->refresh_recovery(); };
+    if (!options.mcp_stdio) { // the window loads the extensions and owns the plugin scan
+        app_host.extension_actions = [this]() {
+            std::vector<ai::ExtensionActionInfo> actions;
+            for (const auto& a : extension_manager.actions()) {
+                actions.push_back({a.id, a.label});
+            }
+            return actions;
+        };
+        app_host.run_extension_action = [this](const std::string& id) {
+            return extension_manager.trigger_action(id);
+        };
+        app_host.start_plugin_scan = [this]() {
+            if (settings_window != nullptr) {
+                settings_window->start_plugin_scan();
+            }
+        };
+        app_host.plugin_scan = [this]() {
+            return settings_window != nullptr
+                       ? ai::PluginScanState{settings_window->is_scanning(), settings_window->scan_summary()}
+                       : ai::PluginScanState{};
+        };
+    }
+    mcp_server.set_app_host(std::move(app_host));
     mcp_server.set_settings_handlers(
         [this]() { return core::to_json(settings); },
         [this](const std::string& patch, std::string& error) {
@@ -571,6 +774,7 @@ void AppShell::Impl::install_mcp_settings_bridge() {
             live_panels.swap(settings.panels);
             settings = std::move(*next);
             settings.panels.swap(live_panels);
+            settings_dirty = true;
             return true;
         });
 }
@@ -766,8 +970,15 @@ void AppShell::Impl::handle_key_event(const SDL_KeyboardEvent& key_ev, bool pres
 
     if (pressed) {
         if (key_ev.key == SDLK_SPACE) {
-            const bool playing = audio_engine.transport().is_playing();
-            audio_engine.submit_command(audio::EngineCommand::make_play(!playing));
+            if (audio_editor != nullptr && audio_editor->playing()) {
+                audio_editor->stop(); // Space silences the Audio Editor's preview first
+                return;
+            }
+            if (transport_bar != nullptr) {
+                transport_bar->toggle_play_or_stop_recording();
+            } else {
+                audio_engine.submit_command(audio::EngineCommand::make_play(!audio_engine.transport().is_playing()));
+            }
             return;
         }
         if ((key_ev.key == SDLK_LEFTBRACKET || key_ev.key == SDLK_MINUS) &&
@@ -818,12 +1029,17 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     ImGuiID left_browser = 0;
     ImGuiID main_area = 0;
     ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.18F, &left_browser, &main_area);
+    // Loudness sits under the Browser in the left column (the proportions below are the
+    // maintainer's own arrangement, taken from a live window on 2026-11-24)
+    ImGuiID left_loudness = 0;
+    ImGuiID left_top = 0;
+    ImGui::DockBuilderSplitNode(left_browser, ImGuiDir_Down, 0.23F, &left_loudness, &left_top);
     ImGuiID bottom = 0;
     ImGuiID center = 0;
-    ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Down, 0.44F, &bottom, &center);
+    ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Down, 0.427F, &bottom, &center);
     ImGuiID center_left = 0;
     ImGuiID center_right = 0;
-    ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.56F, &center_left, &center_right);
+    ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.635F, &center_left, &center_right);
     ImGuiID bottom_left = 0;
     ImGuiID bottom_right = 0;
     ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Left, 0.56F, &bottom_left, &bottom_right);
@@ -841,12 +1057,15 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     const LoudnessPanel dummy_ld{audio_engine};
 
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tp).c_str(), top);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), left_browser);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), left_top);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tl).c_str(), center_left);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_pr).c_str(), center_right);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_mx).c_str(), bottom_left);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_ld).c_str(), bottom_left); // tab next to the Mixer
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_ld).c_str(), left_loudness);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_dp).c_str(), bottom_right);
+    ImGui::DockBuilderDockWindow("Pitch Editor###pitch_editor", center_left); // a tab over the Timeline
+    ImGui::DockBuilderDockWindow("Audio Editor###audio_editor", center_left);
+    ImGui::DockBuilderDockWindow("Sampler###sampler", center_left);
     ImGui::DockBuilderFinish(dockspace_id);
 }
 
@@ -1126,6 +1345,7 @@ void AppShell::Impl::draw_frame() {
     draw_shortcuts_popup();
     const ImGuiID dockspace_id = draw_dockspace();
     panels.draw_all(dockspace_id);
+    plugin_editors.draw();
 
     if (piano_roll != nullptr && piano_roll->consume_focus_request()) {
         ImGui::SetWindowFocus(PanelHost::window_name(*piano_roll).c_str());
@@ -1210,6 +1430,9 @@ int AppShell::run() {
     s.settings = core::load_settings(s.settings_path);
     (void)plugins::PluginScanner::global().load_cache(s.config_dir / "plugins_cache.json");
 
+    // Pitch edits are rendered in the background (never while a project loads or a note drags).
+    s.audio_engine.set_tune_renderer(&s.tune_renderer);
+    s.audio_engine.set_stretch_service(&s.tempo_stretch); // likewise the stretch to the tempo (D-022)
     s.command_bus.set_change_listener(
         [&s](const core::ProjectModel& proj) { s.audio_engine.sync_from_project(proj); });
     s.workflow = std::make_unique<ProjectWorkflow>(ProjectWorkflow::Deps{
@@ -1233,6 +1456,10 @@ int AppShell::run() {
             s.audio_engine.sync_from_project(s.command_bus.model());
         }
     } else if (s.options.import_flp_path.empty()) {
+        // First start, or a minor / major update: open the welcome demo song (not in smoke-test mode).
+        if (s.options.max_frames == 0 && !s.options.mcp_stdio && s.options.export_wav_path.empty()) {
+            s.workflow->open_welcome_demo_if_due();
+        }
         s.audio_engine.sync_from_project(s.command_bus.model());
     }
 
@@ -1246,10 +1473,45 @@ int AppShell::run() {
 
     s.audio_engine.set_backend_config(s.backend_config());
     if (s.options.mcp_stdio) {
+        // Audio Editor files go where the app puts them, not into a temporary folder.
+        s.audio_edit.set_output_directory(
+            [&s]() { return audio::recordings_directory(s.workflow->path(), s.config_dir); });
+        s.audio_edit.set_sample_directory(
+            [&s]() { return core::effective_sample_dir(s.settings.sample_save_dir); }, [] {});
+        s.mcp_server.set_audio_edit_service(&s.audio_edit);
+        s.mcp_server.set_tune_service(&s.tune_service);
+        s.mcp_server.set_tune_renderer(&s.tune_renderer);
+        // Everything that needs no window works as it does in the application.
+        const auto recordings = [&s]() { return audio::recordings_directory(s.workflow->path(), s.config_dir); };
+        s.install_mcp_settings_bridge();
+        s.midi_learn = std::make_unique<audio::MidiLearn>(s.audio_engine, s.command_bus);
+        s.mcp_server.set_midi_learn(s.midi_learn.get());
+        s.automation_recorder = std::make_unique<audio::AutomationRecorder>(s.audio_engine, s.command_bus);
+        s.command_bus.set_edit_observer(
+            [&s](const core::CommandBus::ParamEdit& e) { s.automation_recorder->on_edit(e); });
+        s.mcp_server.set_automation_recorder(s.automation_recorder.get());
+        s.mcp_server.set_recording_context(&s.recording_session, recordings);
+        s.mcp_server.set_sample_dir_provider(
+            [&s]() { return core::effective_sample_dir(s.settings.sample_save_dir); }, [] {});
+        s.mcp_server.set_sampler_recorder(&s.sampler_recorder);
+        s.mcp_server.set_player_service(&s.player_service);
+        s.mcp_server.set_sound_folders([&s]() {
+            std::vector<std::filesystem::path> folders = core::default_sound_folders();
+            for (const std::string& d : s.settings.sound_dirs) {
+                folders.emplace_back(d);
+            }
+            return folders;
+        });
         s.audio_engine.start(false);
         s.audio_engine.sync_from_project(s.command_bus.model());
         s.mcp_server.run_stdio_loop(std::cin, std::cout);
         s.audio_engine.stop();
+        s.command_bus.set_edit_observer({});
+        if (s.settings_before_external_change.has_value()) {
+            s.maybe_save_settings(true); // a client changed settings: keep them, and only then
+        }
+        s.audio_engine.set_tune_renderer(nullptr);
+        s.audio_engine.set_stretch_service(nullptr);
         return 0;
     }
 
@@ -1295,6 +1557,29 @@ int AppShell::run() {
             (void)SDL_PushEvent(&wake); // thread-safe; wakes an idle UI loop
         }
     });
+    s.tune_service.set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake);
+        }
+    });
+    s.tune_renderer.set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake);
+        }
+    });
+    s.mcp_server.set_tune_service(&s.tune_service);
+    s.mcp_server.set_tune_renderer(&s.tune_renderer);
+    s.tempo_stretch.set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake);
+        }
+    });
     s.install_mcp_settings_bridge();
     s.apply_mcp_settings();
 
@@ -1308,6 +1593,7 @@ int AppShell::run() {
     s.piano_roll = pr_panel.get();
     auto dev_panel = std::make_unique<DevicePanel>(s.audio_engine, s.command_bus);
     dev_panel->set_plugin_window_manager(&s.plugin_windows);
+    dev_panel->set_plugin_editors(&s.plugin_editors);
     s.device_panel = dev_panel.get();
 
     auto transport = std::make_unique<TransportBar>(s.audio_engine, s.command_bus);
@@ -1332,9 +1618,169 @@ int AppShell::run() {
         std::make_unique<TimelineView>(s.audio_engine, s.command_bus, *piano_roll_ptr);
     s.timeline = timeline_panel.get();
     s.timeline->set_render_directory(recordings_dir);
+    s.timeline->set_notifier([&s](const std::string& message) { s.status_banner = message; });
+    s.timeline->set_tune_renderer(&s.tune_renderer);
+    s.timeline->set_save_sample_handler(
+        [&s](std::uint32_t track_id, std::uint32_t clip_id) { s.save_clip_sample(track_id, clip_id); });
+    s.timeline->set_stretch_service(&s.tempo_stretch);
+    s.mcp_server.set_sample_dir_provider(
+        [&s]() { return core::effective_sample_dir(s.settings.sample_save_dir); },
+        [&s]() {
+            if (s.browser_panel != nullptr) {
+                s.browser_panel->rescan_samples();
+            }
+        });
+    s.browser_panel->set_open_libraries_handler([&s]() {
+        if (s.settings_window != nullptr) {
+            s.settings_window->open_section("library");
+        }
+    });
+    auto pitch_panel = std::make_unique<PitchEditorView>(s.audio_engine, s.command_bus, s.tune_service,
+                                                         &s.tune_renderer);
+    pitch_panel->set_preview_mode(s.settings.pitch_preview == "off"    ? PitchEditorView::PreviewMode::Off
+                                  : s.settings.pitch_preview == "tone" ? PitchEditorView::PreviewMode::Tone
+                                                                       : PitchEditorView::PreviewMode::Voice);
+    pitch_panel->set_preview_changed_handler([&s](PitchEditorView::PreviewMode mode) {
+        s.settings.pitch_preview = mode == PitchEditorView::PreviewMode::Off    ? "off"
+                                   : mode == PitchEditorView::PreviewMode::Tone ? "tone"
+                                                                                : "voice";
+        s.settings_dirty = true;
+    });
+    const auto open_pitch_editor = [&s, editor = pitch_panel.get()](
+                                       std::uint32_t track, std::uint32_t clip,
+                                       const std::vector<std::uint32_t>& notes = {}) {
+        editor->open_clip(track, clip);
+        editor->select_notes(notes);
+        s.panels.show(editor->id(), "timeline");
+    };
+    s.timeline->set_pitch_editor_opener(
+        [open_pitch_editor](std::uint32_t track, std::uint32_t clip) { open_pitch_editor(track, clip, {}); });
+    s.mcp_server.set_tune_editor_opener(open_pitch_editor);
+    s.audio_edit.set_output_directory(recordings_dir);
+    s.audio_edit.set_sample_directory(
+        [&s]() { return core::effective_sample_dir(s.settings.sample_save_dir); },
+        [&s]() {
+            if (s.browser_panel != nullptr) {
+                s.browser_panel->rescan_samples();
+            }
+        });
+    s.audio_edit.set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake);
+        }
+    });
+    auto audio_panel = std::make_unique<AudioEditorView>(s.audio_engine, s.command_bus, s.audio_edit,
+                                                         &s.tune_renderer);
+    s.audio_editor = audio_panel.get();
+    const auto open_audio_editor = [&s](std::uint32_t track, std::uint32_t clip,
+                                        std::optional<core::FrameRange> selection, bool zoom) {
+        s.audio_editor->open_clip(track, clip, selection);
+        if (zoom) {
+            s.audio_editor->zoom_to_selection_soon();
+        }
+        s.panels.show(s.audio_editor->id(), "timeline");
+    };
+    s.timeline->set_audio_editor_opener([open_audio_editor](std::uint32_t track, std::uint32_t clip) {
+        open_audio_editor(track, clip, std::nullopt, false);
+    });
+    s.mcp_server.set_audio_edit_service(&s.audio_edit);
+    s.mcp_server.set_audio_editor_opener(open_audio_editor);
+    const auto open_zone_editor = [&s](std::uint32_t track, std::uint32_t zone,
+                                       std::optional<core::FrameRange> selection, bool zoom) {
+        s.audio_editor->open_zone(track, zone, selection);
+        if (zoom) {
+            s.audio_editor->zoom_to_selection_soon();
+        }
+        s.panels.show(s.audio_editor->id(), "timeline");
+    };
+    s.mcp_server.set_audio_zone_editor_opener(open_zone_editor);
+    const auto sampler_dir = [recordings_dir]() { return recordings_dir() / "Sampler"; };
+    auto sampler_panel = std::make_unique<SamplerView>(s.audio_engine, s.command_bus, s.sampler_recorder);
+    s.sampler_view = sampler_panel.get();
+    s.sampler_view->set_directory(sampler_dir);
+    s.sampler_view->set_audio_editor_opener([open_zone_editor](std::uint32_t track, std::uint32_t zone) {
+        open_zone_editor(track, zone, std::nullopt, false);
+    });
+    const auto open_sampler = [&s](std::uint32_t track) {
+        s.sampler_view->open_track(track);
+        s.panels.show(s.sampler_view->id(), "timeline");
+    };
+    s.mcp_server.set_sampler_recorder(&s.sampler_recorder);
+    s.mcp_server.set_sampler_editor_opener([&s, open_sampler](std::uint32_t track, const std::string& view) {
+        open_sampler(track);
+        s.sampler_view->show(view);
+    });
+    s.device_panel->set_sampler_opener(open_sampler);
+    s.player_service.set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake);
+        }
+    });
+    auto player_panel = std::make_unique<PlayerView>(s.audio_engine, s.command_bus, s.player_service);
+    s.player_view = player_panel.get();
+    s.player_view->set_wake_callback([]() {
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            (void)SDL_PushEvent(&wake);
+        }
+    });
+    const auto sound_folders = [&s]() {
+        std::vector<std::filesystem::path> folders = core::default_sound_folders();
+        for (const std::string& d : s.settings.sound_dirs) {
+            folders.emplace_back(d);
+        }
+        return folders;
+    };
+    s.player_view->set_folders(sound_folders, [&s](const std::filesystem::path& folder) {
+        if (std::ranges::find(s.settings.sound_dirs, folder.string()) == s.settings.sound_dirs.end()) {
+            s.settings.sound_dirs.push_back(folder.string());
+            s.settings_dirty = true;
+        }
+    });
+    const auto open_player = [&s](std::uint32_t track) {
+        s.player_view->open_track(track);
+        s.panels.show(s.player_view->id(), "timeline");
+    };
+    s.device_panel->set_player_opener(open_player);
+    s.mcp_server.set_player_service(&s.player_service);
+    s.mcp_server.set_sound_folders(sound_folders);
+    s.mcp_server.set_player_editor_opener([&s, open_player](std::uint32_t track, const std::string& view) {
+        open_player(track);
+        s.player_view->show(view);
+    });
+    s.timeline->set_send_to_sampler_handler(
+        [&s, sampler_dir, open_sampler](std::uint32_t track, std::uint32_t clip, std::uint32_t target) {
+            const audio::sampler::Result result =
+                audio::sampler::send_clip(s.command_bus, track, clip, target, sampler_dir());
+            if (!result.ok) {
+                s.status_banner = "Send to Sampler: " + result.error;
+                return;
+            }
+            open_sampler(result.track_id);
+        });
+    s.mcp_server.set_plugin_editor_opener([&s](std::uint32_t track, int slot, bool open) {
+        if (!open) {
+            s.plugin_editors.close(track, slot);
+            return true;
+        }
+        s.plugin_editors.open(track, slot);
+        return s.plugin_editors.is_open(track, slot);
+    });
     s.panels.add(std::move(timeline_panel));
     s.panels.add(std::move(pr_panel));
+    s.panels.add(std::move(pitch_panel));
+    s.panels.add(std::move(audio_panel));
+    s.panels.add(std::move(sampler_panel));
+    s.panels.add(std::move(player_panel));
     auto mixer_panel = std::make_unique<MixerView>(s.audio_engine, s.command_bus, *s.device_panel);
+    mixer_panel->set_input_source_handler([&s](std::uint32_t track_id, const std::vector<std::string>& ports) {
+        return s.assign_track_input(track_id, ports);
+    });
     mixer_panel->set_midi_learn(s.midi_learn.get());
     s.device_panel->set_midi_learn(s.midi_learn.get());
     s.panels.add(std::move(mixer_panel));
@@ -1440,6 +1886,31 @@ int AppShell::run() {
             }
         }
         (void)s.mcp_server.pump_main_thread_requests();
+        s.audio_edit.poll(); // apply a finished Audio Editor job
+        if (s.sampler_view != nullptr) {
+            s.sampler_view->update(); // file dialog answers, the recording's time limit
+        }
+        s.player_service.poll(); // apply a loaded instrument
+        if (s.player_view != nullptr) {
+            s.player_view->update();
+        }
+        if (s.sampler_view != nullptr && s.player_view != nullptr) {
+            follow_instrument_swaps(s.panels, *s.sampler_view, *s.player_view);
+        }
+        if (const std::uint64_t dropped = s.command_bus.undo_steps_dropped_for_memory();
+            dropped != s.undo_steps_dropped) { // AUDIT_2 M2: say when the history was shortened
+            s.undo_steps_dropped = dropped;
+            s.status_banner = "Undo history shortened: its oldest steps held more than " +
+                              std::to_string(core::CommandBus::kMaxUndoAudioBytes >> 30U) +
+                              " GiB of replaced audio";
+        }
+        if (s.audio_editor != nullptr) {
+            const auto state = s.settings.panels.find(s.audio_editor->id());
+            if (state != s.settings.panels.end() && !state->second.visible) {
+                s.audio_editor->stop(); // a closed editor plays nothing
+            }
+            s.audio_editor->update_playback();
+        }
         s.workflow->poll(s.audio_engine.transport().is_playing() ||
                          s.audio_engine.is_capturing_audio() || s.audio_engine.is_capturing_midi());
         if (const std::string title = s.workflow->window_title(kAppName);
@@ -1450,6 +1921,7 @@ int AppShell::run() {
         if (s.workflow->quit_confirmed()) {
             s.quit_requested = true;
         }
+        s.plugin_editors.pump_devices(); // M26: meters see every sample, minimised or not
         if ((SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) != 0) {
             SDL_Delay(10);
             continue;

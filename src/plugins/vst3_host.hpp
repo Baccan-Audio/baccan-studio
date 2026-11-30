@@ -1,7 +1,6 @@
 #pragma once
 
 #include "audio/devices/device.hpp"
-#include "core/spsc_queue.hpp"
 #include "plugins/vst3_abi.hpp"
 
 #include <array>
@@ -79,15 +78,12 @@ private:
         std::array<char, 16> unit{};
         float default_norm = 0.0F;
         std::atomic<float> current_norm{0.0F};
+        std::atomic<bool> pending{false}; ///< `current_norm` still has to reach the processor
+        mutable std::atomic<bool> controller_stale{false};
         // UI-thread display cache: getParamStringByValue() is a plugin call (an IPC round-trip
         // to Wine for yabridge plugins), so it runs only when the value changes.
         mutable float formatted_norm = -1.0F;
         mutable std::array<char, 64> formatted{};
-    };
-
-    struct QueuedParamChange {
-        vst3::ParamID vst_id = 0;
-        double normalized_value = 0.0;
     };
 
     Vst3Host() noexcept;
@@ -108,6 +104,9 @@ private:
     std::array<vst3::ParamID, vst3::kMidiCtrlCount> midi_param_{};
     std::array<bool, vst3::kMidiCtrlCount> midi_param_valid_{};
     void resolve_midi_mapping() noexcept;
+    /// Notes currently sounding (one bit per channel per key, RT thread only): "all notes off"
+    /// becomes one note-off per held note, since VST3 has no such event.
+    std::array<std::uint16_t, 128> held_notes_{};
     vst3::IConnectionPoint* component_cp_ = nullptr;  ///< set when component ↔ controller connected
     vst3::IConnectionPoint* controller_cp_ = nullptr;
     vst3::IPlugView* view_ = nullptr;
@@ -128,7 +127,12 @@ private:
 
     std::uint32_t param_count_ = 0;
     std::array<CachedParam, kMaxParams> params_{};
-    core::SpscQueue<QueuedParamChange, 256> param_queue_;
+    /// Any thread may set parameters (UI, plugin GUI, automation on the audio thread): a flag per
+    /// parameter instead of a queue, which would allow a single writer only.
+    std::atomic<bool> params_pending_{false};
+    /// Parameters the edit controller (main thread only) has not been told about yet.
+    mutable std::atomic<bool> controller_stale_{false};
+    void sync_controller() const noexcept;
 
     // ---- Audio buses (queried from the plugin; preallocated, RT-safe) ------------------------
     static constexpr std::size_t kMaxBuses = 32;

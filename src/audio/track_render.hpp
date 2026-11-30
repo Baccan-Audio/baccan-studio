@@ -35,12 +35,15 @@ struct CapturedTrack {
 
 /// Renders `track_id` (a Source track with clips) after its instrument and inserts, before its
 /// fader, from its first clip to its last clip plus `tail_beats` (reverb / release tails), writes a
-/// float WAV into `directory` and returns the audio clip describing it; nullopt on failure.
+/// float WAV into `directory` and returns the audio clip describing it; nullopt on failure. Muted
+/// clips are not heard and do not count. `clip_ids` not empty: only those clips of the track play
+/// (its other clips stay out, the other tracks run as usual for sidechains), over their extent.
 [[nodiscard]] std::optional<core::ClipModel> render_track_clip(const core::ProjectModel& project,
                                                                std::uint32_t track_id,
                                                                const std::filesystem::path& directory,
                                                                std::uint32_t sample_rate,
-                                                               double tail_beats = 4.0);
+                                                               double tail_beats = 4.0,
+                                                               const std::vector<std::uint32_t>& clip_ids = {});
 
 /// Freeze: renders the track and locks it to the rendered audio (one undo step); see
 /// `CommandBus::freeze_track`.
@@ -48,11 +51,12 @@ bool freeze_track(core::CommandBus& bus, std::uint32_t track_id,
                   const std::filesystem::path& directory, std::uint32_t sample_rate,
                   double tail_beats = 4.0);
 
-/// Bounce in place: renders the track into an audio clip on a new Audio track and mutes the
-/// original (one undo step); returns the new track's id, 0 on failure.
+/// Render in place: renders the track, or only `clip_ids` of it, into an audio clip on a new Audio
+/// track below and mutes what was rendered (one undo step, see `CommandBus::bounce_track`);
+/// returns the new track's id, 0 on failure.
 std::uint32_t bounce_track(core::CommandBus& bus, std::uint32_t track_id,
                            const std::filesystem::path& directory, std::uint32_t sample_rate,
-                           double tail_beats = 4.0);
+                           double tail_beats = 4.0, const std::vector<std::uint32_t>& clip_ids = {});
 
 struct StemOptions {
     std::uint32_t sample_rate = 48000;

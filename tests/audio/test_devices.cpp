@@ -196,7 +196,7 @@ TEST_CASE("Baccan Multi-Wave Synth 27 parameters, 7-voice stereo Unison, Osc2/Su
 
 TEST_CASE("Baccan FX Suite (Chorus, 3-Band EQ & Drive, Bus Compressor, Reverb Pro, Delay Pro) presets and 0 RT allocations",
           "[audio][devices][fx][m5_5]") {
-    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.eq3", "baccan.compressor"}) {
+    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor"}) {
         auto fx = create_builtin_device(fx_id, false);
         REQUIRE(fx != nullptr);
         CHECK(fx->kind() == DeviceKind::AudioEffect);
@@ -241,7 +241,7 @@ TEST_CASE("Baccan Drum Machine (baccan.drums) synthesizes all 16 GM pads and 4 k
     auto drums = create_builtin_device("baccan.drums", false);
     REQUIRE(drums != nullptr);
     CHECK(drums->kind() == DeviceKind::Instrument);
-    REQUIRE(drums->param_count() == 20U);
+    REQUIRE(drums->param_count() == 84U); // 20 synth parameters + 4 per pad sample
     REQUIRE(drums->preset_count() == 4U);
     drums->activate(48000.0, 256);
 

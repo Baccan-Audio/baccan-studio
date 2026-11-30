@@ -46,7 +46,6 @@ Bytes cat(std::initializer_list<Bytes> parts) {
     return out;
 }
 
-constexpr std::uint8_t kEnd[] = {0x00, 0xFF, 0x2F, 0x00};
 
 } // namespace
 

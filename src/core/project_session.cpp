@@ -1,3 +1,4 @@
+#include "core/atomic_file.hpp"
 #include "core/project_session.hpp"
 
 #include "core/command_bus.hpp"
@@ -136,25 +137,8 @@ bool write_autosave(const std::filesystem::path& config_dir, long pid, const Pro
         {"saved_at_unix", std::chrono::duration_cast<std::chrono::seconds>(now).count()},
     };
     const std::filesystem::path meta_path = dir / (stem + ".meta.json");
-    const std::filesystem::path tmp = dir / (stem + ".meta.json.tmp");
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        out << meta.dump(2);
-        if (!out) {
-            if (error_out != nullptr) {
-                *error_out = "cannot write " + tmp.string();
-            }
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, meta_path, ec);
-    if (ec) {
-        if (error_out != nullptr) {
-            *error_out = "cannot rename autosave metadata: " + ec.message();
-        }
-        return false;
-    }
-    return true;
+    return write_file_atomically(
+        meta_path, meta.dump(2, ' ', false, nlohmann::json::error_handler_t::replace), error_out);
 }
 
 void remove_autosave(const std::filesystem::path& config_dir, long pid) {

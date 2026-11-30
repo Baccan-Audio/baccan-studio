@@ -236,7 +236,17 @@ bool ffmpeg_available() noexcept {
 std::shared_ptr<AudioClipBuffer> decode_audio_with_ffmpeg(const std::filesystem::path& path) {
     quiet_ffmpeg_logs();
     AVFormatContext* raw_fmt = nullptr;
-    if (avformat_open_input(&raw_fmt, path.string().c_str(), nullptr, nullptr) < 0) {
+    std::error_code file_error;
+    if (!std::filesystem::is_regular_file(path, file_error)) {
+        return nullptr;
+    }
+    // A playlist-like file could name URLs: nothing but local files may be opened.
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    const std::string url = "file:" + path.string(); // a ':' in a name is not a protocol
+    const int opened = avformat_open_input(&raw_fmt, url.c_str(), nullptr, &options);
+    av_dict_free(&options);
+    if (opened < 0) {
         return nullptr;
     }
     FormatCtx fmt(raw_fmt);
@@ -382,9 +392,15 @@ bool encode_with_ffmpeg(const std::filesystem::path& path, const float* left, co
         return false;
     }
     st->time_base = AVRational{1, enc->sample_rate};
-    if ((out->oformat->flags & AVFMT_NOFILE) == 0 &&
-        avio_open(&out->pb, path.string().c_str(), AVIO_FLAG_WRITE) < 0) {
-        return false;
+    if ((out->oformat->flags & AVFMT_NOFILE) == 0) {
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "protocol_whitelist", "file", 0);
+        const std::string url = "file:" + path.string(); // never a network destination
+        const int opened = avio_open2(&out->pb, url.c_str(), AVIO_FLAG_WRITE, nullptr, &options);
+        av_dict_free(&options);
+        if (opened < 0) {
+            return false;
+        }
     }
     if (avformat_write_header(out.get(), nullptr) < 0) {
         return false;

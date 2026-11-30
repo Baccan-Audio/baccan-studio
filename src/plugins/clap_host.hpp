@@ -1,7 +1,6 @@
 #pragma once
 
 #include "audio/devices/device.hpp"
-#include "core/spsc_queue.hpp"
 
 #include <clap/clap.h>
 
@@ -76,11 +75,7 @@ private:
         float max_plain = 1.0F;
         float default_norm = 0.0F;
         std::atomic<float> current_norm{0.0F};
-    };
-
-    struct QueuedParamChange {
-        clap_id clap_param_id = 0;
-        double plain_value = 0.0;
+        std::atomic<bool> pending{false}; ///< `current_norm` still has to reach the processor
     };
 
     union UnifiedEvent {
@@ -144,9 +139,16 @@ private:
 
     std::uint32_t param_count_ = 0;
     std::array<CachedParam, kMaxParams> params_{};
-    core::SpscQueue<QueuedParamChange, 256> param_queue_;
+    /// Any thread may set parameters (UI, plugin GUI, automation on the audio thread): a flag per
+    /// parameter instead of a queue, which would allow a single writer only.
+    std::atomic<bool> params_pending_{false};
+    std::atomic<bool> callback_requested_{false}; ///< run `on_main_thread` from the main thread
 
     // Pre-allocated RT event buffer and scratch channel buffers
+    /// Notes currently sounding, one bit per MIDI channel for each key (RT thread only). The host
+    /// turns "all notes off" into one note-off per held note: CLAP has no such event, and a single
+    /// note-off would leave the other notes ringing.
+    std::array<std::uint16_t, 128> held_notes_{};
     std::array<UnifiedEvent, kMaxBlockEvents> rt_events_{};
     std::uint32_t rt_event_count_ = 0;
     bool sidechain_port_ = false;

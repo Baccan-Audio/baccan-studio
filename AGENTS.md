@@ -20,6 +20,7 @@ The rules here are **binding**.
 5. **Stable C ABI** for `baccan_extension_api.h`: never break compatibility without bumping `BACCAN_EXT_API_VERSION`.
 6. **Clean build**: `-Wall -Wextra -Werror` on project targets (not on third-party dependencies).
 7. **Mandatory AI / MCP & CLI Control for First-Party Plugins** — every first-party Baccan Audio plugin (present and future, in `plugins/baccan-synth`, `plugins/baccan-fx`, or new submodule repos) MUST expose 100 % self-describing parameters (`id`, `name`, `slug`, `group`, `unit`, `default_normalized`, formatted value) and factory presets (`preset_count()`, `preset_name()`, `load_preset()`), and MUST be inspectable (`baccan://plugins/catalog`, `baccan://plugins/{instance_id}/parameters`) and autonomously controllable by numeric ID or human/slug name (`plugin_set_param`, `plugin_set_params_batch`, `plugin_load_preset`) via the MCP Server and CLI (`tools/baccan_ctl.py`) with all mutations routed through `CommandBus` (undoable/redoable).
+8. **Complete MCP and CLI control** — whatever a person can do in the application, an AI client can do through the MCP server, and therefore through the CLI (`tools/baccan_ctl.py`). A change that adds a user action adds its tool (described arguments, a reason for every refusal, no silent success) and extends the tests (`tests/ai/test_mcp_audit.cpp`, `tools/test_mcp_song.py`) in the same change.
 
 ## References
 

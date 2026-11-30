@@ -13,10 +13,10 @@ where to look. Use this file to decide the next milestones; update it when a gap
 | **Quantize** (selection / clip) | ✅ | M22: `CommandBus::quantize_notes`, Piano Roll button / `Ctrl+U`, MCP `midi_quantize` |
 | Swing, groove, humanize | ❌ | not started |
 | Scale highlight / scale snap, ghost notes, chord tools | ❌ | not found |
-| **CC, pitch-bend and aftertouch lanes** in clips | ◐ | M25 stage 4: CC and pitch-bend lanes (`ClipModel::controllers`, Piano Roll lane menu, SMF round trip); aftertouch ❌ |
+| **CC, pitch-bend and aftertouch lanes** in clips | ◐ | M25 stage 4 + M26: CC, pitch-bend and channel-pressure lanes (`ClipModel::controllers`, Piano Roll lane menu, SMF round trip); polyphonic pressure ❌ |
 | **MIDI recording** into a clip (live performance) | ✅ | M22: arm an Instrument track, **Rec**; RT capture at audio-block resolution |
 | MIDI file import / export (`.mid`) | ◐ | M25 stage 2: `core/midi_file.*`, File menu, MCP `midi_import` / `midi_export`; notes, tempo, signatures (controllers and bend in stage 4) |
-| MIDI input from hardware | ◐ | M22: notes, pitch bend, mod wheel, sustain (built-in synth, CLAP via MIDI events, VST3 via `IMidiMapping`); no aftertouch / program change |
+| MIDI input from hardware | ◐ | M22: notes, pitch bend, mod wheel, sustain; M26: channel pressure (built-in synth, CLAP via MIDI events, VST3 via `IMidiMapping`); no polyphonic pressure / program change |
 | MIDI routing | ◐ | all hardware MIDI goes to one "active" track (`active_midi_track_id`); no per-track input / channel |
 | MIDI learn (map a controller to a parameter) | ✅ | M25 stage 5: `audio/midi_learn.*`, right-click *MIDI learn* on knobs / faders / pan / sends, mappings in the project; absolute CCs only |
 
@@ -42,7 +42,7 @@ where to look. Use this file to decide the next milestones; update it when a gap
 | Track groups / folders | ❌ | |
 | **Tempo map** (tempo changes), **time-signature changes** | ✅ | M25 stage 1 (D-017): `core::TempoMap`, tempo strip in the Timeline ruler, MCP `tempo_*` / `signature_*` |
 | Tempo automation | ◐ | tempo points with ramps edit the tempo map (M25 stage 1); knob-style automation lane for tempo not needed |
-| Automation editing in the UI | ✅ | M25 stage 3: *Target…* menu (volume, pan, send levels, any device parameter), add / drag / delete points; curve shapes ❌ |
+| Automation editing in the UI | ✅ | every lane shown, *Add…* menu (volume, pan, send levels, any device parameter), add / drag / delete points, delete one or all lanes; curve shapes ❌ |
 | Automation recording (write / touch / latch) | ◐ | M25 stage 3: Write and Touch (`AutomationRecorder`, lane override in the engine); latch ❌, no live preview of the curve while recording |
 | Undo / redo | ✅ | `CommandBus`, 256 steps; no history panel |
 | Vertical zoom, zoom to fit, scrub | ❌ | |
@@ -56,7 +56,7 @@ where to look. Use this file to decide the next milestones; update it when a gap
 | **Sidechain** | ✅ | M24 stage 2: `DeviceInstanceModel::sidechain_track_id`, `ProcessContext::sidechain_l/r`, Bus Compressor, CLAP second input port, VST3 aux bus, MCP `plugin_set_sidechain` |
 | **Group / bus tracks**, per-track output routing | ✅ | M24 stage 1 (D-016): `Group` track kind, `output_track_id`, mixer *Out:* selector, track menu, MCP `track_set_output` / `track_group` |
 | **Plugin delay compensation** | ✅ | M24 stage 3: `AudioDevice::latency_samples()`, per-edge delay lines in `GraphPlan`, CLAP / VST3 hosts, export alignment; sidechain keys and live monitoring not compensated |
-| Freeze / bounce in place, export stems per track | ✅ | M24 stage 4: `audio/track_render.*`, `TrackModel::frozen`, File ▸ Export Stems…, MCP `track_freeze` / `track_bounce` / `export_stems` |
+| Freeze, render in place (track or selected clips), clip mute, export stems per track | ✅ | M24 stage 4: `audio/track_render.*`, `TrackModel::frozen`, `ClipModel::muted`, File ▸ Export Stems…, MCP `track_freeze` / `track_bounce` / `clip_set_muted` / `export_stems` |
 | Loudness / spectrum meters in the UI | ✅ | M24 stage 5: `core/loudness.*` (BS.1770-4), `audio/master_analysis.*`, Loudness panel, MCP `baccan://master/loudness` |
 | Phase invert, trim, pan law, solo-safe | ❌ | |
 
@@ -66,7 +66,9 @@ where to look. Use this file to decide the next milestones; update it when a gap
 |---------|-------|------------------|
 | Built-in instruments: Multi-Wave Synth (unison, filter, LFO, glide), 16-pad Drum Machine and Sampler | ✅ | `plugins/baccan-synth`, `plugins/baccan-drums` |
 | Built-in effects: Chorus, 3-band EQ and Drive, Compressor / Limiter, Delay, Reverb | ✅ | `plugins/baccan-fx`, `builtin.*` |
-| Melodic sampler (play a sample across the keyboard), filter / phaser / flanger / distortion effects | ❌ | |
+| Preset player: sound packs and SFZ instruments (subset) | ✅ (unreleased) | [PLAYER.md](PLAYER.md) |
+| Melodic and multisample sampler (Baccan Sampler: record, slice, zones) | ✅ (unreleased) | [SAMPLER.md](SAMPLER.md) |
+| Filter / phaser / flanger / distortion effects | ❌ | |
 | CLAP, VST3, Windows plugins via yabridge; out-of-process hosting; state saved in the project; generic parameter UI | ✅ | M4, M10 |
 | **Save / load user presets** (any plugin, including third-party) | ✅ | M22: Presets… menu, `plugin_save_preset` / `plugin_list_presets` |
 | LV2 hosting | ❌ | not hosted; common on Linux |
@@ -110,4 +112,4 @@ where to look. Use this file to decide the next milestones; update it when a gap
 3. **Expressive editing (M23, implemented):** glide notes, Reset / Type value on every control, merge clips.
 4. **Mixing depth (M24):** group / bus tracks and output routing, sidechain, plugin delay compensation, freeze / bounce, export stems, LUFS / spectrum panels.
 5. **Musical structure (M25):** tempo map and signature changes, tempo automation, automation editor for any parameter plus automation recording, CC / pitch-bend lanes, MIDI import / export, MIDI learn.
-6. **Reach (later):** LV2, themes, customizable shortcuts, melodic sampler.
+6. **Reach (later):** LV2, themes, customizable shortcuts.

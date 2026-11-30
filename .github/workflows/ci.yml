@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Builds and checks only: nothing here needs to write to the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -16,6 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Markdown lint
         uses: DavidAnson/markdownlint-cli2-action@v19
         with:
@@ -34,6 +40,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install validators
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils appstream shellcheck
       - name: Desktop file
@@ -52,6 +60,12 @@ jobs:
         compiler: [gcc, clang]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # the first-party plugins are submodules (baccan-synth / -fx / -drums); while they are
+          # private add a token with read access as the SUBMODULES_TOKEN secret
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
 
       - name: Check for CMake project
         id: guard

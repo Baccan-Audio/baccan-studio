@@ -115,6 +115,33 @@ TEST_CASE("AutomationLane piecewise-linear evaluation, CommandBus undo/redo, and
     CHECK(gain_lane->points[1].value == Approx(0.6F));
 }
 
+TEST_CASE("Deleting all automation removes one track's lanes, or every lane, in one undo step",
+          "[automation][delete-all]") {
+    core::CommandBus bus(core::ProjectModel{});
+    const std::uint32_t first = bus.create_track(core::TrackCategory::Instrument, "First", 0xD49B3DFF);
+    const std::uint32_t second = bus.create_track(core::TrackCategory::Instrument, "Second", 0xD49B3DFF);
+    for (const std::uint32_t track : {first, second}) {
+        REQUIRE(bus.set_automation_lane_points(track, core::AutomationTargetKind::StripGain, -1, 0U,
+                                               {{0.0, 0.2F}, {4.0, 0.8F}}, true) != 0U);
+        REQUIRE(bus.create_automation_lane(track, core::AutomationTargetKind::StripPan, -1, 0U) != 0U);
+    }
+    const auto lanes = [&](std::uint32_t track) { return bus.model().find_track(track)->automation_lanes.size(); };
+    const core::ProjectModel before = bus.model();
+
+    CHECK(bus.remove_all_automation(first) == 2U);
+    CHECK(lanes(first) == 0U);
+    CHECK(lanes(second) == 2U);
+    CHECK(bus.remove_all_automation(first) == 0U); // nothing left: no undo step
+    REQUIRE(bus.undo());
+    CHECK(bus.model() == before);
+
+    CHECK(bus.remove_all_automation(0U) == 4U);
+    CHECK(lanes(first) == 0U);
+    CHECK(lanes(second) == 0U);
+    REQUIRE(bus.undo());
+    CHECK(bus.model() == before);
+}
+
 TEST_CASE("AudioGraph evaluates Automation Lanes on the RT thread with 0 allocations",
           "[automation][m6]") {
     constexpr std::uint32_t kFrames = 256;

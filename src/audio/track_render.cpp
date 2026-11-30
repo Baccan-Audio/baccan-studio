@@ -124,21 +124,48 @@ std::vector<CapturedTrack> capture_tracks(const core::ProjectModel& project,
 std::optional<core::ClipModel> render_track_clip(const core::ProjectModel& project,
                                                  std::uint32_t track_id,
                                                  const std::filesystem::path& directory,
-                                                 std::uint32_t sample_rate, double tail_beats) {
-    const core::TrackModel* trk = project.find_track(track_id);
-    if (trk == nullptr || !trk->is_source() || trk->clips.empty()) {
+                                                 std::uint32_t sample_rate, double tail_beats,
+                                                 const std::vector<std::uint32_t>& clip_ids) {
+    // A part of the track: render a copy of the project in which the track holds only that part.
+    core::ProjectModel part;
+    if (!clip_ids.empty()) {
+        part = project;
+        core::TrackModel* only = part.find_track(track_id);
+        if (only == nullptr || only->frozen) {
+            return std::nullopt;
+        }
+        for (const std::uint32_t id : clip_ids) {
+            if (part.find_clip(track_id, id) == nullptr) {
+                return std::nullopt;
+            }
+        }
+        std::erase_if(only->clips, [&clip_ids](const core::ClipModel& c) {
+            return std::ranges::find(clip_ids, c.clip_id) == clip_ids.end();
+        });
+    }
+    const core::ProjectModel& source = clip_ids.empty() ? project : part;
+    const core::TrackModel* trk = source.find_track(track_id);
+    if (trk == nullptr || !trk->is_source()) {
         return std::nullopt;
     }
-    double start = trk->clips.front().start_beat;
+    double start = 0.0;
     double end = 0.0;
+    bool any = false;
     for (const core::ClipModel& c : trk->clips) {
-        start = std::min(start, c.start_beat);
+        if (c.muted) {
+            continue;
+        }
+        start = any ? std::min(start, c.start_beat) : c.start_beat;
         end = std::max(end, c.start_beat + c.length_beats);
+        any = true;
+    }
+    if (!any) {
+        return std::nullopt;
     }
     start = std::max(0.0, start);
     end += std::max(0.0, tail_beats);
 
-    auto captured = capture_tracks(project, {track_id}, TapPoint::PreFader, start, end, sample_rate);
+    auto captured = capture_tracks(source, {track_id}, TapPoint::PreFader, start, end, sample_rate);
     if (captured.size() != 1 || captured[0].buffer == nullptr || captured[0].buffer->frame_count() == 0) {
         return std::nullopt;
     }
@@ -147,9 +174,13 @@ std::optional<core::ClipModel> render_track_clip(const core::ProjectModel& proje
                            .count();
     std::error_code ec;
     std::filesystem::create_directories(directory, ec);
-    const std::filesystem::path wav =
-        directory / (safe_file_stem(trk->name) + " render " + std::to_string(stamp) + "-" +
-                     std::to_string(track_id) + ".wav");
+    const std::string stem = safe_file_stem(trk->name) + " render " + std::to_string(stamp) + "-" +
+                             std::to_string(track_id);
+    std::filesystem::path wav = directory / (stem + ".wav");
+    // Two renders within a second must not share a file: an earlier one may still be in use.
+    for (int n = 2; std::filesystem::exists(wav, ec); ++n) {
+        wav = directory / (stem + " " + std::to_string(n) + ".wav");
+    }
     const core::AudioClipBuffer& buf = *captured[0].buffer;
     if (!core::write_wav_file(wav, buf.samples_l.data(), buf.samples_r.data(), buf.frame_count(),
                               buf.sample_rate, core::WavBitDepth::Float32)) {
@@ -162,6 +193,8 @@ std::optional<core::ClipModel> render_track_clip(const core::ProjectModel& proje
     clip.length_beats = end - start;
     clip.audio_path = wav.string();
     clip.audio_buffer = captured[0].buffer;
+    clip.unstretched_audio = captured[0].buffer;
+    core::follow_project_tempo_from_start(clip, project.transport.tempo_map()); // D-022
     return clip;
 }
 
@@ -180,12 +213,26 @@ bool freeze_track(core::CommandBus& bus, std::uint32_t track_id,
 
 std::uint32_t bounce_track(core::CommandBus& bus, std::uint32_t track_id,
                            const std::filesystem::path& directory, std::uint32_t sample_rate,
-                           double tail_beats) {
-    auto clip = render_track_clip(bus.model(), track_id, directory, sample_rate, tail_beats);
+                           double tail_beats, const std::vector<std::uint32_t>& clip_ids) {
+    // Clips that are muted already are not part of what is rendered (and stay as they are).
+    std::vector<std::uint32_t> heard;
+    for (const std::uint32_t id : clip_ids) {
+        const core::ClipModel* c = bus.model().find_clip(track_id, id);
+        if (c == nullptr) {
+            return 0;
+        }
+        if (!c->muted) {
+            heard.push_back(id);
+        }
+    }
+    if (!clip_ids.empty() && heard.empty()) {
+        return 0;
+    }
+    auto clip = render_track_clip(bus.model(), track_id, directory, sample_rate, tail_beats, heard);
     if (!clip.has_value()) {
         return 0;
     }
-    return bus.bounce_track(track_id, std::move(*clip));
+    return bus.bounce_track(track_id, std::move(*clip), heard);
 }
 
 std::vector<std::filesystem::path> export_stems(const core::ProjectModel& project,

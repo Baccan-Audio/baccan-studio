@@ -2,6 +2,7 @@
 
 #include "audio/track_render.hpp"
 #include "core/audio_stretch.hpp"
+#include "core/clip_channels.hpp"
 #include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "ui/theme.hpp"
@@ -12,7 +13,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <numbers>
+#include <string>
 
 namespace baccan::ui {
 
@@ -272,7 +275,42 @@ void TimelineView::draw() {
     bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
     const bool double_clicked = hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
 
-    if (hovered && io.MouseWheel != 0.0F) {
+    // Vertical scrolling: all track rows plus the open automation rows may not fit.
+    const float rows_top = origin.y + ruler_h;
+    const float view_h = std::max(1.0F, end.y - rows_top);
+    const float auto_head_h = 24.0F * scale;
+    const float auto_lane_h = 52.0F * scale;
+    float content_h = 0.0F;
+    for (const core::TrackModel& trk : proj.tracks) {
+        content_h += lane_h;
+        if (const auto it = auto_expanded_.find(trk.track_id); it != auto_expanded_.end() && it->second) {
+            content_h += auto_head_h + auto_lane_h * static_cast<float>(trk.automation_lanes.size());
+        }
+    }
+    const float max_scroll_y = std::max(0.0F, content_h - view_h);
+    const float bar_w = max_scroll_y > 0.0F ? 10.0F * scale : 0.0F;
+    const float thumb_h = max_scroll_y > 0.0F ? std::max(24.0F * scale, view_h * view_h / content_h) : 0.0F;
+    const float thumb_range = std::max(1.0F, view_h - thumb_h);
+    if (max_scroll_y > 0.0F && hovered && left_clicked && io.MousePos.x >= end.x - bar_w &&
+        io.MousePos.y >= rows_top) {
+        const float thumb_y = rows_top + thumb_range * (scroll_y_ / max_scroll_y);
+        const bool on_thumb = io.MousePos.y >= thumb_y && io.MousePos.y <= thumb_y + thumb_h;
+        scrollbar_grab_ = on_thumb ? io.MousePos.y - thumb_y : thumb_h * 0.5F;
+        dragging_scrollbar_ = true;
+        left_clicked = false;
+    }
+    if (dragging_scrollbar_) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            scroll_y_ = (io.MousePos.y - scrollbar_grab_ - rows_top) / thumb_range * max_scroll_y;
+        } else {
+            dragging_scrollbar_ = false;
+        }
+    }
+
+    const bool over_headers = io.MousePos.x < lane_x0 && io.MousePos.y >= rows_top;
+    if (hovered && io.MouseWheel != 0.0F && over_headers && !io.KeyCtrl) {
+        scroll_y_ -= io.MouseWheel * lane_h * 0.75F;
+    } else if (hovered && io.MouseWheel != 0.0F) {
         if (io.KeyCtrl) {
             const float mouse_beat = scroll_beats_ + (io.MousePos.x - lane_x0) / pixels_per_beat_;
             pixels_per_beat_ = std::clamp(pixels_per_beat_ * std::pow(1.15F, io.MouseWheel),
@@ -289,6 +327,7 @@ void TimelineView::draw() {
         scroll_beats_ -= io.MouseDelta.x / pixels_per_beat_;
     }
     scroll_beats_ = std::max(0.0F, scroll_beats_);
+    scroll_y_ = std::clamp(scroll_y_, 0.0F, max_scroll_y); // also after lanes or tracks go away
 
     // Keyboard shortcuts on the focused Timeline (Ctrl+A, Esc, Del)
     prune_clip_selection();
@@ -391,7 +430,12 @@ void TimelineView::draw() {
     std::uint32_t toggle_mute_track = 0;
     std::uint32_t toggle_solo_track = 0;
     std::uint32_t toggle_auto_track = 0;
-    std::uint32_t cycle_auto_target_track = 0;
+    std::uint32_t add_auto_track = 0;
+    std::uint32_t delete_auto_track = 0;      // with delete_auto_lane: that lane
+    std::uint32_t delete_auto_lane = 0;
+    std::uint32_t delete_all_auto_track = 0;
+    std::uint32_t open_auto_menu_track = 0;
+    std::uint32_t open_auto_menu_lane = 0;
     std::uint32_t toggle_auto_enable_track = 0;
     std::uint32_t toggle_auto_enable_lane = 0;
     bool toggle_auto_enable_next = true;
@@ -402,8 +446,6 @@ void TimelineView::draw() {
     float hovered_auto_y0 = 0.0F;
     float hovered_auto_y1 = 0.0F;
 
-    const float auto_lane_h = 52.0F * scale;
-
     struct RowRange {
         std::uint32_t track_id;
         float y0;
@@ -412,7 +454,10 @@ void TimelineView::draw() {
     std::vector<RowRange> rows;
     rows.reserve(proj.tracks.size());
 
-    float y_cursor = origin.y + ruler_h;
+    // Rows scrolled under the ruler are neither drawn nor clickable there.
+    dl->PushClipRect(ImVec2(origin.x, rows_top), end, true);
+    const bool rows_hovered = hovered && io.MousePos.y >= rows_top && io.MousePos.x < end.x - bar_w;
+    float y_cursor = rows_top - scroll_y_;
     for (const core::TrackModel& trk : proj.tracks) {
         const float y1 = y_cursor + lane_h;
         rows.push_back({trk.track_id, y_cursor, y1});
@@ -442,18 +487,18 @@ void TimelineView::draw() {
         const ImVec2 s_min(s_x0, btn_y);
         const ImVec2 s_max(s_x0 + btn_sz, btn_y + btn_sz);
 
-        const bool r_hov = trk.is_source() && hovered && io.MousePos.x >= r_min.x &&
+        const bool r_hov = trk.is_source() && rows_hovered && io.MousePos.x >= r_min.x &&
                            io.MousePos.x <= r_max.x && io.MousePos.y >= r_min.y &&
                            io.MousePos.y <= r_max.y;
-        const bool a_hov = hovered && io.MousePos.x >= a_min.x && io.MousePos.x <= a_max.x &&
+        const bool a_hov = rows_hovered && io.MousePos.x >= a_min.x && io.MousePos.x <= a_max.x &&
                            io.MousePos.y >= a_min.y && io.MousePos.y <= a_max.y;
-        const bool m_hov = hovered && io.MousePos.x >= m_min.x && io.MousePos.x <= m_max.x &&
+        const bool m_hov = rows_hovered && io.MousePos.x >= m_min.x && io.MousePos.x <= m_max.x &&
                            io.MousePos.y >= m_min.y && io.MousePos.y <= m_max.y;
-        const bool s_hov = !is_aux && hovered && io.MousePos.x >= s_min.x &&
+        const bool s_hov = !is_aux && rows_hovered && io.MousePos.x >= s_min.x &&
                            io.MousePos.x <= s_max.x && io.MousePos.y >= s_min.y &&
                            io.MousePos.y <= s_max.y;
 
-        if (hovered && io.MousePos.y >= y_cursor && io.MousePos.y < y1) {
+        if (rows_hovered && io.MousePos.y >= y_cursor && io.MousePos.y < y1) {
             if (io.MousePos.x < lane_x0 && left_clicked) {
                 if (r_hov) {
                     toggle_arm_track = trk.track_id;
@@ -592,15 +637,36 @@ void TimelineView::draw() {
 
             const bool clip_sel = is_clip_selected(trk.track_id, clip.clip_id);
             dl->AddRectFilled(ImVec2(draw_x0, cy0), ImVec2(draw_x1, cy1),
-                              rgba_to_imu32(trk.color_rgba, trk.frozen ? 36 : 80), 4.0F);
+                              clip.muted ? IM_COL32(112, 114, 124, 34)
+                                         : rgba_to_imu32(trk.color_rgba, trk.frozen ? 36 : 80),
+                              4.0F);
             dl->AddRectFilled(ImVec2(draw_x0, cy0), ImVec2(draw_x1, cy0 + title_h),
-                              rgba_to_imu32(trk.color_rgba, trk.frozen ? 110 : 210), 4.0F);
+                              clip.muted ? IM_COL32(116, 118, 128, 180)
+                                         : rgba_to_imu32(trk.color_rgba, trk.frozen ? 110 : 210),
+                              4.0F);
             dl->AddRect(ImVec2(draw_x0, cy0), ImVec2(draw_x1, cy1),
                         clip_sel ? IM_COL32(255, 255, 255, 240) : trk_col, 4.0F,
                         clip_sel ? 2.0F : 1.0F);
 
             dl->AddText(ImVec2(draw_x0 + 5.0F * scale, cy0 + 1.0F * scale),
-                        IM_COL32(15, 16, 20, 255), clip.name.c_str());
+                        IM_COL32(15, 16, 20, 255),
+                        clip.muted ? (clip.name + " (muted)").c_str() : clip.name.c_str());
+            if (tune_renderer_ != nullptr && clip.kind == core::ClipKind::Audio) {
+                const audio::TuneRenderStatus status = tune_renderer_->status(trk.track_id, clip.clip_id);
+                if (status.pending() && status.pending_ms > 150.0) { // quick renders do not flicker
+                    char text[32];
+                    std::snprintf(text, sizeof text, "rendering %.0f %%",
+                                  static_cast<double>(status.progress) * 100.0);
+                    const ImVec2 size = ImGui::CalcTextSize(text);
+                    const ImVec2 pos(draw_x1 - size.x - 6.0F * scale, cy0 + 1.0F * scale);
+                    if (pos.x > draw_x0 + 5.0F * scale) {
+                        dl->AddRectFilled(ImVec2(pos.x - 4.0F * scale, pos.y),
+                                          ImVec2(pos.x + size.x + 3.0F * scale, pos.y + size.y),
+                                          IM_COL32(40, 30, 10, 235), 3.0F);
+                        dl->AddText(pos, IM_COL32(255, 206, 116, 255), text);
+                    }
+                }
+            }
 
             // Preview MIDI notes or RAM audio waveform inside the clip body
             const float body_y0 = cy0 + title_h + 2.0F * scale;
@@ -623,33 +689,41 @@ void TimelineView::draw() {
                 }
             } else if (clip.kind == core::ClipKind::Audio && clip.audio_buffer != nullptr &&
                        clip.audio_buffer->frame_count() > 0 && body_y1 > body_y0) {
-                const float mid_y = 0.5F * (body_y0 + body_y1);
-                const float half_h = 0.45F * (body_y1 - body_y0);
+                // Mono: one waveform. Stereo: left above right, so a silent channel is visible.
+                const int lanes = is_mono(clip.audio_buffer) ? 1 : 2;
+                const float wave_h = (body_y1 - body_y0) / static_cast<float>(lanes);
+                const float half_h = 0.45F * wave_h;
                 const std::size_t n_frames = clip.audio_buffer->frame_count();
                 // Map timeline beats to source frames (tempo + clip source offset).
                 const auto& tempo = engine_.transport().tempo_map();
-                const double clip_t0 = tempo.seconds_at(clip.start_beat);
+                const core::ClipTimeline timeline(clip, tempo); // D-022: which source second plays when
                 const double sample_rate = static_cast<double>(clip.audio_buffer->sample_rate);
                 const int cols = std::max(1, static_cast<int>((draw_x1 - draw_x0) / 2.0F));
                 for (int c = 0; c < cols; ++c) {
                     const float px = draw_x0 + static_cast<float>(c) * 2.0F;
                     const double rel = std::clamp(
                         static_cast<double>((px - cx0) / std::max(1.0F, cx1 - cx0)), 0.0, 1.0);
-                    const core::ClipReadParams rp = core::clip_read_params(clip);
-                    // real-time playback (D-017): seconds since the clip start, scaled by the rate
-                    const double src_sec =
-                        (tempo.seconds_at(clip.start_beat + rel * clip.length_beats) - clip_t0) * rp.read_rate +
-                        rp.offset_beats_in_buffer * 60.0 / tempo.base_bpm();
+                    double src_sec = timeline.source_at_beat(clip.start_beat + rel * clip.length_beats);
+                    if (!timeline.follows() && clip.preserve_pitch) { // the buffer is already stretched
+                        src_sec /= std::clamp(clip.playback_rate, 0.25, 4.0);
+                    }
                     const auto f_pos = static_cast<std::size_t>(std::max(0.0, src_sec * sample_rate));
                     if (f_pos >= n_frames) {
                         break;
                     }
-                    const std::size_t f_idx = f_pos;
-                    const float amp =
-                        std::min(1.0F, std::fabs(clip.audio_buffer->samples_l[f_idx]));
-                    dl->AddLine(ImVec2(px, mid_y - amp * half_h), ImVec2(px, mid_y + amp * half_h),
-                                IM_COL32(235, 245, 235, 200));
+                    for (int lane = 0; lane < lanes; ++lane) {
+                        const std::vector<float>& samples =
+                            lane == 0 ? clip.audio_buffer->samples_l : clip.audio_buffer->samples_r;
+                        const float amp = std::min(1.0F, std::fabs(samples[f_pos]));
+                        const float mid_y = body_y0 + (static_cast<float>(lane) + 0.5F) * wave_h;
+                        dl->AddLine(ImVec2(px, mid_y - amp * half_h), ImVec2(px, mid_y + amp * half_h),
+                                    IM_COL32(235, 245, 235, 200));
+                    }
                 }
+            }
+
+            if (clip.kind == core::ClipKind::Audio) {
+                draw_tempo_badge(*dl, trk.track_id, clip, draw_x0, draw_x1, cy1);
             }
 
             // Audio clip fades (M22): shaded ramps plus small handles on the title bar.
@@ -685,8 +759,11 @@ void TimelineView::draw() {
                     dl->AddText(ImVec2(draw_x1 - 52.0F * scale, cy1 - 14.0F * scale), IM_COL32(15, 16, 20, 220), gtxt);
                 }
             }
+            if (clip.muted) { // the content stays readable, but clearly switched off
+                dl->AddRectFilled(ImVec2(draw_x0, cy0 + title_h), ImVec2(draw_x1, cy1), IM_COL32(18, 19, 23, 150));
+            }
 
-            if (hovered && io.MousePos.x >= draw_x0 && io.MousePos.x <= draw_x1 &&
+            if (rows_hovered && io.MousePos.x >= draw_x0 && io.MousePos.x <= draw_x1 &&
                 io.MousePos.y >= cy0 && io.MousePos.y <= cy1) {
                 hovered_clip_track = trk.track_id;
                 hovered_clip_id = clip.clip_id;
@@ -749,171 +826,213 @@ void TimelineView::draw() {
         dl->AddLine(ImVec2(origin.x, y1), ImVec2(end.x, y1), IM_COL32(14, 15, 18, 255));
         y_cursor = y1;
 
-        // Expanded Automation Sub-Lane (M6)
+        // Automation rows (M6): a header strip with "Add..." / "Delete all", then every lane
         if (is_auto_open && y_cursor < end.y) {
-            const float ay0 = y_cursor;
-            const float ay1 = ay0 + auto_lane_h;
-            const float pad_y = 6.0F * scale;
-            const float curve_y0 = ay0 + pad_y;
-            const float curve_y1 = ay1 - pad_y;
+            const ImU32 head_bg = IM_COL32(28, 32, 42, 255);
+            const ImU32 stripe = IM_COL32(68, 130, 196, 255);
+            const auto button = [&](float x0, float y0, float w, const char* label, ImU32 bg,
+                                    ImU32 bg_hover) {
+                const ImVec2 mn(x0, y0);
+                const ImVec2 mx(x0 + w, y0 + 18.0F * scale);
+                const bool over = rows_hovered && io.MousePos.x >= mn.x && io.MousePos.x <= mx.x &&
+                                  io.MousePos.y >= mn.y && io.MousePos.y <= mx.y;
+                dl->AddRectFilled(mn, mx, over ? bg_hover : bg, 3.0F);
+                const ImVec2 ts = ImGui::CalcTextSize(label);
+                dl->AddText(ImVec2(mn.x + (w - ts.x) * 0.5F, mn.y + (mx.y - mn.y - ts.y) * 0.5F),
+                            IM_COL32(236, 240, 248, 255), label);
+                return over;
+            };
+            const ImU32 grey = IM_COL32(44, 48, 60, 255);
+            const ImU32 grey_hover = IM_COL32(65, 72, 88, 255);
+            const ImU32 red = IM_COL32(104, 48, 46, 255);
+            const ImU32 red_hover = IM_COL32(168, 58, 52, 255);
+            const auto text_width = [&](const char* t) { return ImGui::CalcTextSize(t).x + 12.0F * scale; };
 
-            dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(end.x, ay1), IM_COL32(22, 25, 32, 255));
-            dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(lane_x0, ay1), IM_COL32(28, 32, 42, 255));
-            dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(origin.x + 5.0F * scale, ay1),
-                              IM_COL32(68, 130, 196, 255));
-
-            // Horizontal 50% reference line
-            const float mid_ay = 0.5F * (curve_y0 + curve_y1);
-            dl->AddLine(ImVec2(lane_x0, mid_ay), ImVec2(end.x, mid_ay), IM_COL32(55, 62, 78, 110));
-
-            const core::AutomationLane* active_lane = nullptr;
-            if (!trk.automation_lanes.empty()) {
-                const std::size_t idx =
-                    auto_lane_choice_[trk.track_id] % trk.automation_lanes.size();
-                active_lane = &trk.automation_lanes[idx];
+            // Header strip
+            {
+                const float hy0 = y_cursor;
+                const float hy1 = hy0 + auto_head_h;
+                dl->AddRectFilled(ImVec2(origin.x, hy0), ImVec2(end.x, hy1), head_bg);
+                dl->AddRectFilled(ImVec2(origin.x, hy0), ImVec2(origin.x + 5.0F * scale, hy1), stripe);
+                const std::size_t count = trk.automation_lanes.size();
+                const std::string title =
+                    count == 0 ? std::string("No automation")
+                               : std::to_string(count) + (count == 1 ? " lane" : " lanes");
+                dl->AddText(ImVec2(origin.x + 12.0F * scale, hy0 + 4.0F * scale),
+                            IM_COL32(140, 190, 245, 255), title.c_str());
+                const float all_w = text_width("Delete all");
+                const float add_w = text_width("Add...");
+                const float all_x = lane_x0 - 8.0F * scale - all_w;
+                const float add_x = all_x - 6.0F * scale - add_w;
+                if (button(add_x, hy0 + 3.0F * scale, add_w, "Add...", grey, grey_hover) && left_clicked) {
+                    add_auto_track = trk.track_id;
+                }
+                if (count > 0 &&
+                    button(all_x, hy0 + 3.0F * scale, all_w, "Delete all", red, red_hover)) {
+                    ImGui::SetTooltip("Delete every automation lane of %s (Ctrl+Z restores them)",
+                                      trk.name.c_str());
+                    if (left_clicked) {
+                        delete_all_auto_track = trk.track_id;
+                    }
+                }
+                if (rows_hovered && right_clicked && io.MousePos.y >= hy0 && io.MousePos.y < hy1) {
+                    open_auto_menu_track = trk.track_id;
+                }
+                dl->AddLine(ImVec2(origin.x, hy1), ImVec2(end.x, hy1), IM_COL32(14, 15, 18, 255));
+                y_cursor = hy1;
             }
 
-            // Build human-readable label for the active automation target
-            const std::string target_label =
-                active_lane != nullptr ? automation_lane_label(trk, *active_lane) : std::string("Volume");
+            for (const core::AutomationLane& lane : trk.automation_lanes) {
+                const float ay0 = y_cursor;
+                const float ay1 = ay0 + auto_lane_h;
+                y_cursor = ay1;
+                if (ay1 <= rows_top || ay0 >= end.y) {
+                    continue; // scrolled out of sight
+                }
+                const float pad_y = 6.0F * scale;
+                const float curve_y0 = ay0 + pad_y;
+                const float curve_y1 = ay1 - pad_y;
+                const bool in_row = rows_hovered && io.MousePos.y >= ay0 && io.MousePos.y < ay1;
 
-            dl->AddText(ImVec2(origin.x + 12.0F * scale, ay0 + 6.0F * scale),
-                        IM_COL32(140, 190, 245, 255), target_label.c_str());
+                dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(end.x, ay1), IM_COL32(22, 25, 32, 255));
+                dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(lane_x0, ay1), head_bg);
+                dl->AddRectFilled(ImVec2(origin.x, ay0), ImVec2(origin.x + 5.0F * scale, ay1), stripe);
 
-            // Target cycle button ("Next") and Enable toggle ("On"/"Off") inside automation header
-            const float small_h = 18.0F * scale;
-            const float small_y = ay0 + 26.0F * scale;
-            const ImVec2 cyc_min(origin.x + 12.0F * scale, small_y);
-            const ImVec2 cyc_max(origin.x + 74.0F * scale, small_y + small_h);
-            const ImVec2 en_min(origin.x + 80.0F * scale, small_y);
-            const ImVec2 en_max(origin.x + 122.0F * scale, small_y + small_h);
+                // Horizontal 50% reference line
+                const float mid_ay = 0.5F * (curve_y0 + curve_y1);
+                dl->AddLine(ImVec2(lane_x0, mid_ay), ImVec2(end.x, mid_ay), IM_COL32(55, 62, 78, 110));
 
-            const bool cyc_hov = hovered && io.MousePos.x >= cyc_min.x &&
-                                 io.MousePos.x <= cyc_max.x && io.MousePos.y >= cyc_min.y &&
-                                 io.MousePos.y <= cyc_max.y;
-            const bool en_hov = hovered && io.MousePos.x >= en_min.x && io.MousePos.x <= en_max.x &&
-                                io.MousePos.y >= en_min.y && io.MousePos.y <= en_max.y;
+                const std::string target_label = automation_lane_label(trk, lane);
+                dl->PushClipRect(ImVec2(origin.x, ay0), ImVec2(lane_x0 - 4.0F * scale, ay1), true);
+                dl->AddText(ImVec2(origin.x + 12.0F * scale, ay0 + 6.0F * scale),
+                            IM_COL32(140, 190, 245, 255), target_label.c_str());
+                dl->PopClipRect();
 
-            dl->AddRectFilled(cyc_min, cyc_max,
-                              cyc_hov ? IM_COL32(65, 72, 88, 255) : IM_COL32(44, 48, 60, 255),
-                              3.0F);
-            dl->AddText(ImVec2(cyc_min.x + 6.0F * scale, cyc_min.y + 2.0F * scale),
-                        IM_COL32(230, 235, 245, 255), "Target...");
+                const float small_y = ay0 + 27.0F * scale;
+                const float en_w = 42.0F * scale;
+                const float del_w = text_width("Delete");
+                const float en_x = origin.x + 12.0F * scale;
+                if (button(en_x, small_y, en_w, lane.enabled ? "On" : "Off",
+                           lane.enabled ? IM_COL32(55, 130, 80, 255) : IM_COL32(75, 45, 45, 255),
+                           lane.enabled ? IM_COL32(70, 158, 98, 255) : IM_COL32(100, 60, 60, 255)) &&
+                    left_clicked) {
+                    toggle_auto_enable_track = trk.track_id;
+                    toggle_auto_enable_lane = lane.lane_id;
+                    toggle_auto_enable_next = !lane.enabled;
+                }
+                if (button(en_x + en_w + 6.0F * scale, small_y, del_w, "Delete", red, red_hover) &&
+                    left_clicked) {
+                    delete_auto_track = trk.track_id;
+                    delete_auto_lane = lane.lane_id;
+                }
 
-            const bool is_enabled = (active_lane != nullptr) ? active_lane->enabled : true;
-            dl->AddRectFilled(
-                en_min, en_max,
-                is_enabled ? IM_COL32(55, 130, 80, 255) : IM_COL32(75, 45, 45, 255), 3.0F);
-            dl->AddText(ImVec2(en_min.x + 8.0F * scale, en_min.y + 2.0F * scale),
-                        IM_COL32(240, 245, 240, 255), is_enabled ? "On" : "Off");
-
-            if (left_clicked && cyc_hov) {
-                cycle_auto_target_track = trk.track_id;
-            } else if (left_clicked && en_hov && active_lane != nullptr) {
-                toggle_auto_enable_track = trk.track_id;
-                toggle_auto_enable_lane = active_lane->lane_id;
-                toggle_auto_enable_next = !active_lane->enabled;
-            }
-
-            // Draw polyline & breakpoint handles
-            if (active_lane != nullptr) {
+                // Polyline & breakpoint handles
                 const ImU32 line_col =
-                    active_lane->enabled ? IM_COL32(105, 185, 255, 235) : IM_COL32(120, 125, 135, 160);
+                    lane.enabled ? IM_COL32(105, 185, 255, 235) : IM_COL32(120, 125, 135, 160);
                 const float pt_r = 4.5F * scale;
-
-                if (!active_lane->points.empty()) {
-                    const auto beat_to_x = [&](double beat) {
-                        return lane_x0 +
-                               (static_cast<float>(beat) - scroll_beats_) * pixels_per_beat_;
+                bool point_here = false;
+                if (!lane.points.empty()) {
+                    const auto point_x = [&](double beat) {
+                        return lane_x0 + (static_cast<float>(beat) - scroll_beats_) * pixels_per_beat_;
                     };
                     const auto val_to_y = [&](float norm_v) {
                         return curve_y1 - std::clamp(norm_v, 0.0F, 1.0F) * (curve_y1 - curve_y0);
                     };
 
                     // Flat extension from lane_x0 to first point
-                    const float first_x = beat_to_x(active_lane->points.front().beat);
-                    const float first_y = val_to_y(active_lane->points.front().value);
+                    const float first_x = point_x(lane.points.front().beat);
+                    const float first_y = val_to_y(lane.points.front().value);
                     if (first_x > lane_x0) {
                         dl->AddLine(ImVec2(lane_x0, first_y), ImVec2(std::min(end.x, first_x), first_y),
                                     line_col, 1.8F);
                     }
-
                     // Segments between consecutive points
-                    for (std::size_t k = 0; k + 1 < active_lane->points.size(); ++k) {
-                        const float x0 = beat_to_x(active_lane->points[k].beat);
-                        const float y0p = val_to_y(active_lane->points[k].value);
-                        const float x1 = beat_to_x(active_lane->points[k + 1].beat);
-                        const float y1p = val_to_y(active_lane->points[k + 1].value);
+                    for (std::size_t k = 0; k + 1 < lane.points.size(); ++k) {
+                        const float x0 = point_x(lane.points[k].beat);
+                        const float x1 = point_x(lane.points[k + 1].beat);
                         if (x1 >= lane_x0 && x0 <= end.x) {
-                            dl->AddLine(ImVec2(x0, y0p), ImVec2(x1, y1p), line_col, 2.0F);
+                            dl->AddLine(ImVec2(x0, val_to_y(lane.points[k].value)),
+                                        ImVec2(x1, val_to_y(lane.points[k + 1].value)), line_col, 2.0F);
                         }
                     }
-
                     // Flat extension from last point to end.x
-                    const float last_x = beat_to_x(active_lane->points.back().beat);
-                    const float last_y = val_to_y(active_lane->points.back().value);
+                    const float last_x = point_x(lane.points.back().beat);
+                    const float last_y = val_to_y(lane.points.back().value);
                     if (last_x < end.x) {
                         dl->AddLine(ImVec2(std::max(lane_x0, last_x), last_y), ImVec2(end.x, last_y),
                                     line_col, 1.8F);
                     }
-
                     // Breakpoint handles & hit-testing
-                    for (const core::AutomationPoint& pt : active_lane->points) {
-                        const float px = beat_to_x(pt.beat);
+                    for (const core::AutomationPoint& pt : lane.points) {
+                        const float px = point_x(pt.beat);
                         const float py = val_to_y(pt.value);
                         if (px < lane_x0 - pt_r || px > end.x + pt_r) {
                             continue;
                         }
                         const float dx = io.MousePos.x - px;
                         const float dy = io.MousePos.y - py;
-                        const bool pt_hov = hovered && (dx * dx + dy * dy) <= (pt_r * 2.2F) * (pt_r * 2.2F);
+                        const bool pt_hov = in_row && io.MousePos.x >= lane_x0 - pt_r &&
+                                            (dx * dx + dy * dy) <= (pt_r * 2.2F) * (pt_r * 2.2F);
                         if (pt_hov) {
+                            point_here = true;
                             hovered_auto_track = trk.track_id;
-                            hovered_auto_lane = active_lane->lane_id;
+                            hovered_auto_lane = lane.lane_id;
                             hovered_auto_point = pt.point_id;
                             hovered_auto_y0 = curve_y0;
                             hovered_auto_y1 = curve_y1;
                             ImGui::SetTooltip("Beat %.2f | Val %.0f%% (Drag to move, Right-click to delete)",
                                               pt.beat, static_cast<double>(pt.value * 100.0F));
                         }
-                        const bool is_drag_pt =
-                            dragging_auto_point_ && drag_auto_point_ == pt.point_id;
+                        const bool is_drag_pt = dragging_auto_point_ && drag_auto_point_ == pt.point_id;
                         dl->AddCircleFilled(
                             ImVec2(px, py), pt_r,
                             (pt_hov || is_drag_pt) ? IM_COL32(255, 255, 255, 255) : palette::kAccent);
                         dl->AddCircle(ImVec2(px, py), pt_r, IM_COL32(15, 16, 20, 220), 0, 1.5F);
                     }
                 }
-
-                if (hovered && hovered_auto_point == 0 && io.MousePos.x >= lane_x0 &&
-                    io.MousePos.y >= ay0 && io.MousePos.y <= ay1) {
+                if (in_row && !point_here && io.MousePos.x >= lane_x0) {
                     hovered_auto_track = trk.track_id;
-                    hovered_auto_lane = active_lane->lane_id;
+                    hovered_auto_lane = lane.lane_id;
                     hovered_auto_y0 = curve_y0;
                     hovered_auto_y1 = curve_y1;
                 }
+                if (in_row && !point_here && right_clicked) {
+                    open_auto_menu_track = trk.track_id;
+                    open_auto_menu_lane = lane.lane_id;
+                }
+                dl->AddLine(ImVec2(origin.x, ay1), ImVec2(end.x, ay1), IM_COL32(14, 15, 18, 255));
             }
-
-            dl->AddLine(ImVec2(origin.x, ay1), ImVec2(end.x, ay1), IM_COL32(14, 15, 18, 255));
-            y_cursor = ay1;
         }
+    }
+    dl->PopClipRect(); // the rows
+    if (bar_w > 0.0F) {
+        const float thumb_y = rows_top + thumb_range * (scroll_y_ / max_scroll_y);
+        dl->AddRectFilled(ImVec2(end.x - bar_w, rows_top), end, IM_COL32(16, 17, 21, 220));
+        dl->AddRectFilled(ImVec2(end.x - bar_w + 2.0F, thumb_y), ImVec2(end.x - 2.0F, thumb_y + thumb_h),
+                          dragging_scrollbar_ ? palette::kAccent : IM_COL32(104, 110, 128, 255), 3.0F);
     }
 
     if (toggle_auto_track != 0) {
-        const bool next_open = !auto_expanded_[toggle_auto_track];
-        auto_expanded_[toggle_auto_track] = next_open;
-        if (next_open) {
-            if (const core::TrackModel* trk = proj.find_track(toggle_auto_track);
-                trk != nullptr && trk->automation_lanes.empty()) {
-                (void)bus_.create_automation_lane(
-                    toggle_auto_track, core::AutomationTargetKind::StripGain, -1, 0U);
-            }
-        }
+        // Only shows or hides the rows: lanes come from "Add..." or recording.
+        auto_expanded_[toggle_auto_track] = !auto_expanded_[toggle_auto_track];
     }
-    if (cycle_auto_target_track != 0) {
-        // M25: the "Target..." button opens a menu with every parameter of the track
-        auto_menu_track_ = cycle_auto_target_track;
+    if (add_auto_track != 0) {
+        // M25: "Add..." opens a menu with every parameter of the track
+        auto_menu_track_ = add_auto_track;
         ImGui::OpenPopup("##auto_target");
+    }
+    if (delete_auto_lane != 0) {
+        (void)bus_.remove_automation_lane(delete_auto_track, delete_auto_lane);
+        hovered_auto_lane = 0;
+    }
+    if (delete_all_auto_track != 0) {
+        delete_all_automation(delete_all_auto_track);
+        hovered_auto_lane = 0;
+    }
+    if (open_auto_menu_track != 0) {
+        ctx_auto_track_ = open_auto_menu_track;
+        ctx_auto_lane_ = open_auto_menu_lane;
+        ImGui::OpenPopup("##auto_ctx_menu");
     }
     if (toggle_auto_enable_track != 0 && toggle_auto_enable_lane != 0) {
         (void)bus_.set_automation_lane_enabled(
@@ -995,7 +1114,8 @@ void TimelineView::draw() {
     }
 
     // Clip interaction: Ctrl+Click toggles, Shift+Click adds, drag moves the whole selection,
-    // right edge resizes, double-click opens the Piano Roll, right-click deletes.
+    // right edge resizes, double-click opens the Piano Roll (MIDI) or the Audio Editor (audio),
+    // right-click opens the clip menu.
     const double mouse_beat_now =
         static_cast<double>(scroll_beats_) +
         static_cast<double>(io.MousePos.x - lane_x0) / static_cast<double>(pixels_per_beat_);
@@ -1021,6 +1141,8 @@ void TimelineView::draw() {
             const core::ClipModel* clp = proj.find_clip(hovered_clip_track, hovered_clip_id);
             if (clp != nullptr && clp->kind == core::ClipKind::Midi) {
                 piano_roll_.open_clip(hovered_clip_track, hovered_clip_id);
+            } else if (clp != nullptr && open_audio_editor_) {
+                open_audio_editor_(hovered_clip_track, hovered_clip_id);
             }
         } else if (left_clicked && io.KeyCtrl) {
             toggle_clip_selection(hovered_clip_track, hovered_clip_id);
@@ -1126,7 +1248,9 @@ void TimelineView::draw() {
             }
             marquee_active_ = false;
         }
-    } else if (right_clicked && hovered_lane_track != 0 && hovered_auto_lane == 0) {
+    } else if (right_clicked && hovered_clip_id == 0 && hovered_lane_track != 0 &&
+               hovered_auto_lane == 0) {
+        // Not on a clip: opening a second popup here would replace the clip menu.
         open_ctx_track = hovered_lane_track;
     }
 
@@ -1232,6 +1356,7 @@ void TimelineView::draw() {
 
     draw_track_context_menu();
     draw_clip_context_menu();
+    draw_automation_menu();
     draw_ruler_popups();
 }
 
@@ -1239,12 +1364,15 @@ void TimelineView::draw_track_context_menu() {
     if (!ImGui::BeginPopup("##track_ctx_menu")) {
         return;
     }
-    const core::TrackModel* trk = bus_.model().find_track(ctx_track_id_);
-    if (trk == nullptr) {
+    const core::TrackModel* found = bus_.model().find_track(ctx_track_id_);
+    if (found == nullptr) {
         ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return;
     }
+    // A copy: the menu's actions replace the model while the rest of the menu is still being drawn.
+    const core::TrackModel snapshot = *found;
+    const core::TrackModel* trk = &snapshot;
 
     ImGui::TextDisabled("%s", trk->name.c_str());
     ImGui::Separator();
@@ -1278,6 +1406,12 @@ void TimelineView::draw_track_context_menu() {
     }
     if (trk->is_source() && ImGui::MenuItem("Record Arm", nullptr, armed)) {
         (void)bus_.set_track_armed(tid, !armed);
+    }
+    if (!trk->automation_lanes.empty()) {
+        const std::string item = "Delete all automation (" + std::to_string(trk->automation_lanes.size()) + ")";
+        if (ImGui::MenuItem(item.c_str())) {
+            delete_all_automation(tid);
+        }
     }
 
     ImGui::Separator();
@@ -1358,14 +1492,15 @@ void TimelineView::draw_track_context_menu() {
                                   "and effects (saves CPU). Clips and devices are locked until "
                                   "you unfreeze.");
             }
-            if (ImGui::MenuItem("Bounce to new audio track", nullptr, false, !trk->clips.empty())) {
+            if (ImGui::MenuItem("Render in place (new track)", nullptr, false, !trk->clips.empty())) {
                 if (const std::uint32_t copy = audio::bounce_track(bus_, tid, render_dir(), rate); copy != 0) {
                     selected_track_id_ = copy;
                 }
             }
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("Renders the track (effects included, before the fader) into an "
-                                  "audio clip on a new track and mutes the original.");
+                ImGui::SetTooltip("Renders the whole track (effects included, before the fader) into audio "
+                                  "on a new track below and mutes the original. For a part of it, use "
+                                  "Render in place in the clip menu.");
             }
         }
         if (ImGui::MenuItem("Merge all clips", nullptr, false, trk->clips.size() >= 2)) {
@@ -1414,7 +1549,6 @@ void TimelineView::draw_track_context_menu() {
     }
     ImGui::EndPopup();
 
-    // `trk` must not be used past this point: removing the track mutates the model.
     if (do_delete) {
         if (bus_.remove_track(tid)) {
             if (selected_track_id_ == tid) {
@@ -1423,7 +1557,6 @@ void TimelineView::draw_track_context_menu() {
             }
             drag_mode_ = ClipDragMode::None;
             auto_expanded_.erase(tid);
-            auto_lane_choice_.erase(tid);
         }
         ctx_track_id_ = 0;
     }
@@ -1638,19 +1771,136 @@ void TimelineView::split_selected_clips_at(double beat) {
     }
 }
 
+void TimelineView::draw_mono_menu() {
+    // The selected clips (a right click selects the one under the cursor).
+    std::vector<core::CommandBus::ClipRef> targets = selected_clips_;
+    if (targets.empty()) {
+        targets.push_back({ctx_clip_track_, ctx_clip_id_, 0.0});
+    }
+    const bool stereo = std::ranges::any_of(targets, [this](const core::CommandBus::ClipRef& ref) {
+        const core::TrackModel* track = bus_.model().find_track(ref.track_id);
+        const core::ClipModel* c = bus_.model().find_clip(ref.track_id, ref.clip_id);
+        return track != nullptr && !track->frozen && c != nullptr && c->kind == core::ClipKind::Audio &&
+               c->audio_buffer != nullptr && !is_mono(c->audio_buffer);
+    });
+    if (!ImGui::BeginMenu("Convert to mono", stereo)) {
+        if (!stereo && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Already mono (or the track is frozen)");
+        }
+        return;
+    }
+    const auto item = [&](const char* label, core::MonoSource source, const char* help) {
+        if (ImGui::MenuItem(label)) {
+            const auto directory = render_dir_ ? render_dir_()
+                                               : std::filesystem::temp_directory_path() / "baccan-renders";
+            const core::MonoConversionResult result =
+                core::convert_clips_to_mono(bus_, targets, source, directory);
+            if (notify_) {
+                notify_(result.error.empty()
+                            ? "Converted " + std::to_string(result.converted) + " clip(s) to mono. Ctrl+Z undoes it."
+                            : result.error);
+            }
+        }
+        ImGui::SetItemTooltip("%s", help);
+    };
+    item("Mix left + right", core::MonoSource::Mix, "The average of both channels");
+    item("Left channel only", core::MonoSource::Left, "Keeps the left channel at its level, on both sides");
+    item("Right channel only", core::MonoSource::Right, "Keeps the right channel at its level, on both sides");
+    ImGui::EndMenu();
+}
+
+bool TimelineView::is_mono(const std::shared_ptr<const core::AudioClipBuffer>& buffer) {
+    // Comparing the channels of a long take every frame would be wasteful: remember the answer.
+    auto& [alive, mono] = mono_cache_[buffer.get()];
+    if (alive.lock() != buffer) {
+        alive = buffer;
+        mono = core::is_dual_mono(*buffer);
+    }
+    return mono;
+}
+
+void TimelineView::render_selected_clips_in_place() {
+    std::vector<core::CommandBus::ClipRef> refs = selected_clips_;
+    if (refs.empty()) {
+        refs.push_back({ctx_clip_track_, ctx_clip_id_, 0.0});
+    }
+    std::map<std::uint32_t, std::vector<std::uint32_t>> parts;
+    for (const core::CommandBus::ClipRef& ref : refs) {
+        parts[ref.track_id].push_back(ref.clip_id);
+    }
+    const auto directory = render_dir_ ? render_dir_() : std::filesystem::temp_directory_path() / "baccan-renders";
+    const auto rate = static_cast<std::uint32_t>(std::max(8000.0, engine_.transport().sample_rate()));
+    std::uint32_t last = 0;
+    int made = 0;
+    for (const auto& [track, clips] : parts) { // one new track, and one undo step, per source track
+        if (const std::uint32_t id = audio::bounce_track(bus_, track, directory, rate, 4.0, clips); id != 0) {
+            last = id;
+            ++made;
+        }
+    }
+    if (const core::TrackModel* track = bus_.model().find_track(last); track != nullptr && !track->clips.empty()) {
+        selected_track_id_ = last;
+        select_clip_only(last, track->clips.front().clip_id);
+        selected_clip_id_ = track->clips.front().clip_id;
+    }
+    if (notify_) {
+        notify_(made == 0 ? std::string("Nothing could be rendered")
+                          : std::string("Rendered to ") + (made == 1 ? "a new track" : std::to_string(made) + " new tracks") +
+                                " below; the rendered clips are muted (" +
+                                (made == 1 ? "Ctrl+Z undoes it)" : "Ctrl+Z undoes one track at a time)"));
+    }
+}
+
 void TimelineView::draw_clip_context_menu() {
     if (!ImGui::BeginPopup("##clip_ctx_menu")) {
         return;
     }
-    const core::ClipModel* clip = bus_.model().find_clip(ctx_clip_track_, ctx_clip_id_);
-    if (clip == nullptr) {
+    const core::ClipModel* found = bus_.model().find_clip(ctx_clip_track_, ctx_clip_id_);
+    if (found == nullptr) {
         ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return;
     }
+    // A copy: the menu's actions replace the model while the rest of the menu is still being drawn.
+    const core::ClipModel snapshot = *found;
+    const core::ClipModel* clip = &snapshot;
     const std::size_t count = std::max<std::size_t>(1, selected_clips_.size());
     ImGui::TextDisabled("%s%s", clip->name.c_str(), count > 1 ? " (+ selection)" : "");
     ImGui::Separator();
+    if (clip->kind == core::ClipKind::Audio && open_audio_editor_) {
+        if (ImGui::MenuItem("Edit audio...", "Double-click", false, clip->audio_buffer != nullptr)) {
+            open_audio_editor_(ctx_clip_track_, ctx_clip_id_);
+        }
+        ImGui::SetItemTooltip("Audio Editor: trim, split, cut, fades, level, loudness, mono");
+    }
+    if (clip->kind == core::ClipKind::Audio && open_pitch_editor_) {
+        if (ImGui::MenuItem("Edit pitch...", nullptr, false, clip->audio_buffer != nullptr)) {
+            open_pitch_editor_(ctx_clip_track_, ctx_clip_id_);
+        }
+        ImGui::SetItemTooltip("Baccan Tune: edit the notes of this clip (voice, bass, leads)");
+    }
+    if (clip->kind == core::ClipKind::Audio && send_to_sampler_) {
+        if (ImGui::BeginMenu("Send to Sampler", clip->audio_buffer != nullptr)) {
+            if (ImGui::MenuItem("New sampler track")) {
+                send_to_sampler_(ctx_clip_track_, ctx_clip_id_, 0);
+            }
+            for (const core::TrackModel& t : bus_.model().tracks) {
+                if (t.instrument.has_value() && core::is_sampler(*t.instrument) && !t.frozen) {
+                    ImGui::PushID(static_cast<int>(t.track_id));
+                    if (ImGui::MenuItem(("Replace the sample of " + t.name).c_str())) {
+                        send_to_sampler_(ctx_clip_track_, ctx_clip_id_, t.track_id);
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::SetItemTooltip("Play this audio as an instrument (what the clip plays, rendered into a new file)");
+    }
+    if (clip->kind == core::ClipKind::Audio) {
+        draw_mono_menu();
+        ImGui::Separator();
+    }
     if (ImGui::MenuItem("Split at playhead", "Ctrl+B")) {
         split_selected_clips_at(engine_.transport().beat_position());
     }
@@ -1684,6 +1934,34 @@ void TimelineView::draw_clip_context_menu() {
     }
     if (ImGui::MenuItem("Duplicate", "Ctrl+D")) {
         duplicate_selected_clips();
+    }
+    if (save_sample_ && ImGui::MenuItem("Save as sample", nullptr, false,
+                                        clip->kind == core::ClipKind::Audio)) {
+        save_sample_(ctx_clip_track_, ctx_clip_id_);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(clip->kind == core::ClipKind::Audio
+                              ? "Writes this clip's audio (trim, rate, gain, fades) to your sample folder"
+                              : "Only audio clips: bounce the track first");
+    }
+    {
+        const core::TrackModel* track = bus_.model().find_track(ctx_clip_track_);
+        const bool editable = track != nullptr && !track->frozen;
+        const bool muted = clip->muted;
+        if (ImGui::MenuItem("Render in place", nullptr, false, editable && track->is_source() && !muted)) {
+            render_selected_clips_in_place();
+        }
+        ImGui::SetItemTooltip("Renders the selected clips, effects included, into audio on a new track below "
+                              "and mutes them; the rest of the track keeps playing");
+        const char* label = muted ? (count > 1 ? "Unmute clips" : "Unmute clip")
+                                  : (count > 1 ? "Mute clips" : "Mute clip");
+        if (ImGui::MenuItem(label, nullptr, false, editable)) {
+            std::vector<core::CommandBus::ClipRef> refs = selected_clips_;
+            if (refs.empty()) {
+                refs.push_back({ctx_clip_track_, ctx_clip_id_, 0.0});
+            }
+            (void)bus_.set_clips_muted(refs, !muted);
+        }
     }
     ImGui::Separator();
     static std::array<char, 64> name_buf{};
@@ -1729,6 +2007,7 @@ void TimelineView::draw_clip_context_menu() {
         } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
             bus_.break_coalescing();
         }
+        draw_tempo_menu(); // last: it changes lengths and fades
     }
     ImGui::Separator();
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(235, 95, 85, 255));
@@ -2178,6 +2457,60 @@ std::string TimelineView::automation_lane_label(const core::TrackModel& trk, con
     return "Lane";
 }
 
+void TimelineView::delete_all_automation(std::uint32_t track_id) {
+    const std::size_t removed = bus_.remove_all_automation(track_id);
+    if (removed > 0 && notify_) {
+        notify_("Deleted " + std::to_string(removed) + (removed == 1 ? " automation lane" : " automation lanes") +
+                " (Ctrl+Z restores them)");
+    }
+}
+
+void TimelineView::draw_automation_menu() {
+    if (!ImGui::BeginPopup("##auto_ctx_menu")) {
+        return;
+    }
+    const core::TrackModel* trk = bus_.model().find_track(ctx_auto_track_);
+    if (trk == nullptr) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    std::size_t total = 0;
+    for (const core::TrackModel& t : bus_.model().tracks) {
+        total += t.automation_lanes.size();
+    }
+    const std::size_t here = trk->automation_lanes.size();
+    // Actions run after the last item: they replace the model the menu is reading.
+    bool toggle = false;
+    bool remove_one = false;
+    bool remove_track = false;
+    bool remove_project = false;
+    bool enable_next = false;
+    if (const core::AutomationLane* lane = bus_.model().find_automation_lane(ctx_auto_track_, ctx_auto_lane_);
+        lane != nullptr) {
+        ImGui::TextDisabled("%s", automation_lane_label(*trk, *lane).c_str());
+        enable_next = !lane->enabled;
+        toggle = ImGui::MenuItem(lane->enabled ? "Disable" : "Enable");
+        remove_one = ImGui::MenuItem("Delete this lane");
+        ImGui::Separator();
+    }
+    const std::string track_item = "Delete all automation of this track (" + std::to_string(here) + ")";
+    remove_track = ImGui::MenuItem(track_item.c_str(), nullptr, false, here > 0);
+    const std::string project_item = "Delete all automation in the project (" + std::to_string(total) + ")";
+    remove_project = ImGui::MenuItem(project_item.c_str(), nullptr, false, total > 0);
+    ImGui::EndPopup();
+
+    if (toggle) {
+        (void)bus_.set_automation_lane_enabled(ctx_auto_track_, ctx_auto_lane_, enable_next);
+    } else if (remove_one) {
+        (void)bus_.remove_automation_lane(ctx_auto_track_, ctx_auto_lane_);
+    } else if (remove_track) {
+        delete_all_automation(ctx_auto_track_);
+    } else if (remove_project) {
+        delete_all_automation(0);
+    }
+}
+
 void TimelineView::draw_automation_popup() {
     if (!ImGui::BeginPopup("##auto_target")) {
         return;
@@ -2188,38 +2521,9 @@ void TimelineView::draw_automation_popup() {
         return;
     }
     const std::uint32_t tid = trk->track_id;
-    const auto select_lane = [&](std::uint32_t lane_id) {
-        const core::TrackModel* t = bus_.model().find_track(tid);
-        for (std::size_t i = 0; t != nullptr && i < t->automation_lanes.size(); ++i) {
-            if (t->automation_lanes[i].lane_id == lane_id) {
-                auto_lane_choice_[tid] = i;
-            }
-        }
-    };
     const auto add = [&](core::AutomationTargetKind kind, int slot, std::uint32_t param) {
-        if (const std::uint32_t id = bus_.create_automation_lane(tid, kind, slot, param); id != 0) {
-            select_lane(id);
-        }
+        (void)bus_.create_automation_lane(tid, kind, slot, param);
     };
-
-    if (!trk->automation_lanes.empty()) {
-        ImGui::SeparatorText("Lanes on this track");
-        for (const core::AutomationLane& lane : trk->automation_lanes) {
-            ImGui::PushID(static_cast<int>(lane.lane_id));
-            const std::string label = automation_lane_label(*trk, lane) + (lane.enabled ? "" : "  (off)");
-            if (ImGui::Selectable(label.c_str())) {
-                select_lane(lane.lane_id);
-            }
-            if (ImGui::BeginPopupContextItem("##lane_ctx")) {
-                if (ImGui::MenuItem("Remove lane")) {
-                    (void)bus_.remove_automation_lane(tid, lane.lane_id);
-                }
-                ImGui::EndPopup();
-            }
-            ImGui::PopID();
-        }
-        ImGui::TextDisabled("Right-click a lane to remove it");
-    }
 
     ImGui::SeparatorText("Automate");
     if (ImGui::MenuItem("Volume")) {

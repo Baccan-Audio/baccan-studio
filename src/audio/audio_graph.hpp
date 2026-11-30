@@ -5,23 +5,30 @@
 #include "audio/engine_command.hpp"
 #include "audio/graveyard.hpp"
 #include "audio/rt_thread_pool.hpp"
+#include "audio/tempo_stretch.hpp"
 #include "audio/transport.hpp"
+#include "audio/tune_slot.hpp"
+#include "core/clip_tempo.hpp"
 #include "core/project_model.hpp"
 
 #include <atomic>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace baccan::audio {
+
+class TuneRenderService;
 
 /// Resolved Send edge inside an immutable `GraphPlan`.
 struct ResolvedSend {
@@ -50,6 +57,14 @@ struct ScheduledAudioClip {
     float gain = 1.0F;                ///< linear clip gain (M22)
     double fade_in_beats = 0.0;       ///< linear fades in timeline beats (M22)
     double fade_out_beats = 0.0;
+    /// Baccan Tune: the live render of the clip's pitch edit over `buffer` (null: the buffer as is).
+    std::shared_ptr<TuneSlot> tune;
+    /// Set for a clip that follows the tempo (D-022): which second of `buffer` (the source) plays
+    /// when; `source_offset_beats` and `read_rate` are then unused.
+    std::shared_ptr<const core::ClipTimeline> follow;
+    /// A followed clip that keeps its pitch: its time-stretched rendering (it reads `buffer` at the
+    /// changing speed while there is none).
+    std::shared_ptr<StretchSlot> stretch;
 };
 
 /// Per-track timeline playback schedule compiled on the main thread.
@@ -114,6 +129,9 @@ struct GraphPlan {
     std::vector<ResolvedSend> sends;       ///< sends of Source strips
     std::vector<ResolvedSend> group_sends; ///< sends of Group strips, in `groups` order
     std::vector<TrackSchedule> schedules;
+    /// Baccan Tune: the slots of `schedules`, taken from once per block (owned by the schedules).
+    std::vector<TuneSlot*> tune_slots;
+    std::vector<StretchSlot*> stretch_slots; ///< likewise, of the followed clips (D-022)
     std::vector<ScheduledAutomationLane> automation_lanes;
     /// M25: tempo / signature map the audio thread converts with (D-017); immutable once compiled.
     core::TempoMap tempo{120.0};
@@ -121,6 +139,16 @@ struct GraphPlan {
     /// Objects removed in this topology revision; pushed to the Graveyard by the RT thread as soon
     /// as this plan replaces the previous plan.
     std::vector<GarbageItem> retire_on_activate;
+
+    /// A clip that was just muted: if it is under the playhead when this plan starts playing, the
+    /// held notes of its track are released (their note-offs went with the clip).
+    struct MutedSpan {
+        std::uint32_t track_id = 0;
+        double start_beat = 0.0;
+        double end_beat = 0.0;
+    };
+    std::vector<MutedSpan> releases;
+    bool released = false; ///< audio thread
 
     ~GraphPlan() {
         for (GarbageItem& item : retire_on_activate) {
@@ -150,6 +178,16 @@ public:
     /// Non-RT: synchronizes tracks, devices, parameters, sends and timeline clips from `project`
     /// while preserving live `ChannelStrip` and `AudioDevice` instances when IDs match.
     void sync_from_project(const core::ProjectModel& project);
+
+    /// Non-RT (Baccan Tune): who renders pitch-edited clips while playing. Without one (offline
+    /// renders, tests) `sync_from_project` renders them itself before it returns.
+    void set_tune_renderer(TuneRenderService* renderer) noexcept { tune_ = renderer; }
+    /// Non-RT (D-022): who stretches the clips that follow the tempo while playing. Without one
+    /// (offline renders, tests) `sync_from_project` stretches them itself before it returns.
+    void set_stretch_service(TempoStretchService* service) noexcept { stretch_ = service; }
+    [[nodiscard]] TempoStretchService* stretch_service() const noexcept { return stretch_; }
+    /// Non-RT: where the transport is (timeline seconds) while it plays, so a preview starts there.
+    void set_playhead_hint(std::optional<double> seconds) noexcept { playhead_hint_ = seconds; }
 
     /// Non-RT (M15): when enabled, VST3 plugins (incl. yabridge-bridged Windows plugins, whose
     /// Wine start takes ~1 s) are instantiated on a loader thread instead of blocking
@@ -233,6 +271,10 @@ public:
     /// RT thread: swaps in any pending `GraphPlan` (retiring the old plan to `graveyard`).
     void swap_pending_plan_rt(Graveyard& graveyard) noexcept;
 
+    /// RT: takes the newest render of every pitch-edited clip (Baccan Tune) and of every clip
+    /// stretched to the tempo, once per block; `clock` counts output frames.
+    void begin_tune_block_rt(std::uint64_t clock, std::uint32_t fade_frames, Graveyard& graveyard) noexcept;
+
     /// RT thread: applies a parameter/control/note `EngineCommand` to the active `GraphPlan`.
     void apply_command_rt(const EngineCommand& cmd) noexcept;
 
@@ -297,6 +339,8 @@ private:
     std::unique_ptr<ChannelStrip> master_;
     std::vector<std::unique_ptr<ChannelStrip>> strips_;
     std::vector<TrackSchedule> staged_schedules_;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> muted_clips_; ///< (track, clip) at the last sync
+    std::vector<GraphPlan::MutedSpan> staged_releases_;
     std::vector<MonitorRoute> staged_monitors_;
     std::vector<ScheduledAutomationLane> staged_automation_lanes_;
     core::TempoMap staged_tempo_{120.0};
@@ -314,6 +358,11 @@ private:
     void sync_slot(ChannelStrip& strip, int slot, const core::DeviceInstanceModel& model,
                    bool is_aux);
     void clear_slot(ChannelStrip& strip, int slot);
+    /// Pushes `model` (state stream, parameters, sample slots) into a device.
+    void apply_model_to_device(AudioDevice* dev, const core::DeviceInstanceModel& model,
+                               bool newly_created);
+    /// Parameter ids the model listed for a device at its last sync (see `apply_model_to_device`).
+    std::map<const AudioDevice*, std::vector<std::uint32_t>> listed_params_;
     void retire_device(std::unique_ptr<AudioDevice> dev);
     [[nodiscard]] static bool should_load_async(std::string_view plugin_id);
 
@@ -326,6 +375,9 @@ private:
     std::vector<std::thread> loader_threads_;
 
     std::vector<GarbageItem> pending_retire_;
+    TuneRenderService* tune_ = nullptr;
+    TempoStretchService* stretch_ = nullptr;
+    std::optional<double> playhead_hint_;
 
     RtThreadPool rt_pool_;
 

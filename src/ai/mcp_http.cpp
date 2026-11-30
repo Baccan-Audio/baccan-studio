@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -190,7 +191,7 @@ std::string make_session_id() {
 
 bool McpServer::start_http_server(std::uint16_t port) {
     stop_http_server();
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return false;
     }
@@ -223,11 +224,13 @@ void McpServer::stop_http_server() {
     http_running_.store(false, std::memory_order_release);
     if (http_fd_ >= 0) {
         (void)::shutdown(http_fd_, SHUT_RDWR);
-        ::close(http_fd_);
-        http_fd_ = -1;
     }
     if (http_thread_.joinable()) {
         http_thread_.join();
+    }
+    if (http_fd_ >= 0) { // closed only once no thread reads the descriptor
+        ::close(http_fd_);
+        http_fd_ = -1;
     }
 }
 
@@ -250,8 +253,11 @@ void McpServer::http_thread_loop() {
             continue;
         }
         if ((fds[0].revents & POLLIN) != 0) {
-            const int cfd = ::accept(http_fd_, nullptr, nullptr);
+            const int cfd = ::accept4(http_fd_, nullptr, nullptr, SOCK_CLOEXEC);
             if (cfd >= 0) {
+                // A client that stops reading must not block this thread (and so quitting).
+                const timeval send_limit{5, 0};
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof(send_limit));
                 clients.push_back(Client{cfd, {}, false, {}});
             }
         }
@@ -301,7 +307,7 @@ void McpServer::http_thread_loop() {
                 } else if (body.is_array()) {
                     json results = json::array();
                     for (const json& msg : body) {
-                        const std::string resp = dispatch_socket_request(msg.dump(), http_running_);
+                        const std::string resp = dispatch_socket_request(msg.dump(), http_running_, true);
                         if (msg.contains("id")) {
                             results.push_back(json::parse(resp, nullptr, false));
                         }
@@ -312,7 +318,7 @@ void McpServer::http_thread_loop() {
                         send_response(c.fd, 200, "OK", "application/json", results.dump());
                     }
                 } else {
-                    const std::string resp = dispatch_socket_request(req.body, http_running_);
+                    const std::string resp = dispatch_socket_request(req.body, http_running_, true);
                     if (!body.contains("id")) {
                         send_response(c.fd, 202, "Accepted", "", "");
                     } else {
@@ -346,7 +352,7 @@ void McpServer::http_thread_loop() {
                 } else {
                     send_response(c.fd, 202, "Accepted", "text/plain", "Accepted");
                     const json body = json::parse(req.body, nullptr, false);
-                    const std::string resp = dispatch_socket_request(req.body, http_running_);
+                    const std::string resp = dispatch_socket_request(req.body, http_running_, true);
                     if (!body.is_discarded() && body.is_object() && body.contains("id")) {
                         if (!send_all(sse->fd, "event: message\ndata: " + resp + "\n\n")) {
                             close_client(*sse);

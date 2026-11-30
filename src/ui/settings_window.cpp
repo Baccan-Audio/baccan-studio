@@ -1,5 +1,11 @@
 #include "ui/settings_window.hpp"
 
+#include "core/asset_cache.hpp"
+#include "core/sample_library.hpp"
+#include "core/user_presets.hpp"
+
+#include "audio/port_labels.hpp"
+
 #include "audio/alsa_backend.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "ui/renderer.hpp"
@@ -34,31 +40,6 @@ fs::path home_dir() {
 
 const char* port_label(const audio::AudioEngine::PortInfo& p) {
     return p.alias.empty() ? p.name.c_str() : p.alias.c_str();
-}
-
-/// Combo selecting one port name (empty = automatic).
-bool port_combo(const char* label, std::string& value,
-                const std::vector<audio::AudioEngine::PortInfo>& ports) {
-    bool changed = false;
-    const char* preview = value.empty() ? "Automatic (physical)" : value.c_str();
-    if (ImGui::BeginCombo(label, preview)) {
-        if (ImGui::Selectable("Automatic (physical)", value.empty())) {
-            value.clear();
-            changed = true;
-        }
-        for (const auto& p : ports) {
-            std::string item = p.name;
-            if (!p.alias.empty()) {
-                item += "   (" + p.alias + ")";
-            }
-            if (ImGui::Selectable(item.c_str(), value == p.name)) {
-                value = p.name;
-                changed = true;
-            }
-        }
-        ImGui::EndCombo();
-    }
-    return changed;
 }
 
 void help_marker(const char* text) {
@@ -181,9 +162,54 @@ void SettingsWindow::poll_folder_result() {
             host_.mark_dirty();
         }
         break;
+    case FolderTarget::SampleSave:
+        set_folder(target, path);
+        break;
     case FolderTarget::None:
         break;
     }
+}
+
+void SettingsWindow::set_folder(FolderTarget target, const std::string& path) {
+    if (target == FolderTarget::SampleSave) {
+        host_.settings.sample_save_dir = path;
+        host_.mark_dirty();
+        host_.library_changed();
+    }
+}
+
+void SettingsWindow::draw_folder_row(const char* label, const std::string& value,
+                                     const std::filesystem::path& effective,
+                                     const char* default_text, FolderTarget target) {
+    namespace fs = std::filesystem;
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    if (value.empty()) {
+        ImGui::TextDisabled("Default: %s", default_text);
+    } else {
+        ImGui::TextWrapped("%s", value.c_str());
+    }
+    // Free space of the disk that would receive the files (nearest existing parent folder).
+    std::error_code ec;
+    fs::path probe = value.empty() ? effective : fs::path(value);
+    while (!probe.empty() && !fs::exists(probe, ec) && probe != probe.parent_path()) {
+        probe = probe.parent_path();
+    }
+    if (const fs::space_info info = fs::space(probe, ec); !ec) {
+        ImGui::TextDisabled("%.1f GB free on that disk",
+                            static_cast<double>(info.available) / (1024.0 * 1024.0 * 1024.0));
+    }
+    if (ImGui::Button("Choose...")) {
+        request_folder(target);
+    }
+    if (!value.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Use default")) {
+            set_folder(target, {});
+        }
+    }
+    ImGui::PopID();
+    ImGui::Spacing();
 }
 
 bool SettingsWindow::draw_path_list(const char* id, std::vector<std::string>& paths,
@@ -238,7 +264,7 @@ void SettingsWindow::draw() {
     }
 
     static constexpr std::array<const char*, static_cast<int>(Section::Count)> kNames{
-        "Audio", "MIDI", "Plugins", "MCP / AI", "Interface", "Library"};
+        "Audio", "MIDI", "Plugins", "MCP", "Interface", "Library"};
     ImGui::BeginChild("##settings_nav", ImVec2(fs * 9.0F, 0.0F), ImGuiChildFlags_Borders);
     for (int i = 0; i < static_cast<int>(Section::Count); ++i) {
         if (ImGui::Selectable(kNames[static_cast<std::size_t>(i)],
@@ -281,11 +307,11 @@ void SettingsWindow::refresh_ports() {
     midi_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::MidiSource);
     alsa_play_.clear();
     for (const auto& d : audio::AlsaBackend::list_pcm_devices(false)) {
-        alsa_play_.emplace_back(d.name, d.description);
+        alsa_play_.push_back(audio::describe_alsa_pcm(d.name, d.description));
     }
     alsa_cap_.clear();
     for (const auto& d : audio::AlsaBackend::list_pcm_devices(true)) {
-        alsa_cap_.emplace_back(d.name, d.description);
+        alsa_cap_.push_back(audio::describe_alsa_pcm(d.name, d.description));
     }
     ports_loaded_ = true;
 }
@@ -340,25 +366,51 @@ void SettingsWindow::draw_audio() {
             audio_edit_.backend = kKeys[static_cast<std::size_t>(cur)];
         }
         if (audio_edit_.backend != "jack") {
-            const auto alsa_combo = [](const char* lbl, std::string& val, bool allow_none,
-                                       const std::vector<std::pair<std::string, std::string>>& list) {
+            const bool show_adv = alsa_show_advanced_;
+            const auto alsa_combo = [show_adv](const char* lbl, std::string& val, bool allow_none,
+                                               const std::vector<audio::AlsaChoice>& list) {
                 ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
-                const char* prev = val.empty() ? (allow_none ? "None" : "default") : val.c_str();
-                if (ImGui::BeginCombo(lbl, prev)) {
+                std::string prev = val.empty() ? (allow_none ? "None" : "System default") : val;
+                for (const auto& c : list) { // the readable name of the current choice
+                    if (c.name == val) {
+                        prev = c.label;
+                    }
+                }
+                if (ImGui::BeginCombo(lbl, prev.c_str(), ImGuiComboFlags_HeightLarge)) {
                     if (allow_none && ImGui::Selectable("None", val.empty())) {
                         val.clear();
                     }
-                    for (const auto& [name, desc] : list) {
-                        std::string item = desc.empty() ? name : name + "  —  " + desc;
-                        if (ImGui::Selectable(item.c_str(), val == name)) {
-                            val = name;
+                    const auto section = [&](audio::AlsaKind kind, const char* title) {
+                        bool any = false;
+                        for (const auto& c : list) {
+                            if (c.kind != kind) {
+                                continue;
+                            }
+                            if (!any) {
+                                ImGui::SeparatorText(title);
+                                any = true;
+                            }
+                            if (ImGui::Selectable(c.label.c_str(), val == c.name)) {
+                                val = c.name;
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s", c.name.c_str());
+                            }
                         }
+                    };
+                    section(audio::AlsaKind::SystemDefault, "System");
+                    section(audio::AlsaKind::Card, "Sound cards and audio interfaces");
+                    if (show_adv) {
+                        section(audio::AlsaKind::Advanced, "Advanced");
                     }
                     ImGui::EndCombo();
                 }
             };
             alsa_combo("ALSA output", audio_edit_.alsa_playback, false, alsa_play_);
             alsa_combo("ALSA input", audio_edit_.alsa_capture, true, alsa_cap_);
+            ImGui::Checkbox("Show advanced ALSA devices", &alsa_show_advanced_);
+            help_marker("The sound cards are listed once each (\"plughw\" works with any format). Advanced adds "
+                        "the raw ALSA plugins (front, surround, dsnoop, ...), which are rarely what you want.");
             int periods = static_cast<int>(audio_edit_.alsa_periods);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0F);
             if (ImGui::SliderInt("ALSA periods", &periods, 2, 4)) {
@@ -423,9 +475,9 @@ void SettingsWindow::draw_audio() {
     std::string out_l = ports_pair(audio_edit_.output_ports, 0);
     std::string out_r = ports_pair(audio_edit_.output_ports, 1);
     ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
-    bool out_changed = port_combo("Master out L", out_l, playback_ports_);
+    bool out_changed = port_picker_combo("Master out L", out_l, playback_ports_, playback_pick_, PickerDirection::Playback);
     ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
-    out_changed |= port_combo("Master out R", out_r, playback_ports_);
+    out_changed |= port_picker_combo("Master out R", out_r, playback_ports_, playback_pick_, PickerDirection::Playback);
     if (out_changed) {
         set_pair(audio_edit_.output_ports, out_l, out_r);
     }
@@ -442,7 +494,7 @@ void SettingsWindow::draw_audio() {
             char lbl[32];
             std::snprintf(lbl, sizeof(lbl), "Input %zu", i + 1);
             ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 8.0F);
-            in_changed |= port_combo(lbl, ins[i], capture_ports_);
+            in_changed |= port_picker_combo(lbl, ins[i], capture_ports_, capture_pick_, PickerDirection::Capture);
         }
         if (in_changed) {
             audio_edit_.input_ports.clear();
@@ -1047,12 +1099,20 @@ void SettingsWindow::draw_interface() {
 
 void SettingsWindow::draw_library() {
     auto& s = host_.settings;
-    ImGui::SeparatorText("Browser sample folders");
-    ImGui::TextDisabled("Empty = defaults (assets, ~/Music, current folder).");
+    ImGui::SeparatorText("Sample libraries");
+    ImGui::TextDisabled("Folders whose audio files are listed in the Browser; add as many as you like.");
+    ImGui::TextDisabled("With none added, the Browser shows the demo assets, ~/Music and the current folder.");
     if (draw_path_list("browser_dirs", s.browser_dirs, FolderTarget::BrowserDir,
-                       "Add folder...##browser")) {
+                       "Add library folder...##browser")) {
         host_.library_changed();
     }
+    ImGui::SeparatorText("Save new samples to");
+    const std::filesystem::path save_default = core::default_sample_dir();
+    const std::string save_default_text = save_default.string();
+    draw_folder_row("Sample save folder", s.sample_save_dir, save_default, save_default_text.c_str(),
+                    FolderTarget::SampleSave);
+    ImGui::TextDisabled("Used by \"Save as sample\".");
+    ImGui::TextDisabled("Always listed in the Browser. A saved project still embeds its own copy.");
     ImGui::SeparatorText("FL Studio import sample folders");
     ImGui::TextDisabled("Searched (recursively, by file name) when importing .flp projects.");
     (void)draw_path_list("flp_dirs", s.flp_sample_dirs, FolderTarget::FlpSampleDir,

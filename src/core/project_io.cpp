@@ -1,6 +1,11 @@
+#include "core/atomic_file.hpp"
 #include "core/project_io.hpp"
 
 #include "core/audio_stretch.hpp"
+#include "core/pitch_edit.hpp"
+#include "core/sample_processing.hpp"
+#include "core/sampler_zones.hpp"
+#include "core/zone_json.hpp"
 #include "core/zip_archive.hpp"
 
 #include "baccan/version.hpp"
@@ -14,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
+#include <set>
 #include <sstream>
 
 namespace baccan::core {
@@ -114,6 +121,86 @@ StripModel strip_from_json(const json& j) {
     return s;
 }
 
+json sound_to_json(const SoundReference& s) {
+    json presets = json::array();
+    for (const InstrumentPreset& p : s.presets) {
+        json params = json::array();
+        for (const auto& [id, value] : p.params) {
+            params.push_back(json{{"id", id}, {"value", value}});
+        }
+        presets.push_back(json{{"name", p.name}, {"params", std::move(params)}});
+    }
+    return json{{"origin", s.origin},
+                {"pack_id", s.pack_id},
+                {"pack_name", s.pack_name},
+                {"pack_version", s.pack_version},
+                {"instrument_id", s.instrument_id},
+                {"instrument_name", s.instrument_name},
+                {"category", s.category},
+                {"path", s.path},
+                {"authors", s.authors},
+                {"source", s.source},
+                {"source_version", s.source_version},
+                {"licence", s.licence},
+                {"requests", s.requests},
+                {"notes", s.notes},
+                {"presets", std::move(presets)}};
+}
+
+SoundReference sound_from_json(const json& j) {
+    SoundReference s;
+    const auto text = [](const json& holder, const char* key) {
+        const auto it = holder.find(key);
+        return it != holder.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    };
+    const auto list = [&j](const char* key) {
+        std::vector<std::string> out;
+        if (const auto it = j.find(key); it != j.end() && it->is_array()) {
+            for (const json& v : *it) {
+                if (v.is_string()) {
+                    out.push_back(v.get<std::string>());
+                }
+            }
+        }
+        return out;
+    };
+    s.origin = text(j, "origin");
+    s.pack_id = text(j, "pack_id");
+    s.pack_name = text(j, "pack_name");
+    s.pack_version = text(j, "pack_version");
+    s.instrument_id = text(j, "instrument_id");
+    s.instrument_name = text(j, "instrument_name");
+    s.category = text(j, "category");
+    s.path = text(j, "path");
+    s.authors = list("authors");
+    s.source = text(j, "source");
+    s.source_version = text(j, "source_version");
+    s.licence = text(j, "licence");
+    s.requests = list("requests");
+    s.notes = list("notes");
+    if (const auto presets = j.find("presets"); presets != j.end() && presets->is_array()) {
+        for (const json& p : *presets) {
+            if (!p.is_object()) {
+                continue;
+            }
+            InstrumentPreset preset;
+            preset.name = text(p, "name");
+            if (const auto params = p.find("params"); params != p.end() && params->is_array()) {
+                for (const json& v : *params) {
+                    if (v.is_object() && v.contains("id") && v["id"].is_number_unsigned() && v.contains("value") &&
+                        v["value"].is_number()) {
+                        preset.params.emplace_back(v["id"].get<std::uint32_t>(),
+                                                   static_cast<float>(std::clamp(v["value"].get<double>(), 0.0, 1.0)));
+                    }
+                }
+            }
+            s.presets.push_back(std::move(preset));
+        }
+    }
+    sanitize_sound(s);
+    return s;
+}
+
 json device_to_json(const DeviceInstanceModel& dev) {
     json params_arr = json::array();
     for (const auto& [pid, val] : dev.params) {
@@ -130,10 +217,51 @@ json device_to_json(const DeviceInstanceModel& dev) {
     if (dev.sidechain_track_id != 0) {
         out["sidechain"] = dev.sidechain_track_id;
     }
+    if (!dev.slots().empty()) {
+        json samples = json::array();
+        for (const SampleSlotModel& s : dev.slots()) {
+            // The container embeds the original audio; the mapper is the clips' one.
+            ClipModel source;
+            source.name = std::filesystem::path(s.name).stem().string();
+            source.audio_path = s.audio_path;
+            source.audio_buffer = s.source;
+            json entry{{"slot", s.slot},
+                       {"name", s.name},
+                       {"audio_path", g_audio_mapper != nullptr && *g_audio_mapper
+                                          ? (*g_audio_mapper)(source)
+                                          : s.audio_path}};
+            if (s.processing.remove_dc) {
+                entry["remove_dc"] = true;
+            }
+            if (s.processing.trim_silence) {
+                entry["trim_silence"] = true;
+            }
+            if (s.processing.normalize) {
+                entry["normalize"] = true;
+            }
+            if (s.processing.fade) {
+                entry["fade"] = true;
+            }
+            if (plays_sample_zones(dev)) {
+                entry["zone"] = zone_to_json(s.zone);
+            }
+            if (!s.credit.empty()) {
+                entry["credit"] = json{{"author", s.credit.author},
+                                       {"source", s.credit.source},
+                                       {"licence", s.credit.licence}};
+            }
+            samples.push_back(std::move(entry));
+        }
+        out["samples"] = std::move(samples);
+    }
+    if (dev.sound.has_value()) {
+        out["sound"] = sound_to_json(*dev.sound);
+    }
     return out;
 }
 
-std::optional<DeviceInstanceModel> device_from_json(const json& j) {
+std::optional<DeviceInstanceModel> device_from_json(const json& j,
+                                                    const std::filesystem::path& base_dir) {
     if (!j.is_object() || !j.contains("plugin_id") || !j["plugin_id"].is_string()) {
         return std::nullopt;
     }
@@ -142,6 +270,82 @@ std::optional<DeviceInstanceModel> device_from_json(const json& j) {
     dev.plugin_id = j["plugin_id"].get<std::string>();
     dev.state_b64 = j.value("state_b64", std::string{});
     dev.sidechain_track_id = j.value("sidechain", 0U);
+    const std::uint32_t capacity = sample_slot_capacity(dev);
+    std::size_t left_out = 0; ///< zones loaded without audio (AUDIT_2 M7)
+    if (capacity > 0 && j.contains("samples") && j["samples"].is_array()) {
+        SampleCache cache; // sampler zones that share a file share its audio
+        std::vector<bool> seen(capacity, false);
+        // A player or sampler holds no more audio from a project than from a pack (AUDIT_2 M7):
+        // zones past kMaxInstrumentAudioBytes keep their reference but no audio.
+        std::set<const AudioClipBuffer*> counted;
+        std::size_t audio_bytes = 0;
+        for (const auto& sj : j["samples"]) {
+            if (!sj.is_object() || !sj.contains("slot") || !sj["slot"].is_number_unsigned() ||
+                !sj.contains("audio_path") || !sj["audio_path"].is_string()) {
+                continue;
+            }
+            SampleSlotModel s;
+            s.slot = sj["slot"].get<std::uint32_t>();
+            if (s.slot >= capacity || seen[s.slot]) {
+                continue;
+            }
+            seen[s.slot] = true;
+            s.audio_path = sj["audio_path"].get<std::string>();
+            s.name = sj.value("name", std::filesystem::path(s.audio_path).filename().string());
+            s.processing.remove_dc = sj.value("remove_dc", false);
+            s.processing.trim_silence = sj.value("trim_silence", false);
+            s.processing.normalize = sj.value("normalize", false);
+            s.processing.fade = sj.value("fade", false);
+            if (const auto credit = sj.find("credit"); credit != sj.end() && credit->is_object()) {
+                const auto text = [&credit](const char* key) {
+                    const auto it = credit->find(key);
+                    return it != credit->end() && it->is_string() ? it->get<std::string>() : std::string{};
+                };
+                s.credit = {text("author"), text("source"), text("licence")};
+                sanitize_credit(s.credit);
+            }
+            // A missing file keeps the entry (and so the reference); the pad plays its synth voice,
+            // a sampler zone stays silent.
+            if (plays_sample_zones(dev)) {
+                s.processing = {};
+                if (const auto zone = sj.find("zone"); zone != sj.end()) {
+                    s.zone = zone_from_json(*zone);
+                }
+                if (audio_bytes <= instrument_audio_budget()) {
+                    (void)cache.load(s, base_dir);
+                    for (const AudioClipBuffer* b : {s.source.get(), s.buffer.get()}) {
+                        if (b != nullptr && counted.insert(b).second) {
+                            audio_bytes += b->frame_count() * 2U * sizeof(float);
+                        }
+                    }
+                } else {
+                    ++left_out;
+                }
+                sanitize_zone(s.zone, s.buffer != nullptr ? s.buffer->frame_count() : 0);
+            } else {
+                (void)load_sample_slot_audio(s, base_dir);
+            }
+            dev.samples.push_back(std::move(s));
+        }
+        std::ranges::sort(dev.samples, {}, &SampleSlotModel::slot);
+        if (is_player(dev)) {
+            dev.bank = std::make_shared<const std::vector<SampleSlotModel>>(std::move(dev.samples));
+            dev.samples.clear();
+        }
+    }
+    if (const auto sound = j.find("sound"); is_player(dev) && sound != j.end() && sound->is_object()) {
+        dev.sound = sound_from_json(*sound);
+    }
+    if (left_out > 0) {
+        if (!dev.sound.has_value() && is_player(dev)) {
+            dev.sound = SoundReference{};
+        }
+        if (dev.sound.has_value()) {
+            dev.sound->notes.push_back("Left out when the project opened: " + std::to_string(left_out) +
+                                       " zones beyond the 4 GiB of audio an instrument may hold");
+            sanitize_sound(*dev.sound);
+        }
+    }
     if (j.contains("params") && j["params"].is_array()) {
         for (const auto& p : j["params"]) {
             if (p.is_object() && p.contains("id") && p.contains("value")) {
@@ -205,7 +409,10 @@ json track_to_json(const TrackModel& trk) {
                     for (const ControllerPoint& pt : lane.points) {
                         pts.push_back({{"id", pt.point_id}, {"beat", pt.beat}, {"value", pt.value}});
                     }
-                    json lj{{"kind", lane.kind == ControllerKind::PitchBend ? "pitch_bend" : "cc"}, {"points", std::move(pts)}};
+                    const char* kind_name = lane.kind == ControllerKind::PitchBend        ? "pitch_bend"
+                                            : lane.kind == ControllerKind::ChannelPressure ? "channel_pressure"
+                                                                                            : "cc";
+                    json lj{{"kind", kind_name}, {"points", std::move(pts)}};
                     if (lane.kind == ControllerKind::CC) {
                         lj["number"] = lane.number;
                     }
@@ -221,7 +428,22 @@ json track_to_json(const TrackModel& trk) {
             }
             if (clp.playback_rate != 1.0) {
                 cj["playback_rate"] = clp.playback_rate;
+            }
+            if (clp.playback_rate != 1.0 || !clp.preserve_pitch || clp.follow_tempo) {
                 cj["preserve_pitch"] = clp.preserve_pitch;
+            }
+            if (clp.follow_tempo) { // D-022
+                cj["follow_tempo"] = true;
+            }
+            if (clp.source_tempo.known()) {
+                cj["source_bpm"] = clp.source_tempo.bpm;
+                if (!clp.source_tempo.points.empty()) {
+                    json pts = json::array();
+                    for (const TempoPoint& pt : clp.source_tempo.points) {
+                        pts.push_back({{"beat", pt.beat}, {"bpm", pt.bpm}, {"ramp", pt.ramp}});
+                    }
+                    cj["source_tempo"] = std::move(pts);
+                }
             }
             if (clp.gain_db != 0.0F) {
                 cj["gain_db"] = clp.gain_db;
@@ -232,6 +454,12 @@ json track_to_json(const TrackModel& trk) {
             if (clp.fade_out_beats > 0.0) {
                 cj["fade_out_beats"] = clp.fade_out_beats;
             }
+        }
+        if (clp.muted) {
+            cj["muted"] = true;
+        }
+        if (clp.kind == ClipKind::Audio && clp.pitch_edit != nullptr) { // Baccan Tune: only when edited
+            cj["pitch_edit"] = pitch_edit_to_json(*clp.pitch_edit);
         }
         clips_arr.push_back(std::move(cj));
     }
@@ -303,6 +531,33 @@ json track_to_json(const TrackModel& trk) {
     return out;
 }
 
+/// D-022: the source tempo of an audio clip and whether it follows the project. Wrong types are read
+/// as absent: a hand-edited file must never stop the project loading.
+void read_source_tempo(const json& cj, ClipModel& clip) {
+    const auto number = [](const json& j, const char* key) {
+        const auto it = j.find(key);
+        return it != j.end() && it->is_number() ? it->get<double>() : 0.0;
+    };
+    const double bpm = number(cj, "source_bpm");
+    if (bpm > 0.0) {
+        clip.source_tempo.bpm = std::clamp(bpm, kMinTempoBpm, kMaxTempoBpm);
+        if (const auto it = cj.find("source_tempo"); it != cj.end() && it->is_array()) {
+            for (const json& pj : *it) {
+                if (!pj.is_object() || !(number(pj, "beat") > 0.0) || !(number(pj, "bpm") > 0.0)) {
+                    continue;
+                }
+                const auto ramp = pj.find("ramp");
+                clip.source_tempo.points.push_back(
+                    {number(pj, "beat"), std::clamp(number(pj, "bpm"), kMinTempoBpm, kMaxTempoBpm),
+                     ramp != pj.end() && ramp->is_boolean() && ramp->get<bool>()});
+            }
+            std::ranges::stable_sort(clip.source_tempo.points, {}, &TempoPoint::beat);
+        }
+    }
+    const auto follow = cj.find("follow_tempo");
+    clip.follow_tempo = follow != cj.end() && follow->is_boolean() && follow->get<bool>() && clip.source_tempo.known();
+}
+
 TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir) {
     TrackModel trk;
     trk.track_id = j.value("id", 1U);
@@ -321,14 +576,14 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
         trk.strip = strip_from_json(j["strip"]);
     }
     if (j.contains("instrument")) {
-        trk.instrument = device_from_json(j["instrument"]);
+        trk.instrument = device_from_json(j["instrument"], base_dir);
     }
     if (j.contains("inserts") && j["inserts"].is_array()) {
         std::size_t fallback_slot = 0;
         for (const auto& ins_j : j["inserts"]) {
             const std::size_t slot = ins_j.value("slot_index", fallback_slot);
             if (slot < TrackModel::kMaxInserts) {
-                trk.inserts[slot] = device_from_json(ins_j);
+                trk.inserts[slot] = device_from_json(ins_j, base_dir);
             }
             ++fallback_slot;
         }
@@ -379,9 +634,11 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                             continue;
                         }
                         ControllerLane lane;
-                        lane.kind = lj.value("kind", std::string{"cc"}) == "pitch_bend" ? ControllerKind::PitchBend
-                                                                                        : ControllerKind::CC;
-                        lane.number = lane.kind == ControllerKind::PitchBend
+                        const std::string kind_name = lj.value("kind", std::string{"cc"});
+                        lane.kind = kind_name == "pitch_bend"         ? ControllerKind::PitchBend
+                                    : kind_name == "channel_pressure" ? ControllerKind::ChannelPressure
+                                                                      : ControllerKind::CC;
+                        lane.number = lane.kind != ControllerKind::CC
                                           ? std::uint8_t{0}
                                           : static_cast<std::uint8_t>(std::clamp(lj.value("number", 1), 0, 127));
                         if (lj.contains("points") && lj["points"].is_array()) {
@@ -401,6 +658,7 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                 clp.source_offset_beats = std::max(0.0, cj.value("source_offset_beats", 0.0));
                 clp.playback_rate = cj.value("playback_rate", 1.0);
                 clp.preserve_pitch = cj.value("preserve_pitch", true);
+                read_source_tempo(cj, clp);
                 clp.gain_db = std::clamp(cj.value("gain_db", 0.0F), -60.0F, 24.0F);
                 clp.fade_in_beats = std::max(0.0, cj.value("fade_in_beats", 0.0));
                 clp.fade_out_beats = std::max(0.0, cj.value("fade_out_beats", 0.0));
@@ -411,6 +669,12 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                     }
                     prepare_clip_audio(clp, load_audio_file(wav_p));
                 }
+                if (const auto it = cj.find("pitch_edit"); it != cj.end()) {
+                    clp.pitch_edit = pitch_edit_from_json(*it);
+                }
+            }
+            if (const auto it = cj.find("muted"); it != cj.end() && it->is_boolean()) {
+                clp.muted = it->get<bool>();
             }
             dest.push_back(std::move(clp));
         }
@@ -542,12 +806,15 @@ std::string project_to_json_string(const ProjectModel& project, const AudioPathM
     if (!signature_points.empty()) {
         root["transport"]["signature_points"] = std::move(signature_points);
     }
-    return root.dump(2) + "\n";
+    // `replace`: a name that is not valid UTF-8 must never make saving (or autosave) fail.
+    return root.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
 }
 
-std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
-                                                     const std::filesystem::path& base_dir,
-                                                     std::string* error_out) {
+namespace {
+
+std::optional<ProjectModel> parse_project(std::string_view json_text,
+                                          const std::filesystem::path& base_dir,
+                                          std::string* error_out) {
     const json root = json::parse(json_text, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
         if (error_out != nullptr) {
@@ -679,7 +946,7 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
             for (const auto& ins_j : mj["inserts"]) {
                 const std::size_t slot = ins_j.value("slot_index", fallback_slot);
                 if (slot < MasterModel::kMaxInserts) {
-                    proj.master.inserts[slot] = device_from_json(ins_j);
+                    proj.master.inserts[slot] = device_from_json(ins_j, base_dir);
                 }
                 ++fallback_slot;
             }
@@ -754,45 +1021,30 @@ std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
     return proj;
 }
 
+} // namespace
+
+std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
+                                                     const std::filesystem::path& base_dir,
+                                                     std::string* error_out) {
+    // A damaged or hostile file (a number where text is expected, a size that cannot be allocated)
+    // is an error to report, not a reason to end the program.
+    try {
+        return parse_project(json_text, base_dir, error_out);
+    } catch (const std::exception& e) {
+        if (error_out != nullptr) {
+            *error_out = std::string("Invalid project file: ") + e.what();
+        }
+        return std::nullopt;
+    }
+}
+
 bool save_project_text_file(const ProjectModel& project, const std::filesystem::path& file_path,
                             std::string* error_out) {
     if (file_path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(file_path.parent_path(), ec);
     }
-    // Atomic: a crash while saving never leaves a truncated project behind.
-    std::filesystem::path tmp = file_path;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (error_out != nullptr) {
-                *error_out = "Cannot open file for writing: " + file_path.string();
-            }
-            return false;
-        }
-        const std::string text = project_to_json_string(project);
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        out.flush();
-        if (!out) {
-            if (error_out != nullptr) {
-                *error_out = "Write error (disk full?): " + file_path.string();
-            }
-            std::error_code rm;
-            std::filesystem::remove(tmp, rm);
-            return false;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, file_path, ec);
-    if (ec) {
-        if (error_out != nullptr) {
-            *error_out = "Cannot replace " + file_path.string() + ": " + ec.message();
-        }
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    return write_file_atomically(file_path, project_to_json_string(project), error_out);
 }
 
 bool save_project_file(const ProjectModel& project, const std::filesystem::path& file_path,

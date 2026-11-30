@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Native Access (Wine)
+Comment=Native Instruments Native Access running in its own Wine prefix
+# Install: replace @LAUNCHER@ with the absolute path of native-access-wine, copy to
+# ~/.local/share/applications/ and run:
+#   xdg-mime default native-access-wine.desktop x-scheme-handler/native-access
+Exec=@LAUNCHER@ %u
+Terminal=false
+Categories=AudioVideo;Audio;
+MimeType=x-scheme-handler/native-access;

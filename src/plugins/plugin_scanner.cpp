@@ -3,6 +3,7 @@
 #include "audio/devices/basic_synth.hpp"
 #include "audio/devices/builtin_delay.hpp"
 #include "audio/devices/builtin_reverb.hpp"
+#include "core/project_model.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/vst3_abi.hpp"
 #include "plugins/vst3_host.hpp"
@@ -547,13 +548,20 @@ void PluginScanner::populate_builtins_locked() {
     add_builtin("builtin.basic_synth", "Baccan Multi-Wave Synth", true, false);
     add_builtin("baccan.synth", "Baccan Multi-Wave Synth", true, false);
     add_builtin("baccan.drums", "Baccan Drum Machine", true, false);
+    add_builtin("baccan.sampler", "Baccan Sampler", true, false);
+    add_builtin("baccan.player", core::kPlayerName, true, false);
     add_builtin("builtin.delay", "Baccan Delay Pro", false, true);
     add_builtin("baccan.delay", "Baccan Delay Pro", false, true);
     add_builtin("builtin.reverb", "Baccan Reverb Pro", false, true);
     add_builtin("baccan.reverb", "Baccan Reverb Pro", false, true);
     add_builtin("baccan.chorus", "Baccan Stereo Chorus", false, true);
-    add_builtin("baccan.eq3", "Baccan 3-Band EQ & Drive", false, true);
+    add_builtin("baccan.eq3", "Baccan Equalizer", false, true);
+    add_builtin("baccan.voice", "Baccan Voice", false, true);
     add_builtin("baccan.compressor", "Baccan Bus Compressor", false, true);
+    add_builtin("baccan.spectrum", "Baccan Spectrum", false, true);
+    add_builtin("baccan.scope", "Baccan Scope", false, true);
+    add_builtin("baccan.vectorscope", "Baccan Vectorscope", false, true);
+    add_builtin("baccan.meter", "Baccan Meter", false, true);
 }
 
 std::vector<PluginDescriptor> PluginScanner::scan_binary_out_of_process(
@@ -704,17 +712,17 @@ std::size_t PluginScanner::scan_directories(
         auto scanned = out_of_process ? scan_binary_out_of_process(candidate)
                                       : scan_single_binary_in_process(candidate);
         const std::scoped_lock lock(mutex_);
+        // A binary's new scan result replaces everything previously known about that binary.
+        // Matching by id is not enough: a failed scan is stored under the file path as its id, so a
+        // later successful scan (real plugin id) would otherwise leave the stale "Crashed" entry
+        // next to the good one (seen with Kontakt 8 via yabridge after a 45 s cold-start timeout).
+        const std::string candidate_str = candidate.string();
+        std::erase_if(descriptors_, [&candidate_str](const PluginDescriptor& existing) {
+            return existing.format != PluginFormat::Builtin &&
+                   existing.binary_path == candidate_str;
+        });
         for (auto& desc : scanned) {
-            auto it = std::ranges::find_if(descriptors_,
-                                           [&desc](const PluginDescriptor& existing) {
-                                               return existing.id == desc.id &&
-                                                      existing.binary_path == desc.binary_path;
-                                           });
-            if (it != descriptors_.end()) {
-                *it = std::move(desc);
-            } else {
-                descriptors_.push_back(std::move(desc));
-            }
+            descriptors_.push_back(std::move(desc));
             ++added_or_updated;
         }
     }
@@ -770,6 +778,34 @@ bool PluginScanner::load_cache(const std::filesystem::path& cache_path) {
 std::vector<PluginDescriptor> PluginScanner::descriptors() const {
     const std::scoped_lock lock(mutex_);
     return descriptors_;
+}
+
+void PluginScanner::add_descriptor(PluginDescriptor descriptor) {
+    const std::scoped_lock lock(mutex_);
+    descriptors_.push_back(std::move(descriptor));
+}
+
+std::vector<PluginDescriptor> PluginScanner::listed_descriptors() const {
+    const std::scoped_lock lock(mutex_);
+    static constexpr std::array<std::string_view, 3> kLegacyAliases{"builtin.basic_synth", "builtin.delay",
+                                                                    "builtin.reverb"};
+    std::vector<PluginDescriptor> out;
+    for (const PluginDescriptor& d : descriptors_) {
+        if (d.format == PluginFormat::Builtin &&
+            std::ranges::find(kLegacyAliases, std::string_view(d.id)) != kLegacyAliases.end()) {
+            continue;
+        }
+        if (d.format != PluginFormat::Builtin && d.vendor == "Baccan Audio") {
+            const bool has_builtin_twin = std::ranges::any_of(descriptors_, [&d](const PluginDescriptor& b) {
+                return b.format == PluginFormat::Builtin && b.name == d.name;
+            });
+            if (has_builtin_twin) {
+                continue;
+            }
+        }
+        out.push_back(d);
+    }
+    return out;
 }
 
 std::optional<PluginDescriptor> PluginScanner::find_descriptor(std::string_view plugin_id) const {

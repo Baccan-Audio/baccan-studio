@@ -1,6 +1,7 @@
 #include "core/asset_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -62,7 +63,13 @@ fs::path project_work_dir(const fs::path& project_file) {
     return cache_root() / "work" / (project_file.empty() ? std::string("untitled") : hex(h));
 }
 
-fs::path extract_asset(ZipReader& zip, const ZipReader::Entry& entry) {
+namespace {
+std::atomic<std::uint64_t> disk_reserve{kAssetDiskReserveBytes};
+} // namespace
+
+void set_asset_disk_reserve_for_tests(std::uint64_t bytes) noexcept { disk_reserve.store(bytes); }
+
+fs::path extract_asset(ZipReader& zip, const ZipReader::Entry& entry, std::string* error) {
     // Entry names look like "audio/003-kick.wav": keep the part after the first '-' as file name.
     std::string base = fs::path(entry.name).filename().string();
     const std::size_t dash = base.find('-');
@@ -76,6 +83,15 @@ fs::path extract_asset(ZipReader& zip, const ZipReader::Entry& entry) {
         fs::last_write_time(dest, fs::file_time_type::clock::now(), ec);
         return dest;
     }
+    fs::create_directories(asset_cache_dir(), ec);
+    const fs::space_info space = fs::space(asset_cache_dir(), ec);
+    if (!ec && space.available < static_cast<std::uintmax_t>(entry.size) + disk_reserve.load()) {
+        if (error != nullptr) {
+            *error = "Not enough free disk space for the project's audio (" + std::to_string(entry.size >> 20U) +
+                     " MB more needed, and 1 GB is always left free)";
+        }
+        return {};
+    }
     if (!zip.extract(entry, dest)) {
         return {};
     }
@@ -85,7 +101,7 @@ fs::path extract_asset(ZipReader& zip, const ZipReader::Entry& entry) {
 std::size_t collect_cache_garbage(std::chrono::hours max_age) {
     std::size_t removed = 0;
     const auto cutoff = fs::file_time_type::clock::now() - max_age;
-    for (const char* sub : {"assets", "work"}) {
+    for (const char* sub : {"assets", "work", "tune"}) {
         const fs::path dir = cache_root() / sub;
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) {

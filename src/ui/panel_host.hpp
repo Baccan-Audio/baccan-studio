@@ -31,6 +31,12 @@ public:
     /// False on video drivers without ImGui platform viewports (native Wayland).
     [[nodiscard]] static bool supports_os_windows();
     void set_detached(const std::string& panel_id, bool detached);
+    /// Makes a panel visible and brings it to the front. A panel that has no place yet is docked as
+    /// a tab next to `beside_id` (when that one is docked).
+    void show(const std::string& panel_id, const std::string& beside_id = {});
+    /// Closes a panel (as its close button does).
+    void hide(const std::string& panel_id);
+    [[nodiscard]] bool is_visible(const std::string& panel_id) const;
     [[nodiscard]] bool is_detached(const std::string& panel_id) const;
 
     /// Restores visibility/detach defaults (called by "Reset layout").
@@ -49,6 +55,8 @@ private:
         core::PanelState* state = nullptr; // points into AppSettings::panels (std::map: stable)
         bool pending_detach = false;
         bool pending_attach = false;
+        int focus_frames = 0;   ///< bring to the front on the next frame(s)
+        std::string dock_beside; ///< first-use dock target (panel id)
         int sync_grace_frames = 0; // frames to wait before syncing state from ImGui
     };
 

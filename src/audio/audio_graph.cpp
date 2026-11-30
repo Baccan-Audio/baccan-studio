@@ -1,5 +1,8 @@
 #include "audio/audio_graph.hpp"
 
+#include "audio/device_presets.hpp"
+
+#include "audio/tune_render.hpp"
 #include "core/audio_stretch.hpp"
 #include "core/base64.hpp"
 #include "plugins/clap_host.hpp"
@@ -9,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <string_view>
 
 namespace baccan::audio {
@@ -41,21 +45,82 @@ std::unique_ptr<AudioDevice> create_device_from_model(
     return create_builtin_device(model.plugin_id, is_on_aux);
 }
 
-void restore_device_state_and_params(
-    AudioDevice*                     dev,
-    const core::DeviceInstanceModel& model,
-    bool                             newly_created) {
-    if (dev == nullptr) {
+/// RT (D-022): one frame of a followed clip at source second `source_s`: out of `rendering`, or
+/// (null) out of the source itself with its pitch edit. Silence outside the audio.
+void read_followed_rt(const ScheduledAudioClip& clip, const StretchedAudio* rendering, double source_s,
+                      std::uint32_t offset, std::size_t& warp_hint, std::array<std::size_t, 4>& cursor, float& left,
+                      float& right) noexcept {
+    left = 0.0F;
+    right = 0.0F;
+    const core::AudioClipBuffer& audio = rendering != nullptr ? *rendering->buffer : *clip.buffer;
+    const double second = rendering != nullptr ? rendering->warp.output_at_source(source_s, warp_hint) : source_s;
+    const double pos = second * static_cast<double>(audio.sample_rate);
+    const std::size_t total = audio.frame_count();
+    if (!(pos > -1e-3) || total == 0) { // (the first frame may land a rounding error before 0)
         return;
     }
-    if (newly_created && !model.state_b64.empty() && dev->has_state_stream()) {
-        const auto decoded = core::base64_decode(model.state_b64);
-        if (!decoded.empty()) {
-            (void)dev->load_state_from_buffer(decoded.data(), decoded.size());
-        }
+    const auto idx0 = static_cast<std::size_t>(std::max(0.0, pos));
+    if (idx0 >= total) {
+        return;
     }
-    for (const auto& [pid, val] : model.params) {
-        dev->set_param_normalized(pid, val);
+    const std::size_t idx1 = std::min(idx0 + 1, total - 1);
+    const auto frac = static_cast<float>(std::max(0.0, pos) - static_cast<double>(idx0));
+    float l1 = 0.0F;
+    float r1 = 0.0F;
+    if (rendering == nullptr && clip.tune != nullptr) {
+        clip.tune->read_rt(idx0, offset, cursor[0], cursor[1], left, right);
+        clip.tune->read_rt(idx1, offset, cursor[2], cursor[3], l1, r1);
+    } else {
+        left = audio.samples_l[idx0];
+        right = audio.samples_r[idx0];
+        l1 = audio.samples_l[idx1];
+        r1 = audio.samples_r[idx1];
+    }
+    left += frac * (l1 - left);
+    right += frac * (r1 - right);
+}
+
+/// RT (D-022): mixes the frames of this segment that a clip following the tempo covers.
+void mix_followed_clip_rt(const ScheduledAudioClip& clip, ChannelStrip& strip, const core::TempoMap& map, double sec0,
+                          double sample_rate, std::uint32_t frame_offset, std::uint32_t frames) noexcept {
+    const double clip_end = clip.start_beat + clip.length_beats;
+    const double t0 = map.seconds_at(clip.start_beat);
+    const double t1 = map.seconds_at(clip_end);
+    const bool has_fades = clip.fade_in_beats > 0.0 || clip.fade_out_beats > 0.0;
+    std::size_t source_hint = 0;
+    std::size_t fade_hint = 0;
+    std::array<std::size_t, 2> warp_hint{}; // of the current and the previous rendering
+    std::array<std::size_t, 4> cursor{};
+    for (std::uint32_t f = 0; f < frames; ++f) {
+        const double t = sec0 + static_cast<double>(f) / sample_rate;
+        if (t < t0 || t >= t1) {
+            continue;
+        }
+        const double source_s = clip.follow->source_at_timeline(t, source_hint);
+        const StretchSlot* const slot = clip.stretch.get();
+        float l = 0.0F;
+        float r = 0.0F;
+        read_followed_rt(clip, slot != nullptr ? slot->current_rt() : nullptr, source_s, frame_offset + f,
+                         warp_hint[0], cursor, l, r);
+        if (const float w = slot != nullptr ? slot->weight_rt(frame_offset + f) : 1.0F; w < 1.0F) {
+            float old_l = 0.0F;
+            float old_r = 0.0F;
+            read_followed_rt(clip, slot->previous_rt(), source_s, frame_offset + f, warp_hint[1], cursor, old_l,
+                             old_r);
+            l = old_l + w * (l - old_l);
+            r = old_r + w * (r - old_r);
+        }
+        float env = clip.gain; // clip gain and linear fades, as for every audio clip (M22)
+        if (has_fades) {
+            const double b = map.beat_at_seconds(t, fade_hint);
+            if (clip.fade_in_beats > 0.0 && b < clip.start_beat + clip.fade_in_beats) {
+                env *= static_cast<float>((b - clip.start_beat) / clip.fade_in_beats);
+            }
+            if (clip.fade_out_beats > 0.0 && b > clip_end - clip.fade_out_beats) {
+                env *= static_cast<float>((clip_end - b) / clip.fade_out_beats);
+            }
+        }
+        strip.add_input_sample(frame_offset + f, l * env, r * env);
     }
 }
 
@@ -66,12 +131,10 @@ void capture_single_device_state(
         return;
     }
     if (dev->has_state_stream()) {
-        // Plugin states can exceed 64 KB (sample-based synths such as reFX Nexus): use a large heap
-        // buffer; this runs on the UI thread when saving, never on the RT thread.
-        static thread_local std::vector<std::uint8_t> buf(16U << 20); // zero-filled once per thread
-        const std::size_t n = dev->save_state_to_buffer(buf.data(), buf.size());
-        if (n > 0) {
-            model.state_b64 = core::base64_encode(buf.data(), n);
+        // Runs on the UI thread when saving, never on the RT thread. A state that cannot be saved
+        // leaves the one the project already has.
+        if (const auto state = save_device_state(*dev); !state.empty()) {
+            model.state_b64 = core::base64_encode(state.data(), state.size());
         }
     }
 }
@@ -262,7 +325,24 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         }
     }
 
+    // A clip muted while it plays takes its note-offs with it: release that track's notes.
+    std::set<std::pair<std::uint32_t, std::uint32_t>> muted;
+    for (const core::TrackModel& tm : project.tracks) {
+        for (const core::ClipModel& clip : tm.clips) {
+            if (clip.muted) {
+                muted.emplace(tm.track_id, clip.clip_id);
+                if (!muted_clips_.contains({tm.track_id, clip.clip_id})) {
+                    staged_releases_.push_back(
+                        {tm.track_id, clip.start_beat, clip.start_beat + clip.length_beats});
+                }
+            }
+        }
+    }
+    muted_clips_ = std::move(muted);
+
     staged_schedules_.clear();
+    std::vector<TuneRenderService::Key> tuned_clips;
+    std::vector<TempoStretchService::Key> stretched_clips;
     for (const core::TrackModel& tm : project.tracks) {
         // M24: a frozen track plays its rendered audio instead of its own clips
         const std::vector<core::ClipModel>& source_clips = tm.frozen ? tm.frozen_clips : tm.clips;
@@ -278,7 +358,7 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         sched.strip = strip;
 
         for (const core::ClipModel& clip : source_clips) {
-            if (clip.length_beats <= 0.0) {
+            if (clip.muted || clip.length_beats <= 0.0) {
                 continue;
             }
             const double clip_start = std::max(0.0, clip.start_beat);
@@ -329,6 +409,11 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                         continue;
                     }
                     const bool bend = lane.kind == core::ControllerKind::PitchBend;
+                    const bool pressure = lane.kind == core::ControllerKind::ChannelPressure;
+                    const NoteEventType lane_event = bend ? NoteEventType::PitchBend
+                                                     : pressure ? NoteEventType::ChannelPressure
+                                                                : NoteEventType::ControlChange;
+                    const std::uint8_t lane_key = (bend || pressure) ? std::uint8_t{0} : lane.number;
                     const double steps_per_unit = bend ? 16383.0 : 127.0;
                     long last_q = -1;
                     const auto emit = [&](double rel_beat, float value) {
@@ -342,8 +427,7 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                         last_q = q;
                         const float v = static_cast<float>(static_cast<double>(q) / steps_per_unit);
                         sched.midi_events.push_back(ScheduledMidiEvent{
-                            clip_start + rel_beat, bend ? NoteEventType::PitchBend : NoteEventType::ControlChange,
-                            bend ? std::uint8_t{0} : lane.number, bend ? v * 2.0F - 1.0F : v});
+                            clip_start + rel_beat, lane_event, lane_key, bend ? v * 2.0F - 1.0F : v});
                     };
                     emit(lane.points.front().beat, lane.points.front().value);
                     for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
@@ -360,8 +444,8 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                     }
                     // what to restore when playback stops or jumps
                     std::optional<float> reset;
-                    if (bend) {
-                        reset = 0.0F; // PitchBend value is in [-1, 1]
+                    if (bend || pressure) {
+                        reset = 0.0F; // PitchBend value is in [-1, 1]; pressure releases to 0
                     } else if (lane.number == 1 || lane.number == 64 || lane.number == 66 || lane.number == 67 ||
                                lane.number == 65) {
                         reset = 0.0F;
@@ -370,25 +454,64 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                     }
                     if (reset.has_value()) {
                         const bool known = std::ranges::any_of(sched.controller_resets, [&](const ScheduledMidiEvent& r) {
-                            return r.type == (bend ? NoteEventType::PitchBend : NoteEventType::ControlChange) &&
-                                   r.key == (bend ? std::uint8_t{0} : lane.number);
+                            return r.type == lane_event && r.key == lane_key;
                         });
                         if (!known) {
-                            sched.controller_resets.push_back(ScheduledMidiEvent{
-                                0.0, bend ? NoteEventType::PitchBend : NoteEventType::ControlChange,
-                                bend ? std::uint8_t{0} : lane.number, *reset});
+                            sched.controller_resets.push_back(ScheduledMidiEvent{0.0, lane_event, lane_key, *reset});
                         }
                     }
                 }
             } else if (clip.kind == core::ClipKind::Audio &&
                        (tm.kind == core::TrackCategory::Audio || tm.frozen) &&
                        clip.audio_buffer != nullptr) {
+                // Baccan Tune: live, the clip plays through a slot the render worker feeds; without
+                // a worker (offline renders) the edit is rendered here, before anything plays.
+                std::shared_ptr<const core::AudioClipBuffer> buffer = clip.audio_buffer;
+                std::shared_ptr<TuneSlot> slot;
+                // D-022: a clip that follows the tempo reads its source along the tempo map and, to
+                // keep its pitch, plays a stretched rendering of it.
+                std::shared_ptr<const core::ClipTimeline> follow;
+                std::shared_ptr<StretchSlot> stretch;
+                bool stretched_offline = false; // the rendering holds the pitch edit too
+                if (core::clip_follows_tempo(clip)) {
+                    const core::TempoMap tempo = project.transport.tempo_map();
+                    follow = std::make_shared<const core::ClipTimeline>(clip, tempo);
+                    if (stretch_ != nullptr) {
+                        stretch = stretch_->bind(tm.track_id, clip, tempo, playhead_hint_);
+                        if (stretch != nullptr) {
+                            stretched_clips.emplace_back(tm.track_id, clip.clip_id);
+                        }
+                    } else if (clip_needs_stretch(clip, tempo)) {
+                        if (auto rendered = render_stretched_audio(clip, tempo)) {
+                            stretch = std::make_shared<StretchSlot>(clip.audio_buffer);
+                            stretch->preset(std::move(rendered));
+                            stretched_offline = true;
+                        } else {
+                            std::fprintf(stderr, "baccan: could not stretch clip '%s' to the tempo\n",
+                                         clip.name.c_str());
+                        }
+                    }
+                }
+                if (tune_ != nullptr) {
+                    slot = tune_->bind(tm.track_id, clip, project.transport.tempo_map(), playhead_hint_);
+                    if (slot != nullptr) {
+                        tuned_clips.emplace_back(tm.track_id, clip.clip_id);
+                    }
+                } else if (!stretched_offline && clip_needs_tune_render(clip)) {
+                    if (auto rendered = render_tuned_audio(clip, project.transport.tempo_map())) {
+                        buffer = std::move(rendered);
+                    } else {
+                        std::fprintf(stderr, "baccan: could not render the pitch edit of clip '%s'\n",
+                                     clip.name.c_str());
+                    }
+                }
                 sched.audio_clips.push_back(
-                    ScheduledAudioClip{clip_start, clip.length_beats, clip.audio_buffer,
+                    ScheduledAudioClip{clip_start, clip.length_beats, std::move(buffer),
                                        std::max(0.0, core::clip_read_params(clip).offset_beats_in_buffer),
                                        core::clip_read_params(clip).read_rate,
                                        std::pow(10.0F, clip.gain_db / 20.0F), clip.fade_in_beats,
-                                       clip.fade_out_beats});
+                                       clip.fade_out_beats, std::move(slot), std::move(follow),
+                                       std::move(stretch)});
             }
         }
 
@@ -446,6 +569,12 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         }
     }
 
+    if (tune_ != nullptr) {
+        tune_->retain(tuned_clips);
+    }
+    if (stretch_ != nullptr) {
+        stretch_->retain(stretched_clips);
+    }
     publish_plan();
 }
 
@@ -923,8 +1052,19 @@ GraphPlan* AudioGraph::compile_plan() {
     }
 
     plan->schedules = staged_schedules_;
+    for (const TrackSchedule& sched : plan->schedules) {
+        for (const ScheduledAudioClip& clip : sched.audio_clips) {
+            if (clip.tune != nullptr) {
+                plan->tune_slots.push_back(clip.tune.get());
+            }
+            if (clip.stretch != nullptr) {
+                plan->stretch_slots.push_back(clip.stretch.get());
+            }
+        }
+    }
     plan->monitors = staged_monitors_;
     plan->automation_lanes = staged_automation_lanes_;
+    plan->releases = std::exchange(staged_releases_, {});
     plan->tempo = staged_tempo_;
     plan->retire_on_activate = std::move(pending_retire_);
     pending_retire_.clear();
@@ -969,21 +1109,33 @@ bool AudioGraph::poll_latency_changes() {
 }
 
 void AudioGraph::publish_plan() {
-    GraphPlan* next = compile_plan();
-    GraphPlan* unconsumed = pending_plan_.exchange(next, std::memory_order_acq_rel);
-    if (unconsumed != nullptr) {
-        for (GarbageItem& item : unconsumed->retire_on_activate) {
+    // A plan the audio thread has not taken yet is replaced. What it was going to retire may still
+    // be in use by the plan that is playing, so it moves to the new plan: nothing is destroyed here.
+    std::vector<GraphPlan::MutedSpan> unreleased;
+    if (GraphPlan* stale = pending_plan_.exchange(nullptr, std::memory_order_acq_rel); stale != nullptr) {
+        unreleased = std::move(stale->releases);
+        for (GarbageItem& item : stale->retire_on_activate) {
             if (item.ptr != nullptr) {
                 pending_retire_.push_back(item);
                 item.ptr = nullptr;
             }
         }
-        delete unconsumed;
-        if (!pending_retire_.empty()) {
-            GraphPlan* merged = compile_plan();
-            const GraphPlan* prev = pending_plan_.exchange(merged, std::memory_order_acq_rel);
-            delete prev;
-        }
+        delete stale;
+    }
+    GraphPlan* next = compile_plan();
+    next->releases.insert(next->releases.end(), unreleased.begin(), unreleased.end());
+    pending_plan_.store(next, std::memory_order_release);
+}
+
+void AudioGraph::begin_tune_block_rt(std::uint64_t clock, std::uint32_t fade_frames, Graveyard& graveyard) noexcept {
+    if (active_plan_ == nullptr) {
+        return;
+    }
+    for (TuneSlot* slot : active_plan_->tune_slots) {
+        slot->begin_block_rt(clock, fade_frames, graveyard);
+    }
+    for (StretchSlot* slot : active_plan_->stretch_slots) {
+        slot->begin_block_rt(clock, fade_frames, graveyard);
     }
 }
 
@@ -1046,6 +1198,15 @@ void AudioGraph::apply_command_rt(const EngineCommand& cmd) noexcept {
     case EngineCommandType::PitchBend: {
         NoteEvent ev;
         ev.type = NoteEventType::PitchBend;
+        ev.channel = cmd.u8_b;
+        ev.velocity = cmd.float_a;
+        ev.sample_offset = 0;
+        strip->push_block_note(ev);
+        break;
+    }
+    case EngineCommandType::ChannelPressure: {
+        NoteEvent ev;
+        ev.type = NoteEventType::ChannelPressure;
         ev.channel = cmd.u8_b;
         ev.velocity = cmd.float_a;
         ev.sample_offset = 0;
@@ -1231,6 +1392,12 @@ void AudioGraph::schedule_segment_rt(const core::TempoMap& map, std::uint64_t st
             const bool has_fades = ac.fade_in_beats > 0.0 || ac.fade_out_beats > 0.0;
             std::size_t hint = 0;
             const auto clip_sr = static_cast<double>(ac.buffer->sample_rate);
+            TuneSlot* const tune = ac.tune.get(); // Baccan Tune: the rendered edit over the buffer
+            std::array<std::size_t, 4> tune_cursor{};
+            if (ac.follow != nullptr) { // D-022: the source position comes from the tempo map
+                mix_followed_clip_rt(ac, *sched.strip, map, sec0, sample_rate, frame_offset, seg_frames);
+                continue;
+            }
             for (std::uint32_t f = 0; f < seg_frames; ++f) {
                 const double t = sec0 + static_cast<double>(f) / sample_rate;
                 if (t < clip_t0 || t >= clip_t1) {
@@ -1246,10 +1413,21 @@ void AudioGraph::schedule_segment_rt(const core::TempoMap& map, std::uint64_t st
                 }
                 const std::size_t idx1 = std::min(idx0 + 1, total_frames - 1);
                 const auto frac = static_cast<float>(src_pos - std::floor(src_pos));
-                const float sl = ac.buffer->samples_l[idx0] +
-                                 frac * (ac.buffer->samples_l[idx1] - ac.buffer->samples_l[idx0]);
-                const float sr = ac.buffer->samples_r[idx0] +
-                                 frac * (ac.buffer->samples_r[idx1] - ac.buffer->samples_r[idx0]);
+                float l0 = 0.0F;
+                float r0 = 0.0F;
+                float l1 = 0.0F;
+                float r1 = 0.0F;
+                if (tune != nullptr) {
+                    tune->read_rt(idx0, frame_offset + f, tune_cursor[0], tune_cursor[1], l0, r0);
+                    tune->read_rt(idx1, frame_offset + f, tune_cursor[2], tune_cursor[3], l1, r1);
+                } else {
+                    l0 = ac.buffer->samples_l[idx0];
+                    r0 = ac.buffer->samples_r[idx0];
+                    l1 = ac.buffer->samples_l[idx1];
+                    r1 = ac.buffer->samples_r[idx1];
+                }
+                const float sl = l0 + frac * (l1 - l0);
+                const float sr = r0 + frac * (r1 - r0);
                 // Clip gain and linear fades (M22): the same code path serves live playback and the
                 // offline export, so a bounce matches what is heard.
                 float env = ac.gain;
@@ -1355,9 +1533,23 @@ void AudioGraph::schedule_timeline_rt(const Transport& transport, std::uint32_t 
         }
         was_playing_rt_ = true;
     }
-
     const double sr = transport.sample_rate();
     const core::TempoMap& map = active_plan_->tempo;
+    if (!active_plan_->released) {
+        active_plan_->released = true;
+        const double now = map.beat_at_seconds(static_cast<double>(s0) / std::max(1.0, sr));
+        const double next = map.beat_at_seconds(static_cast<double>(s0 + nframes) / std::max(1.0, sr));
+        for (const GraphPlan::MutedSpan& span : active_plan_->releases) {
+            if (next < span.start_beat || now > span.end_beat) {
+                continue; // nothing of that clip can be sounding
+            }
+            if (ChannelStrip* strip = find_strip_rt(span.track_id); strip != nullptr) {
+                NoteEvent off;
+                off.type = NoteEventType::AllNotesOff;
+                strip->push_block_note(off);
+            }
+        }
+    }
 
     if (transport.loop_enabled()) {
         const std::uint64_t loop_start = transport.beats_to_samples(transport.loop_start_beats(), map);
@@ -1583,6 +1775,7 @@ void AudioGraph::retire_device(std::unique_ptr<AudioDevice> dev) {
         // Main thread: an open plugin editor must let go of the view before the device is retired
         // (the UI closes the now-orphaned editor window on its next frame).
         dev->detach_gui();
+        listed_params_.erase(dev.get());
         GarbageItem item;
         item.ptr = static_cast<void*>(dev.release());
         item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
@@ -1609,6 +1802,53 @@ std::unique_ptr<AudioDevice> set_slot_device(ChannelStrip& s, int slot,
 
 } // namespace
 
+void AudioGraph::apply_model_to_device(AudioDevice* dev, const core::DeviceInstanceModel& model,
+                                       bool newly_created) {
+    if (dev == nullptr) {
+        return;
+    }
+    if (newly_created && !model.state_b64.empty() && dev->has_state_stream()) {
+        const auto decoded = core::base64_decode(model.state_b64);
+        if (!decoded.empty()) {
+            (void)dev->load_state_from_buffer(decoded.data(), decoded.size());
+        }
+    }
+    for (const auto& [pid, val] : model.params) {
+        dev->set_param_normalized(pid, val);
+    }
+    // A parameter the model listed last time and no longer does (undo of its first change, the same
+    // plugin loaded again) goes back to its default. Only for built-in devices, whose parameters
+    // are their whole state; others never listed (e.g. driven by automation only) are left alone.
+    std::vector<std::uint32_t>& listed = listed_params_[dev];
+    if (!newly_created && std::string_view(dev->format_name()) == "builtin") {
+        for (const std::uint32_t id : listed) {
+            if (std::ranges::any_of(model.params, [id](const auto& p) { return p.first == id; })) {
+                continue;
+            }
+            for (std::uint32_t i = 0; i < dev->param_count(); ++i) {
+                if (const ParamInfo info = dev->param_info(i); info.id == id) {
+                    dev->set_param_normalized(id, info.default_normalized);
+                    break;
+                }
+            }
+        }
+    }
+    listed.clear();
+    for (const auto& [pid, val] : model.params) {
+        listed.push_back(pid);
+    }
+    // Sample zones (the sampler) and sample slots (drum pads): the model holds the whole truth,
+    // so slots it does not list are cleared (that is how undo restores a synth voice). A no-op
+    // for what did not change.
+    if (dev->accepts_sample_zones()) {
+        dev->set_sample_zones(model.slots());
+    }
+    for (std::uint32_t slot = 0; slot < dev->sample_slot_count(); ++slot) {
+        const core::SampleSlotModel* sample = model.find_sample(slot);
+        dev->set_sample_slot(slot, sample != nullptr ? sample->buffer : nullptr);
+    }
+}
+
 void AudioGraph::clear_slot(ChannelStrip& s, int slot) {
     loading_.erase({s.track_id(), slot}); // a finished load for it becomes stale
     if (slot_device(s, slot) != nullptr) {
@@ -1620,7 +1860,7 @@ void AudioGraph::sync_slot(ChannelStrip& s, int slot, const core::DeviceInstance
                            bool is_aux) {
     const AudioDevice* current = slot_device(s, slot);
     if (current != nullptr && std::string_view(current->id()) == model.plugin_id) {
-        restore_device_state_and_params(slot_device(s, slot), model, false);
+        apply_model_to_device(slot_device(s, slot), model, false);
         return;
     }
     const std::pair<std::uint32_t, int> key{s.track_id(), slot};
@@ -1656,7 +1896,7 @@ void AudioGraph::sync_slot(ChannelStrip& s, int slot, const core::DeviceInstance
     }
     loading_.erase(key);
     retire_device(set_slot_device(s, slot, create_device_from_model(model, is_aux)));
-    restore_device_state_and_params(slot_device(s, slot), model, true);
+    apply_model_to_device(slot_device(s, slot), model, true);
 }
 
 bool AudioGraph::is_slot_loading(std::uint32_t track_id, int slot_index) const {
@@ -1688,7 +1928,7 @@ bool AudioGraph::poll_async_loads() {
         }
         loading_.erase(it);
         retire_device(set_slot_device(*strip, r.slot, std::move(r.device)));
-        restore_device_state_and_params(slot_device(*strip, r.slot), r.model, true);
+        apply_model_to_device(slot_device(*strip, r.slot), r.model, true);
     }
     // Join the loader threads whose result was just delivered (their last action was the push).
     std::erase_if(loader_threads_, [&finished](std::thread& t) {

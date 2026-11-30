@@ -5,6 +5,9 @@
 namespace {
 
 bool crash_entry_init(const char* /*plugin_path*/) noexcept {
+    // The default action must run, so that the host sees a signal: AddressSanitizer would otherwise
+    // catch it and exit normally.
+    (void)std::signal(SIGSEGV, SIG_DFL);
     (void)std::raise(SIGSEGV);
     return false;
 }

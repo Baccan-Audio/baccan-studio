@@ -1,3 +1,4 @@
+#include "core/utf8.hpp"
 #include "core/asset_cache.hpp"
 #include "core/project_io.hpp"
 #include "core/wav_io.hpp"
@@ -6,9 +7,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <map>
+#include <string_view>
 #include <vector>
 
 namespace baccan::core {
@@ -24,10 +28,34 @@ std::string sanitize_stem(const std::string& stem) {
         const auto u = static_cast<unsigned char>(c);
         out.push_back((std::isalnum(u) != 0 || c == '-' || c == '_' || c == ' ' || c == '.' || u >= 0x80U) ? c : '_');
     }
-    if (out.size() > 60) {
-        out.resize(60);
+    if (!is_valid_utf8(out)) {
+        for (char& c : out) {
+            if (static_cast<unsigned char>(c) >= 0x80U) {
+                c = '_'; // the entry name goes into project.json
+            }
+        }
     }
+    truncate_utf8(out, 60);
     return out.empty() ? std::string("audio") : out;
+}
+
+/// True if the file starts like a container or stream that holds audio. Used for sources this build
+/// could not decode, so that a project naming any other file never gets it copied into a save.
+bool looks_like_audio(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    std::array<char, 16> head{};
+    in.read(head.data(), head.size());
+    if (in.gcount() < 12) {
+        return false;
+    }
+    const std::string_view h(head.data(), static_cast<std::size_t>(in.gcount()));
+    const auto at = [&h](std::size_t pos, std::string_view tag) { return h.substr(pos, tag.size()) == tag; };
+    const auto first = static_cast<unsigned char>(h[0]);
+    const auto second = static_cast<unsigned char>(h[1]);
+    return ((at(0, "RIFF") || at(0, "RF64")) && (at(8, "WAVE") || at(8, "AVI "))) ||
+           (at(0, "FORM") && (at(8, "AIFF") || at(8, "AIFC"))) || at(0, "fLaC") || at(0, "OggS") ||
+           at(0, "ID3") || at(0, "caff") || at(4, "ftyp") || at(0, "\x1A\x45\xDF\xA3") ||
+           at(0, "\x30\x26\xB2\x75") || (first == 0xFFU && (second & 0xE0U) == 0xE0U);
 }
 
 struct EmbeddedSource {
@@ -57,7 +85,8 @@ bool save_project_container(const ProjectModel& project, const fs::path& file_pa
         if (candidate.is_relative() && !project.source_dir.empty() && !candidate.empty()) {
             candidate = project.source_dir / candidate; // relative to the folder it was loaded from
         }
-        if (!candidate.empty() && fs::is_regular_file(candidate, ec)) {
+        if (!candidate.empty() && fs::is_regular_file(candidate, ec) &&
+            (clp.audio_buffer != nullptr || looks_like_audio(candidate))) {
             file = fs::weakly_canonical(candidate, ec);
             key = "f:" + file.string();
         } else if (clp.audio_buffer != nullptr && clp.audio_buffer->frame_count() > 0) {
@@ -160,37 +189,55 @@ std::optional<ProjectModel> load_project_container(const fs::path& file_path,
     // Extract the embedded audio (content-addressed cache) and point the clips at the files.
     std::map<std::string, std::string> extracted;
     std::string problem;
+    // Rewrites an embedded "audio/..." reference of a clip or a pad sample to the extracted file.
+    const auto extract_ref = [&](json& holder) {
+        if (!holder.is_object() || !holder.contains("audio_path") || !holder["audio_path"].is_string()) {
+            return;
+        }
+        const std::string name = holder["audio_path"].get<std::string>();
+        if (name.rfind("audio/", 0) != 0) {
+            return; // a plain path (missing source at save time): leave it as is
+        }
+        auto it = extracted.find(name);
+        if (it == extracted.end()) {
+            const ZipReader::Entry* entry = zip.find(name);
+            fs::path out;
+            std::string why;
+            if (entry != nullptr) {
+                out = extract_asset(zip, *entry, &why);
+            }
+            if (out.empty() && problem.empty()) {
+                problem = entry == nullptr ? "Missing audio inside the project: " + name
+                          : why.empty()    ? zip.error()
+                                           : why;
+            }
+            it = extracted.emplace(name, out.string()).first;
+        }
+        if (!it->second.empty()) {
+            holder["audio_path"] = it->second;
+        }
+    };
     for (const char* key : {"tracks", "aux_tracks"}) {
         if (!doc.contains(key) || !doc[key].is_array()) {
             continue;
         }
         for (json& trk : doc[key]) {
-            if (!trk.is_object() || !trk.contains("clips") || !trk["clips"].is_array()) {
+            if (!trk.is_object()) {
                 continue;
             }
-            for (json& clp : trk["clips"]) {
-                if (!clp.is_object() || !clp.contains("audio_path") || !clp["audio_path"].is_string()) {
-                    continue;
-                }
-                const std::string name = clp["audio_path"].get<std::string>();
-                if (name.rfind("audio/", 0) != 0) {
-                    continue; // a plain path (missing source at save time): leave it as is
-                }
-                auto it = extracted.find(name);
-                if (it == extracted.end()) {
-                    const ZipReader::Entry* entry = zip.find(name);
-                    fs::path out;
-                    if (entry != nullptr) {
-                        out = extract_asset(zip, *entry);
+            // A frozen track holds its rendered audio in "frozen_clips": it is embedded like any
+            // other and must come back, or the next save would drop it.
+            for (const char* clips_key : {"clips", "frozen_clips"}) {
+                if (trk.contains(clips_key) && trk[clips_key].is_array()) {
+                    for (json& clp : trk[clips_key]) {
+                        extract_ref(clp);
                     }
-                    if (out.empty() && problem.empty()) {
-                        problem = entry == nullptr ? "Missing audio inside the project: " + name
-                                                   : zip.error();
-                    }
-                    it = extracted.emplace(name, out.string()).first;
                 }
-                if (!it->second.empty()) {
-                    clp["audio_path"] = it->second;
+            }
+            if (trk.contains("instrument") && trk["instrument"].is_object() &&
+                trk["instrument"].contains("samples") && trk["instrument"]["samples"].is_array()) {
+                for (json& sample : trk["instrument"]["samples"]) {
+                    extract_ref(sample);
                 }
             }
         }

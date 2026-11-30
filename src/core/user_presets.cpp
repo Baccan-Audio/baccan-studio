@@ -1,3 +1,4 @@
+#include "core/atomic_file.hpp"
 #include "core/user_presets.hpp"
 
 #include <nlohmann/json.hpp>
@@ -104,31 +105,16 @@ fs::path save_user_preset(const UserPresetData& preset, std::string* error_out) 
         {"params", std::move(params)},
         {"state_b64", preset.state_b64},
     };
-    fs::path tmp = file;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
-        out << doc.dump(2) << '\n';
-        if (!out) {
-            if (error_out != nullptr) {
-                *error_out = "Cannot write " + tmp.string();
-            }
-            fs::remove(tmp, ec);
-            return {};
-        }
-    }
-    fs::rename(tmp, file, ec);
-    if (ec) {
-        if (error_out != nullptr) {
-            *error_out = "Cannot save " + file.string();
-        }
-        fs::remove(tmp, ec);
+    const std::string text = doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
+    if (!write_file_atomically(file, text, error_out)) {
         return {};
     }
     return file;
 }
 
-bool load_user_preset(const fs::path& file, UserPresetData& out, std::string* error_out) {
+namespace {
+
+bool parse_user_preset(const fs::path& file, UserPresetData& out, std::string* error_out) {
     std::ifstream in(file, std::ios::binary);
     const json doc = json::parse(in, nullptr, false);
     if (doc.is_discarded() || !doc.is_object() || doc.value("format", std::string{}) != "baccan-preset") {
@@ -150,6 +136,19 @@ bool load_user_preset(const fs::path& file, UserPresetData& out, std::string* er
         }
     }
     return true;
+}
+
+} // namespace
+
+bool load_user_preset(const fs::path& file, UserPresetData& out, std::string* error_out) {
+    try {
+        return parse_user_preset(file, out, error_out);
+    } catch (const std::exception& e) { // e.g. a parameter id that is not a number
+        if (error_out != nullptr) {
+            *error_out = "Not a valid Baccan preset: " + file.string() + " (" + e.what() + ")";
+        }
+        return false;
+    }
 }
 
 fs::path find_user_preset(const std::string& plugin_id, const std::string& name) {

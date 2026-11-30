@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_engine.hpp"
+#include "audio/tune_render.hpp"
 #include "core/command_bus.hpp"
 #include "ui/panel.hpp"
 #include "ui/panels/piano_roll_view.hpp"
@@ -11,7 +12,12 @@
 #include <unordered_map>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
+
+struct ImDrawList;
 
 namespace baccan::ui {
 
@@ -35,6 +41,17 @@ public:
     void draw() override;
 
     [[nodiscard]] std::uint32_t selected_track_id() const noexcept { return selected_track_id_; }
+    /// Ids of the clips selected on the timeline (the multi-selection, else the single clip).
+    [[nodiscard]] std::vector<std::uint32_t> selected_clip_ids() const {
+        std::vector<std::uint32_t> ids;
+        for (const auto& ref : selected_clips_) {
+            ids.push_back(ref.clip_id);
+        }
+        if (ids.empty() && selected_clip_id_ != 0U) {
+            ids.push_back(selected_clip_id_);
+        }
+        return ids;
+    }
     [[nodiscard]] std::uint32_t selected_clip_id() const noexcept { return selected_clip_id_; }
 
     // ---- Loop region & markers (M14), also used by global shortcuts / transport bar ----------
@@ -47,13 +64,47 @@ public:
     void jump_to_marker(int direction); ///< -1 previous, +1 next (relative to the playhead)
     void seek_to_beat(double beat);
 
+    /// Baccan Tune: clips whose pitch edits are still being rendered show it in their title.
+    void set_tune_renderer(const audio::TuneRenderService* renderer) noexcept { tune_renderer_ = renderer; }
+    /// "Edit pitch..." in an audio clip's menu (Baccan Tune).
+    void set_pitch_editor_opener(std::function<void(std::uint32_t track_id, std::uint32_t clip_id)> open) {
+        open_pitch_editor_ = std::move(open);
+    }
+    /// "Send to Sampler" on an audio clip: `target_track_id` 0 = a new sampler track.
+    void set_send_to_sampler_handler(
+        std::function<void(std::uint32_t track_id, std::uint32_t clip_id, std::uint32_t target_track_id)> send) {
+        send_to_sampler_ = std::move(send);
+    }
+    /// "Edit audio..." and a double click on an audio clip: the owner shows the Audio Editor.
+    void set_audio_editor_opener(std::function<void(std::uint32_t track_id, std::uint32_t clip_id)> open) {
+        open_audio_editor_ = std::move(open);
+    }
+
     /// Where Freeze / Bounce write their rendered audio (the recordings folder of the project).
     void set_render_directory(std::function<std::filesystem::path()> dir) {
         render_dir_ = std::move(dir);
     }
+    /// Short messages about what a menu action did (the app's status line).
+    void set_notifier(std::function<void(const std::string&)> notify) { notify_ = std::move(notify); }
+    /// D-022: shows which followed clips are still being stretched to the tempo.
+    void set_stretch_service(const audio::TempoStretchService* service) noexcept { stretch_service_ = service; }
+    /// Clip menu "Save as sample" (audio clips): the owner writes it to the sample library.
+    void set_save_sample_handler(std::function<void(std::uint32_t, std::uint32_t)> handler) {
+        save_sample_ = std::move(handler);
+    }
 
 private:
     std::function<std::filesystem::path()> render_dir_;
+    const audio::TuneRenderService* tune_renderer_ = nullptr;
+    std::function<void(std::uint32_t, std::uint32_t)> save_sample_;
+    std::function<void(std::uint32_t, std::uint32_t)> open_pitch_editor_;
+    std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> send_to_sampler_;
+    std::function<void(std::uint32_t, std::uint32_t)> open_audio_editor_;
+    std::function<void(const std::string&)> notify_;
+    /// Whether a buffer's channels are identical, remembered per buffer (see `is_mono`).
+    std::unordered_map<const core::AudioClipBuffer*, std::pair<std::weak_ptr<const core::AudioClipBuffer>, bool>>
+        mono_cache_;
+    [[nodiscard]] bool is_mono(const std::shared_ptr<const core::AudioClipBuffer>& buffer);
     enum class ClipDragMode : std::uint8_t {
         None = 0,
         Move,
@@ -66,6 +117,9 @@ private:
     [[nodiscard]] double snap_beat(double beat) const noexcept;
     void draw_track_context_menu();
     void draw_clip_context_menu();
+    void draw_mono_menu(); ///< "Convert to mono" in the clip menu of an audio clip
+    /// Renders the selected clips of each track into audio on a new track below and mutes them.
+    void render_selected_clips_in_place();
     // M22 clip editing on the selection (Ctrl+C / X / V / D, Ctrl+B = split at the playhead)
     void copy_selected_clips(bool cut);
     void paste_clips_at(double beat, std::uint32_t target_track_id);
@@ -91,6 +145,9 @@ private:
                       bool& right_clicked, bool double_clicked);
     void draw_ruler_popups();
     void draw_automation_popup();
+    void draw_automation_menu(); ///< right click in the automation rows: delete one or all lanes
+    /// Deletes every lane of a track (0 = every track) and says how many.
+    void delete_all_automation(std::uint32_t track_id);
     [[nodiscard]] std::string automation_lane_label(const core::TrackModel& trk,
                                                     const core::AutomationLane& lane) const;
     std::uint32_t auto_menu_track_ = 0;
@@ -140,7 +197,12 @@ private:
 
     // Automation Lane UI & drag state (M6)
     std::unordered_map<std::uint32_t, bool> auto_expanded_;
-    std::unordered_map<std::uint32_t, std::size_t> auto_lane_choice_;
+    std::uint32_t ctx_auto_track_ = 0;
+    std::uint32_t ctx_auto_lane_ = 0; ///< 0 when the menu was opened on the header strip
+    // Vertical scrolling of the track rows (wheel over the headers, or the bar on the right)
+    float scroll_y_ = 0.0F;
+    bool dragging_scrollbar_ = false;
+    float scrollbar_grab_ = 0.0F;
     bool dragging_auto_point_ = false;
     std::uint32_t drag_auto_track_ = 0;
     std::uint32_t drag_auto_lane_ = 0;
@@ -176,6 +238,15 @@ private:
 
     std::vector<core::CommandBus::ClipRef> selected_clips_;
     std::vector<core::CommandBus::ClipRef> drag_group_orig_; ///< start_beat = original start
+
+    // Audio clips and the project tempo (D-022, timeline_tempo.cpp)
+    void draw_tempo_menu(); ///< "Tempo" in the clip menu of an audio clip
+    /// The tempo label of a followed clip (and "stretching" while its audio is being made) in the
+    /// clip's lower left corner, between `x0` and `x1`.
+    void draw_tempo_badge(ImDrawList& draw, std::uint32_t track_id, const core::ClipModel& clip, float x0, float x1,
+                          float bottom) const;
+    const audio::TempoStretchService* stretch_service_ = nullptr;
+    float source_bpm_field_ = 120.0F; ///< "Source BPM" of the tempo menu
     bool marquee_active_ = false;
     bool marquee_additive_ = false;
     double marquee_beat0_ = 0.0;

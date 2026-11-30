@@ -439,7 +439,12 @@ bool ZipReader::stream(const Entry& entry,
     std::vector<char> in_buf(kChunk);
     std::uint64_t remaining = entry.comp_size;
 
+    bool too_big = false; // stops a "zip bomb" before it fills memory or the disk
     const auto emit = [&](const char* data, std::size_t size) {
+        if (size > entry.size - produced) {
+            too_big = true;
+            return false;
+        }
         crc = static_cast<std::uint32_t>(crc32(crc, reinterpret_cast<const Bytef*>(data), static_cast<uInt>(size)));
         produced += size;
         return sink(data, size);
@@ -453,7 +458,7 @@ bool ZipReader::stream(const Entry& entry,
                 return fail("Truncated entry " + entry.name);
             }
             if (!emit(in_buf.data(), static_cast<std::size_t>(want))) {
-                return fail("Cannot write " + entry.name);
+                return fail((too_big ? "Larger than declared: " : "Cannot write ") + entry.name);
             }
             remaining -= static_cast<std::uint64_t>(want);
         }
@@ -490,7 +495,7 @@ bool ZipReader::stream(const Entry& entry,
             const std::size_t got = out_buf.size() - zs.avail_out;
             if (got > 0 && !emit(out_buf.data(), got)) {
                 inflateEnd(&zs);
-                return fail("Cannot write " + entry.name);
+                return fail((too_big ? "Larger than declared: " : "Cannot write ") + entry.name);
             }
         }
         inflateEnd(&zs);
@@ -519,6 +524,14 @@ bool ZipReader::extract(const Entry& entry, const std::filesystem::path& dest) {
     if (dest.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(dest.parent_path(), ec);
+    }
+    {
+        std::error_code ec;
+        const auto folder = dest.has_parent_path() ? dest.parent_path() : std::filesystem::path(".");
+        const auto space = std::filesystem::space(folder, ec);
+        if (!ec && entry.size > space.available) {
+            return fail("Not enough disk space to extract " + entry.name);
+        }
     }
     std::filesystem::path tmp = dest;
     tmp += ".part";

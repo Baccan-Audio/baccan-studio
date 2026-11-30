@@ -73,7 +73,7 @@ GPU app shell with detachable panels · JACK/PipeWire engine · 1:1 + Aux routin
 
 ### 2.3 Out of scope for v0.1.0-alpha
 
-Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Browser view · audio recording · multi-core graph execution · automation lanes · native Wayland · packaging. Tracked in the ROADMAP backlog ([D-007](docs/DECISIONS.md#d-007)).
+Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Browser view · audio recording · multi-core graph execution · automation lanes · native Wayland · packaging. Tracked in the ROADMAP backlog ([D-007](docs/DECISIONS.md#d-007--scope-of-v010-alpha)).
 
 ---
 
@@ -86,7 +86,7 @@ Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Brows
 | `ST-3` | RT code | No exceptions and no RTTI in the real-time DSP module |
 | `ST-4` | Build | CMake ≥ 3.25 + Ninja; dependencies via `FetchContent` or clean git submodules |
 | `ST-5` | Windowing | SDL3 |
-| `ST-6` | Rendering | Vulkan with OpenGL 4.6 fallback ([D-002](docs/DECISIONS.md#d-002) for M1 order, [D-010](docs/DECISIONS.md#d-010) since M13) |
+| `ST-6` | Rendering | Vulkan with OpenGL 4.6 fallback ([D-002](docs/DECISIONS.md#d-002--rendering-backend-for-m1) for M1 order, [D-010](docs/DECISIONS.md#d-010--vulkan-renderer-with-opengl-fallback-m13) since M13) |
 | `ST-7` | UI toolkit | Dear ImGui *docking branch* with `ImGuiConfigFlags_DockingEnable` and `ImGuiConfigFlags_ViewportsEnable`; custom theme; custom `ImDrawList` rendering for timeline, waveforms, meters (60/120 FPS) and knobs |
 | `ST-8` | Audio / MIDI | libjack as primary backend (PipeWire via `pipewire-jack`); ALSA (`libasound`) as direct hardware fallback (post-0.1) |
 | `ST-9` | Plugins | CLAP via official C headers (priority 1); VST3 via official Steinberg vst3sdk (x86_64-linux) |
@@ -196,7 +196,7 @@ baccan-studio/
 │   ├── extensions/extension_manager.*
 │   └── ai/
 │       ├── mcp_server.*            # AI Layer 1
-│       └── ai_dsp_worker.*         # AI Layer 2 (stub in v0.1)
+│       └── ai_dsp_worker.*         # DSP helpers behind MCP tools
 ├── worker/plugin_worker_main.cpp   # baccan-plugin-worker executable
 ├── extensions/examples/hello_baccan_ext/
 ├── tests/
@@ -246,7 +246,7 @@ baccan-studio/
 ### 6.5 Transport
 
 `TP-1` — Atomic play/stop state, sample position, loop region. Tempo and time signature live in the **tempo map** (`TP-2`).
-`TP-2` — (M25, D-017) A tempo map of tempo points (optional linear ramps) and time-signature changes on bar boundaries. Beats are quarter notes; a bar is `num * 4 / den` beats. The audio thread converts beats, seconds and samples with the map of the active execution plan; the main thread with its own copy. `TransportModel::bpm` and `time_sig_*` are the values at beat 0. Audio clips play in real time: their source position follows the timeline's seconds, not its beats.
+`TP-2` — (M25, D-017) A tempo map of tempo points (optional linear ramps) and time-signature changes on bar boundaries. Beats are quarter notes; a bar is `num * 4 / den` beats. The audio thread converts beats, seconds and samples with the map of the active execution plan; the main thread with its own copy. `TransportModel::bpm` and `time_sig_*` are the values at beat 0. Audio clips play in real time (their source position follows the timeline's seconds, not its beats), except clips that follow the tempo (D-022): those advance one beat of their source tempo per timeline beat.
 
 ---
 
@@ -356,16 +356,16 @@ Detailed in [docs/AI_LAYER.md](docs/AI_LAYER.md).
 | `transport_set_state` | `playing`, `bpm`, `position_beats` |
 | `track_create` | `name`, `kind` (`instrument` \| `audio` \| `aux`), `color` |
 | `clip_create_midi` | `track_id`, `start_beat`, `length_beats`, `notes_array` |
-| `plugin_load` | `track_id`, `slot_role` (`instrument` \| `insert_fx`), `slot_index`, `plugin_id` |
+| `plugin_load` | `track_id`, `slot_role` (`instrument` \| `insert_fx`), `slot_index`, `plugin_id`, `replace` (needed to swap an effect) |
 | `plugin_set_param` | `instance_id`, `param_id`, `normalized_value` |
 | `mixer_set_strip` | `track_id`, `gain_db`, `pan`, `mute`, `solo` |
 | `send_set_routing` | `source_track_id`, `aux_track_id`, `enabled`, `gain_db`, `pre_fader` |
 
 `AI-5` — Built-in devices are addressable by `plugin_id` (e.g. `builtin.basic_synth`).
 
-### 10.2 Layer 2 — Generative & DSP workers (post-0.1)
+### 10.2 DSP helpers
 
-`AI-6` — `AiDspWorkerPool` runs background jobs that talk to local AI runtimes (ONNX Runtime, Ollama, custom models) over IPC / gRPC / local HTTP, passing file paths or rendered RAM buffers. Results (stem separation, audio-to-MIDI, sample generation, smart mixing) are re-injected as new tracks via the `CommandBus`, with zero impact on the RT thread. v0.1 ships at most a stub interface.
+`AI-6` — `AiDspWorkerPool` offers model-free analysis through MCP (audio-to-MIDI, a split into frequency bands, level and equalizer suggestions). Results reach the project through the `CommandBus`, with no impact on the RT thread. No model runs inside the application ([D-027](docs/DECISIONS.md#d-027--no-generative-ai-inside-the-application-unreleased)).
 
 ---
 
@@ -409,7 +409,7 @@ void baccan_extension_shutdown(void);
 | `PS-3` | A `.baccan` file embeds the audio of every clip (ZIP container, D-014); text projects reference audio by path (relative to the project folder when possible) |
 | `PS-4` | Plugin state is stored as base64 blobs |
 | `PS-5` | UI layout (docked/detached panels, geometry) is persisted per user in `~/.config/baccan-studio/` |
-| `PS-6` | Offline render to WAV (added for First Playable, [D-008](docs/DECISIONS.md#d-008)) |
+| `PS-6` | Offline render to WAV (added for First Playable, [D-008](docs/DECISIONS.md#d-008--first-playable-gate-built-in-devices-and-wav-export)) |
 
 Draft schema: [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md).
 

@@ -1,7 +1,8 @@
 name: Release
 
 # Builds the AppImage when a version tag is pushed (or on demand) and attaches it to the GitHub
-# release. Not exercised yet: the first real run may need adjustments (see docs/PACKAGING.md).
+# release. The same steps were reproduced locally in an Ubuntu 24.04 container (see
+# docs/PACKAGING.md); the first run on GitHub needs the SUBMODULES_TOKEN secret.
 on:
   push:
     tags: ['v*']
@@ -16,6 +17,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # the first-party plugins are submodules (baccan-synth / -fx / -drums); while they are
+          # private add a token with read access as the SUBMODULES_TOKEN secret
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
 
       - name: Install dependencies
         run: |

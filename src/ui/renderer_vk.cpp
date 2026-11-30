@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <string>
+#include <fstream>
+#include <filesystem>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -46,14 +49,37 @@ const char* device_type_name(VkPhysicalDeviceType t) {
     }
 }
 
-/// Lower = preferred. Integrated first: it usually drives the laptop panel and keeps the
-/// dedicated GPU asleep; a DAW UI does not need it.
+/// True on laptops (a battery is present).
+bool has_battery() {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/power_supply", ec)) {
+        std::ifstream f(entry.path() / "type");
+        std::string type;
+        if (!(f >> type) || type != "Battery") {
+            continue;
+        }
+        // Wireless mice and keyboards also show up as batteries, with scope "Device".
+        std::ifstream sf(entry.path() / "scope");
+        std::string scope;
+        if (sf >> scope && scope == "Device") {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Lower = preferred. On a laptop the integrated GPU comes first (it usually drives the panel and
+/// keeps the dedicated GPU asleep; a DAW UI does not need it). On a desktop the discrete GPU comes
+/// first: the monitors are normally wired to it, and presenting from the integrated GPU to a
+/// window on another GPU's output crashes some drivers (RADV on a desktop with an NVIDIA card).
 int type_rank(VkPhysicalDeviceType t) {
+    static const bool laptop = has_battery();
     switch (t) {
     case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
-        return 0;
+        return laptop ? 0 : 1;
     case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
-        return 1;
+        return laptop ? 1 : 0;
     case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
         return 2;
     case VK_PHYSICAL_DEVICE_TYPE_CPU:

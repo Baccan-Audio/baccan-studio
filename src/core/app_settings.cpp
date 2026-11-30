@@ -1,3 +1,4 @@
+#include "core/atomic_file.hpp"
 #include "core/app_settings.hpp"
 
 #include <nlohmann/json.hpp>
@@ -124,6 +125,9 @@ void sanitize(AppSettings& s) {
         (a.requested_sample_rate < 8000U || a.requested_sample_rate > 384000U)) {
         a.requested_sample_rate = 0;
     }
+    if (s.pitch_preview != "voice" && s.pitch_preview != "tone" && s.pitch_preview != "off") {
+        s.pitch_preview = "voice";
+    }
     s.autosave_interval_s = std::clamp(s.autosave_interval_s, 15U, 3600U);
     if (s.recent_projects.size() > AppSettings::kMaxRecentProjects) {
         s.recent_projects.resize(AppSettings::kMaxRecentProjects);
@@ -149,9 +153,13 @@ std::string to_json(const AppSettings& settings) {
         {"panels", panels},
         {"flp_sample_dirs", settings.flp_sample_dirs},
         {"browser_dirs", settings.browser_dirs},
+        {"sound_dirs", settings.sound_dirs},
         {"recent_projects", settings.recent_projects},
         {"last_project_dir", settings.last_project_dir},
         {"last_export_dir", settings.last_export_dir},
+        {"welcome_shown_for", settings.welcome_shown_for},
+        {"sample_save_dir", settings.sample_save_dir},
+        {"pitch_preview", settings.pitch_preview},
         {"autosave_enabled", settings.autosave_enabled},
         {"autosave_interval_s", settings.autosave_interval_s},
         {"audio",
@@ -207,9 +215,13 @@ AppSettings settings_from_json(std::string_view text) {
     read_if(doc, "idle_power_saving", settings.idle_power_saving);
     read_strings(doc, "flp_sample_dirs", settings.flp_sample_dirs);
     read_strings(doc, "browser_dirs", settings.browser_dirs);
+    read_strings(doc, "sound_dirs", settings.sound_dirs);
     read_strings(doc, "recent_projects", settings.recent_projects);
     read_if(doc, "last_project_dir", settings.last_project_dir);
     read_if(doc, "last_export_dir", settings.last_export_dir);
+    read_if(doc, "welcome_shown_for", settings.welcome_shown_for);
+    read_if(doc, "sample_save_dir", settings.sample_save_dir);
+    read_if(doc, "pitch_preview", settings.pitch_preview);
     read_if(doc, "autosave_enabled", settings.autosave_enabled);
     read_if(doc, "autosave_interval_s", settings.autosave_interval_s);
 
@@ -275,21 +287,7 @@ AppSettings load_settings(const std::filesystem::path& file) {
 }
 
 bool save_settings(const AppSettings& settings, const std::filesystem::path& file) {
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        if (!out) {
-            return false;
-        }
-        out << to_json(settings) << '\n';
-        if (!out) {
-            return false;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, file, ec);
-    return !ec;
+    return write_file_atomically(file, to_json(settings) + "\n");
 }
 
 } // namespace baccan::core

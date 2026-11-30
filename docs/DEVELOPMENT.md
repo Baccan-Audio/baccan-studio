@@ -5,7 +5,7 @@
 - Linux x86_64
 - C++20 compiler: GCC ≥ 13 or Clang ≥ 17 (CI builds with both)
 - CMake ≥ 3.25, Ninja
-- Vulkan 1.1+ driver and loader headers (`libvulkan-dev`) for the Vulkan renderer — optional, OpenGL 3.3+ (4.6 preferred) is the fallback (see [D-010](DECISIONS.md#d-010))
+- Vulkan 1.1+ driver and loader headers (`libvulkan-dev`) for the Vulkan renderer — optional, OpenGL 3.3+ (4.6 preferred) is the fallback (see [D-010](DECISIONS.md#d-010--vulkan-renderer-with-opengl-fallback-m13))
 - From M2: PipeWire with `pipewire-jack` (or JACK2) and JACK development headers
 
 ### System packages
@@ -65,7 +65,7 @@ cmake --build build
 | Target | Content |
 |--------|---------|
 | `baccan_core` | Platform-independent code (settings, paths, video-driver policy, `SpscQueue<T>`); no SDL/ImGui, unit-tested |
-| `baccan_audio` | Real-time PipeWire/JACK audio engine, 3-stage `AudioGraph`, `Transport`, `ChannelStrip`, `Graveyard` and built-in devices (`-fno-exceptions -fno-rtti`) |
+| `baccan_audio` | Real-time PipeWire/JACK audio engine, `AudioGraph` (Sources → Groups → Aux → Master), `Transport`, `ChannelStrip`, `Graveyard` and built-in devices (`-fno-exceptions -fno-rtti`) |
 | `baccan_ui` | SDL3 + Vulkan/OpenGL renderer + ImGui shell, theme, panels (Transport, Timeline, Mixer, Device Rack) |
 | `baccan-studio` | The application |
 | `baccan_tests` | Catch2 tests, registered with CTest |
@@ -103,7 +103,7 @@ Stored in `$XDG_CONFIG_HOME/baccan-studio/` (default `~/.config/baccan-studio/`)
 ctest --preset debug
 ```
 
-Catch2 v3 ([D-003](DECISIONS.md#d-003)). Tests live in `tests/`, mirroring `src/`.
+Catch2 v3 ([D-003](DECISIONS.md#d-003--test-framework)). Tests live in `tests/`, mirroring `src/`.
 
 ## CI
 

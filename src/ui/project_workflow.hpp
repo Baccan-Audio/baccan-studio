@@ -10,6 +10,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include "core/demo_projects.hpp"
+
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -51,11 +53,29 @@ public:
     // ---- Actions (menu / shortcuts) --------------------------------------------------------
     void request_new();
     void request_new_demo();
+    /// File → Demo Songs: opens `song` (bundled file or the built-in loop) as an untitled project.
+    void request_demo(const core::DemoSong& song);
+    /// First start / minor update: replaces the startup project with the welcome demo song and
+    /// records the version stamp. No-op (and no stamp) if the demo file cannot be found.
+    bool open_welcome_demo_if_due();
     void request_open_dialog();
     void request_open(const std::filesystem::path& file);
     void request_quit();
     void save();
     void save_as();
+    /// MCP `project_save`: saves to `requested` (made absolute, `.baccan` appended) or, when it is
+    /// empty, to the current file. No dialog; fails for an untitled or legacy project without a
+    /// path. On success `saved` is the file written and it becomes the current project.
+    bool save_for_mcp(const std::filesystem::path& requested, std::filesystem::path& saved,
+                      std::string& error);
+    /// MCP `project_open`: opens `file` at once (the server has checked for unsaved changes).
+    bool open_for_mcp(const std::filesystem::path& file, std::string& error);
+    /// MCP `project_new`: a blank project, or the demo song with id `demo`.
+    bool new_for_mcp(const std::string& demo, std::string& error);
+    /// Opens an autosave as recovered work: unsaved, under the name it had. The file stays.
+    bool recover_autosave(const core::AutosaveInfo& info, std::string& error);
+    /// Reads the list of left-over autosaves again (a client recovered or discarded one).
+    void refresh_recovery();
     void request_export();
     void request_export_stems();
     void request_import_midi();
@@ -83,12 +103,14 @@ private:
     struct Pending {
         Kind kind = Kind::None;
         std::filesystem::path file;
+        std::string demo_id; ///< NewDemo: catalog id (empty = built-in First Playable)
     };
 
     void perform(const Pending& action);
     void ask_or_perform(Pending action);
-    bool save_to(const std::filesystem::path& file);
+    bool save_to(const std::filesystem::path& file, std::string* error_out = nullptr);
     bool load_from(const std::filesystem::path& file);
+    bool load_demo(const core::DemoSong& song);
     void mark_saved();
     void note_recent(const std::filesystem::path& file);
     void show_save_dialog(bool for_export);

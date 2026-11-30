@@ -62,10 +62,10 @@ void baccan_extension_shutdown(void);
 
 ## Open points before M5
 
-- `render_cb` receives `void* imgui_ctx`: the extension must link the **same** Dear ImGui version and call `ImGui::SetCurrentContext`. Decide whether to document the supported ImGui version or provide an independent C drawing API. See [D-004](DECISIONS.md#d-004).
+- `render_cb` receives `void* imgui_ctx`: the extension must link the **same** Dear ImGui version and call `ImGui::SetCurrentContext`. Decide whether to document the supported ImGui version or provide an independent C drawing API. See [D-004](DECISIONS.md#d-004--drawing-api-for-extension-panels).
 - Handling of insufficient `buf_size` in `dispatch_json_command` (return the required size?).
 - Unregister callbacks (`unregister_action/panel`) for hot-reloadable extensions.
-- Licensing of the SDK header for non-GPL extensions. See [D-005](DECISIONS.md#d-005).
+- Licensing of the SDK header for non-GPL extensions. See [D-005](DECISIONS.md#d-005--extension-sdk-licensing).
 
 ## Example: `hello_baccan_ext` (M5)
 

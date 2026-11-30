@@ -392,6 +392,7 @@ void PianoRollView::draw() {
         };
         pick(LaneKind::Velocity, 0, "Velocity");
         pick(LaneKind::PitchBend, 0, "Pitch bend");
+        pick(LaneKind::ChannelPressure, 0, "Aftertouch (channel pressure)");
         pick(LaneKind::CC, 1, "Mod wheel (CC 1)");
         pick(LaneKind::CC, 7, "Volume (CC 7)");
         pick(LaneKind::CC, 10, "Pan (CC 10)");
@@ -476,8 +477,9 @@ void PianoRollView::draw() {
 
     // M25: controller / pitch-bend curve in the bottom lane
     const core::ControllerLane* ctrl_lane = nullptr;
-    const core::ControllerKind ctrl_kind =
-        lane_kind_ == LaneKind::PitchBend ? core::ControllerKind::PitchBend : core::ControllerKind::CC;
+    const core::ControllerKind ctrl_kind = lane_kind_ == LaneKind::PitchBend         ? core::ControllerKind::PitchBend
+                                           : lane_kind_ == LaneKind::ChannelPressure ? core::ControllerKind::ChannelPressure
+                                                                                     : core::ControllerKind::CC;
     std::uint32_t hovered_ctrl_point = 0;
     const float lane_top = vel_y0 + 4.0F * scale;
     const float lane_bottom = vel_y1 - 4.0F * scale;
@@ -1016,6 +1018,8 @@ std::string PianoRollView::lane_label() const {
         return "Vel";
     case LaneKind::PitchBend:
         return "Bend";
+    case LaneKind::ChannelPressure:
+        return "AT";
     case LaneKind::CC:
         return lane_cc_ == 1 ? "Mod" : lane_cc_ == 7 ? "Vol" : lane_cc_ == 10 ? "Pan" : lane_cc_ == 11 ? "Expr"
                : lane_cc_ == 64 ? "Sust" : "CC" + std::to_string(lane_cc_);

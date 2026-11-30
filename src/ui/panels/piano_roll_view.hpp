@@ -49,7 +49,7 @@ private:
     };
 
     /// M25 bottom lane: velocity stems (default) or a controller curve.
-    enum class LaneKind : std::uint8_t { Velocity, CC, PitchBend };
+    enum class LaneKind : std::uint8_t { Velocity, CC, PitchBend, ChannelPressure };
     LaneKind lane_kind_ = LaneKind::Velocity;
     std::uint8_t lane_cc_ = 1;
     std::uint32_t ctrl_drag_point_ = 0;

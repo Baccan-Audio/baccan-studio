@@ -38,17 +38,40 @@ include(BaccanDependencies)
 # Generated version header
 # --------------------------------------------------------------------------------------------
 configure_file(src/core/version.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/baccan/version.hpp" @ONLY)
+# The sound catalogue (names, categories and presets for SFZ libraries) is built into the application.
+set(BACCAN_SOUND_CATALOG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/sound-catalog/catalog.json")
+file(READ "${BACCAN_SOUND_CATALOG_FILE}" BACCAN_SOUND_CATALOG)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BACCAN_SOUND_CATALOG_FILE}")
+configure_file(src/core/sound_catalog_data.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/sound_catalog_data.hpp" @ONLY)
 
 # --------------------------------------------------------------------------------------------
 # baccan_core — platform-independent, no SDL/ImGui
 # --------------------------------------------------------------------------------------------
 add_library(baccan_core STATIC
     src/core/app_settings.cpp
+    src/core/demo_projects.cpp
+    src/core/clip_channels.cpp
+    src/core/sample_library.cpp
+    src/core/sample_processing.cpp
     src/core/paths.cpp
     src/core/video_driver.cpp
     src/core/project_model.cpp
     src/core/command_bus.cpp
     src/core/command_bus_edit.cpp
+    src/core/command_bus_audio_edit.cpp
+    src/core/audio_edit.cpp
+    src/core/command_bus_samples.cpp
+    src/core/command_bus_sampler.cpp
+    src/core/command_bus_player.cpp
+    src/core/sampler_zones.cpp
+    src/core/wav_smpl.cpp
+    src/core/zone_json.cpp
+    src/core/sound_pack.cpp
+    src/core/sfz_import.cpp
+    src/core/sound_catalog.cpp
+    src/core/sound_library.cpp
+    src/core/sample_analysis.cpp
+    src/core/device_gesture.cpp
     src/core/wav_io.cpp
     src/core/project_io.cpp
     src/core/project_session.cpp
@@ -56,6 +79,8 @@ add_library(baccan_core STATIC
     src/core/param_text.cpp
     src/core/loudness.cpp
     src/core/tempo_map.cpp
+    src/core/harmony_analysis.cpp
+    src/core/project_harmony.cpp
     src/core/midi_file.cpp
     src/core/user_presets.cpp
     src/core/zip_archive.cpp
@@ -63,6 +88,11 @@ add_library(baccan_core STATIC
     src/core/audio_codecs.cpp
     src/core/base64.cpp
     src/core/audio_stretch.cpp
+    src/core/clip_tempo.cpp
+    src/core/command_bus_tempo.cpp
+    src/core/pitch_edit.cpp
+    src/core/command_bus_tune.cpp
+    src/core/sha256.cpp
     src/core/flp_reader.cpp
     src/core/flp_import.cpp
 )
@@ -79,6 +109,13 @@ if(BACCAN_WITH_FFMPEG)
     target_link_libraries(baccan_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(baccan_core PUBLIC BACCAN_HAVE_FFMPEG=1)
 endif()
+
+# --------------------------------------------------------------------------------------------
+# baccan_tune — pitch tracking, note segmentation and the pitch-edit model (Baccan Tune), no UI /
+# audio deps
+# --------------------------------------------------------------------------------------------
+add_subdirectory(src/tune)
+target_link_libraries(baccan_core PUBLIC baccan_tune) # the clip model carries tune::PitchEdit
 
 # --------------------------------------------------------------------------------------------
 # baccan_audio — real-time DSP engine, graph, built-in devices, CLAP/VST3 host, MCP & Extensions
@@ -104,7 +141,14 @@ add_library(baccan_audio STATIC
     src/plugins/sandbox_host.cpp
     src/audio/recording_session.cpp
     src/audio/track_render.cpp
+    src/audio/tune_service.cpp
+    src/audio/tune_render.cpp
+    src/audio/audio_edit_service.cpp
+    src/audio/sampler_service.cpp
+    src/audio/player_service.cpp
+    src/audio/tempo_stretch.cpp
     src/audio/master_analysis.cpp
+    src/audio/port_labels.cpp
     src/audio/automation_recorder.cpp
     src/audio/midi_learn.cpp
     src/audio/device_presets.cpp
@@ -113,7 +157,18 @@ add_library(baccan_audio STATIC
     src/plugins/plugin_scanner.cpp
     src/plugins/wine_plugins.cpp
     src/ai/mcp_server.cpp
+    src/ai/mcp_refusals.cpp
+    src/ai/mcp_schema.cpp
+    src/ai/mcp_compose.cpp
+    src/ai/mcp_listen.cpp
+    src/ai/mcp_app.cpp
+    src/ai/mcp_drums.cpp
+    src/ai/mcp_sampler.cpp
+    src/ai/mcp_player.cpp
+    src/ai/mcp_audio_edit.cpp
     src/ai/mcp_http.cpp
+    src/ai/mcp_tune.cpp
+    src/ai/tune_harmony.cpp
     src/ai/ai_dsp_worker_pool.cpp
     src/extensions/extension_manager.cpp
 )
@@ -132,14 +187,26 @@ add_library(baccan_ui STATIC
     src/ui/window_title.cpp
     src/ui/theme.cpp
     src/ui/panel_host.cpp
+    src/ui/instrument_windows.cpp
     src/ui/widgets.cpp
+    src/ui/param_widgets.cpp
     src/ui/panels/transport_bar.cpp
     src/ui/panels/timeline_view.cpp
+    src/ui/panels/timeline_tempo.cpp
     src/ui/panels/mixer_view.cpp
     src/ui/panels/loudness_panel.cpp
     src/ui/panels/device_panel.cpp
+    src/ui/panels/drum_pad_view.cpp
     src/ui/panels/piano_roll_view.cpp
+    src/ui/panels/pitch_editor_view.cpp
+    src/ui/panels/pitch_editor_harmony.cpp
+    src/ui/panels/audio_editor_view.cpp
+    src/ui/panels/sampler_view.cpp
+    src/ui/panels/sampler_view_sound.cpp
+    src/ui/panels/player_view.cpp
     src/ui/panels/plugin_window.cpp
+    src/ui/panels/plugin_editors.cpp
+    src/ui/input_picker.cpp
     src/ui/panels/browser_panel.cpp
     src/ui/settings_window.cpp
     src/ui/renderer_gl.cpp
@@ -163,6 +230,11 @@ add_executable(baccan-plugin-worker worker/plugin_worker_main.cpp)
 target_link_libraries(baccan-plugin-worker PRIVATE baccan_audio baccan::warnings)
 target_compile_options(baccan-plugin-worker PRIVATE -fno-rtti) # same ABI as baccan_audio (no typeinfo for its classes)
 
+# Builds and verifies the sound catalogue (tools/sound_catalog.py); not installed.
+add_executable(baccan-catalog-check tools/catalog_check/main.cpp)
+target_link_libraries(baccan-catalog-check PRIVATE baccan_audio baccan::warnings)
+target_compile_options(baccan-catalog-check PRIVATE -fno-rtti)
+
 add_library(hello_baccan_ext MODULE
     extensions/examples/hello_baccan_ext/hello_baccan_ext.cpp)
 target_include_directories(hello_baccan_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -175,6 +247,9 @@ set_target_properties(hello_baccan_ext PROPERTIES
 
 add_subdirectory(plugins/baccan-synth)
 add_subdirectory(plugins/baccan-fx)
+if(TARGET baccan::fx_ui)
+    target_link_libraries(baccan_ui PRIVATE baccan::fx_ui) # M26: analyzer editors
+endif()
 add_subdirectory(plugins/baccan-drums)
 
 include(GNUInstallDirs)
@@ -193,7 +268,7 @@ install(FILES packaging/${BACCAN_APP_ID}.mime.xml
 # Documentation (Help → User Guide looks in <prefix>/share/doc/baccan-studio) and the demo project.
 install(FILES README.md LICENSE CHANGELOG.md
         docs/USER_GUIDE.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
-        docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md
+        docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md docs/VOICE_AND_EQ.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
 install(PROGRAMS packaging/yabridge/install_yabridge.sh

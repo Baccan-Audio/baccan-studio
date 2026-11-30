@@ -1,68 +1,142 @@
+<div align="center">
+
+<img src="packaging/io.github.Baccan_Audio.BaccanStudio.svg" width="120" alt="Baccan Studio logo: a ship's helm with a waveform at its hub">
+
 # Baccan Studio
 
-> **Open-source Linux DAW** — C++20, fully GPU-accelerated UI, lock-free real-time audio engine for PipeWire/JACK.
+**A free, native digital audio workstation for Linux.**
 
-![status](https://img.shields.io/badge/status-pre--alpha-orange) ![target](https://img.shields.io/badge/target-v0.1.0--alpha-blue) ![platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational) ![license](https://img.shields.io/badge/license-GPL--3.0-green)
+Write, record, mix and master with a GPU-accelerated interface, a real-time safe audio engine, the plugins you already own, and an AI-ready control interface.
+
+![status](https://img.shields.io/badge/status-alpha-orange) ![platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational) ![license](https://img.shields.io/badge/license-GPL--3.0-green) ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
+
+[Features](#features) •
+[Install](#install) •
+[User guide](docs/USER_GUIDE.md) •
+[Documentation](docs/README.md) •
+[Roadmap](ROADMAP.md) •
+[Contributing](CONTRIBUTING.md)
+
+<img src="media/screenshots/main.png" alt="Baccan Studio with the timeline, piano roll, mixer and device rack open on the demo song" width="100%">
+
+</div>
 
 ---
 
-## ⚓ Why "Baccan"?
+## What is Baccan Studio?
 
-The name **Baccan Studio** comes from the Genoese (*zeneize*) word **baccàn**, a word with a double meaning that fits a music workstation perfectly: on one side it evokes *"baccano"* — racket, noise, sonic energy — but in the Ligurian maritime tradition **o Baccàn** is above all **the captain**, the one who holds the helm and commands the ship — a direct nod to the **Master** bus and to total control over your own sound.
+Baccan Studio is a **digital audio workstation (DAW)**: a program for making music on a computer. You write melodies and drums, record vocals and instruments, shape sounds with synthesizers and effects, balance everything in a mixer and export the finished song.
 
----
+It is built **for Linux first**, in C++20, rather than ported to it. It borrows the habits producers already know:
 
-## Vision
+- from **FL Studio**, flexible windows: every main view and every plugin editor can be detached into its own native window, across as many monitors as you have;
+- from **Bitwig and Ableton**, a tidy mixer: every track has exactly one channel strip, and shared effects live on Aux returns fed by pre- or post-fader sends.
 
-Baccan Studio is a native Linux Digital Audio Workstation that combines the best of two worlds:
+> **Alpha software.** Baccan Studio works and is used to make music, but it is young: expect rough edges, and file-format changes between versions. Keep backups of projects you care about.
 
-- **FL Studio-style window management** — every main view (Timeline, Mixer, Piano Roll, Browser) and every plugin window can be *detached* at any time as an independent native OS window, across multi-monitor setups.
-- **Bitwig / Ableton-style tidy track & mixer architecture** — automatic **1:1** link between every Timeline track and its Mixer channel, alongside dedicated **Aux / Return tracks** for parallel effects via **Pre/Post-Fader Sends**.
+## Features
 
-### The four pillars
+### Write
 
-| # | Pillar | In short |
-|---|--------|----------|
-| 1 | **Lock-free real-time audio engine** | PipeWire/JACK (+ ALSA fallback), 3-stage DAG: Source → Aux → Master |
-| 2 | **GPU-accelerated multi-viewport UI** | SDL3 + Vulkan/OpenGL + Dear ImGui (docking), X11 embedding for native and Windows plugins via yabridge |
-| 3 | **Baccan Extension SDK** | Stable, versioned C ABI for third-party extensions without recompiling the core |
-| 4 | **Two-layer AI** | Embedded **MCP** server for semantic control of the DAW + async worker pool for heavy DSP/AI jobs |
+- Timeline with MIDI and audio clips, split / merge / trim, fades, markers and a loop region.
+- Piano Roll with velocity, glide notes, quantize, and controller lanes: pitch bend, aftertouch, mod wheel and any CC.
+- Tempo map with tempo ramps and time-signature changes; MIDI file import and export.
+- **Baccan Player:** play instruments from sound packs and SFZ libraries with one click, always with the names of the people who made them ([docs/PLAYER.md](docs/PLAYER.md)).
+- **Baccan Sampler:** record or load any sound and play it: slicing, multisample zones, envelopes, filter, modulation and credits for the authors of every sample ([docs/SAMPLER.md](docs/SAMPLER.md)).
+- Built-in multi-wave synth, drum machine, EQ, compressor, reverb, delay and chorus, plus four analyzers with their own editors: spectrum and spectrogram, oscilloscope with zoom and freeze, stereo vectorscope with correlation, and peak / RMS / true-peak meters.
+- Automation you draw or record by moving a knob, and MIDI learn for hardware controllers.
 
-## Tech stack
+### Mix
 
-- **Language:** C++20 (`-Wall -Wextra -Werror`, no exceptions/RTTI in the real-time DSP path) — namespace `baccan`
-- **Build:** CMake ≥ 3.25 + Ninja, dependencies via `FetchContent` / submodules
-- **UI:** SDL3, Vulkan (OpenGL 4.6 fallback), Dear ImGui *docking branch*
-- **Audio/MIDI:** libjack (PipeWire via `pipewire-jack`), ALSA fallback
-- **Plugins:** CLAP (priority 1), VST3, Windows plugins via **yabridge** (Kontakt, Nexus…)
-- **Serialization / IPC:** nlohmann/json, JSON-RPC 2.0 / MCP over stdio, Unix socket, HTTP SSE
+- Group buses, Aux returns, pre/post-fader sends, solo and mute that follow the routing.
+- Sidechain on any effect with a key input; automatic plugin delay compensation.
+- Loudness meter (LUFS, loudness range, true peak) and a Master spectrum.
+- Freeze, bounce to a new track and stem export.
 
-## Project status
+### Plugins
 
-🚧 **Alpha (`v0.3.0` in preparation).** Baccan Studio is a working DAW: write songs with the built-in synth and effects, host CLAP/VST3 and Windows plugins, record, automate, import FL Studio projects and drive everything over MCP. Start with the [**User guide**](docs/USER_GUIDE.md); the plan is in the [**ROADMAP**](ROADMAP.md).
+- **CLAP** and **VST3**, scanned in a separate process, so a plugin that crashes during the scan does not take Baccan down.
+- **Windows plugins** (Kontakt, Nexus, …) through Wine and [yabridge](https://github.com/robbert-vdh/yabridge).
 
-## Documentation
+### Record, import, export
 
-| Document | Content |
-|----------|---------|
-| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | **User guide**: projects, plugins, recording, export, MCP |
-| [SPEC.md](SPEC.md) | Technical specification v0.1 (canonical) |
-| [ROADMAP.md](ROADMAP.md) | Milestones, checklists and acceptance criteria up to v0.1.0-alpha |
-| [CHANGELOG.md](CHANGELOG.md) | Change history |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Conventions, workflow, how to keep roadmap and docs up to date |
-| [AGENTS.md](AGENTS.md) | Binding rules for AI agents working on the code |
-| [docs/](docs/README.md) | Technical docs (architecture, audio engine, UI, plugins, AI, SDK) |
+- Multi-input recording with count-in, punch and input monitoring.
+- Import FL Studio `.flp` projects, MIDI files and most audio formats (WAV, MP3, FLAC, Ogg, AAC, ALAC, Opus, …).
+- Export WAV, FLAC, Ogg, Opus, MP3 and AAC, rendered offline at full speed.
+- One-file `.baccan` projects (the song and its audio), autosave and crash recovery, unlimited undo.
 
-## Build
+### Drivable by AI
 
-Requirements and per-distro packages: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+- An embedded **MCP server** lets an AI assistant such as Claude inspect the session, add tracks, write notes, set plugin parameters by name, record and render. Every change is undoable, exactly like a mouse edit.
+- The same interface is available from a terminal with `tools/baccan_ctl.py`.
+- A stable C ABI for third-party **extensions** ([Extension SDK](docs/EXTENSION_SDK.md)).
+
+## Install
+
+Baccan Studio needs **PipeWire** (with `pipewire-jack`), **JACK** or **ALSA** for sound, and a **Vulkan** or **OpenGL 4.6** driver for the interface.
+
+**AppImage** (no installation): download it from the [latest release](https://github.com/Baccan-Audio/baccan-studio/releases/latest), then
 
 ```bash
+chmod +x Baccan-Studio-*.AppImage
+./Baccan-Studio-*.AppImage
+```
+
+**From source:** requirements and per-distribution packages are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+```bash
+git clone --recursive https://github.com/Baccan-Audio/baccan-studio
+cd baccan-studio
 cmake --preset release
 cmake --build --preset release
 ctest --preset release
 ./build/release/baccan-studio
 ```
+
+Other packaging options (Flatpak, Windows plugins, yabridge) are described in [docs/PACKAGING.md](docs/PACKAGING.md).
+
+## Getting started
+
+The welcome song ("Scrapyard Orbit") loads on the first start: press **Space** to hear it. Then:
+
+1. **File → New**, then **+ MIDI Clip**, and double-click the clip to draw notes in the Piano Roll.
+2. Shape the sound in the **Device Rack** and balance it in the **Mixer**.
+3. `Ctrl+S` saves the project; **File → Export Audio…** (`Ctrl+E`) renders the song.
+
+The [user guide](docs/USER_GUIDE.md) goes from here to a finished track.
+
+## How it works
+
+Four ideas shape the code:
+
+| Idea | In short |
+|------|----------|
+| **Lock-free, real-time safe audio engine** | The audio thread never allocates, locks or waits; it talks to the rest of the app through lock-free queues and immutable execution plans. |
+| **One command path** | Every change to a project, from the mouse, an AI assistant or an extension, goes through a single `CommandBus` and is undoable. |
+| **GPU-accelerated multi-window UI** | SDL3, Vulkan (OpenGL fallback) and Dear ImGui with docking; plugin editors are embedded through X11. |
+| **Stable extension API** | A versioned C ABI lets third parties extend Baccan without recompiling it. |
+
+The details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/AUDIO_ENGINE.md](docs/AUDIO_ENGINE.md).
+
+## Documentation
+
+| Document | Content |
+|----------|---------|
+| [User guide](docs/USER_GUIDE.md) | Projects, making music, plugins, recording, export, MCP, shortcuts, troubleshooting |
+| [Technical docs](docs/README.md) | Architecture, audio engine, plugin hosting, MCP server, project format, SDK |
+| [SPEC.md](SPEC.md) | Technical specification with requirement IDs |
+| [ROADMAP.md](ROADMAP.md) | Milestones and what is planned next |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+| [AGENTS.md](AGENTS.md) | Binding rules for AI agents working on the code |
+
+## The name
+
+**Baccàn** is a Genoese (*zeneize*) word with two meanings that suit a music workstation. One is *baccano*: racket, noise, sonic energy. The other, in the Ligurian maritime tradition, is **the captain**, the one who holds the helm. The logo is a ship's helm with a waveform at its hub, and the Master bus is the wheelhouse. *On board, o Baccàn is in command.*
+
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first; the conventions are the ones in [AGENTS.md](AGENTS.md) (real-time safety, one command path, `-Wall -Wextra -Werror`, everything in English).
 
 ## License
 
@@ -74,4 +148,4 @@ Baccan Studio is free and will stay free. If you find it useful and want to help
 
 ---
 
-<sub>Made in Genoa (in spirit) by Daino Selvatico. *On board, o Baccàn is in command.*</sub>
+<sub>Made in Genoa (in spirit) by Daino Selvatico.</sub>

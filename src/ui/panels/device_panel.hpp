@@ -4,6 +4,8 @@
 #include "audio/midi_learn.hpp"
 #include "core/command_bus.hpp"
 #include "ui/panel.hpp"
+#include "ui/panels/drum_pad_view.hpp"
+#include "ui/panels/plugin_editors.hpp"
 #include "ui/panels/plugin_window.hpp"
 
 #include <functional>
@@ -25,6 +27,11 @@ public:
     void set_plugin_window_manager(panels::PluginWindowManager* mgr) noexcept {
         plugin_windows_ = mgr;
     }
+    void set_plugin_editors(panels::PluginEditors* editors) noexcept { plugin_editors_ = editors; }
+    /// "Open Sampler" on a Baccan Sampler instrument.
+    void set_sampler_opener(std::function<void(std::uint32_t track_id)> open) { open_sampler_ = std::move(open); }
+    /// "Open Player" on a preset player instrument.
+    void set_player_opener(std::function<void(std::uint32_t track_id)> open) { open_player_ = std::move(open); }
 
     [[nodiscard]] const char* id() const override { return "device"; }
     [[nodiscard]] const char* title() const override { return "Device Rack"; }
@@ -48,12 +55,19 @@ public:
 
 private:
     void draw_parameters(audio::ChannelStrip& strip, audio::AudioDevice& device);
+    void draw_sampler_summary(std::uint32_t track_id);
+    void draw_player_summary(std::uint32_t track_id);
+    /// One parameter knob with its value, MIDI learn menu and badge.
+    void draw_parameter(audio::ChannelStrip& strip, audio::AudioDevice& device,
+                        const audio::ParamInfo& info);
     void draw_piano_strip(std::uint32_t target_track_id);
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
+    panels::DrumPadView drum_pads_;
     audio::MidiLearn* midi_learn_ = nullptr;
     panels::PluginWindowManager* plugin_windows_ = nullptr;
+    panels::PluginEditors* plugin_editors_ = nullptr;
     std::uint32_t selected_track_id_ = 1;
     int selected_slot_index_ = -1; // -1 = Instrument, 0..3 = FX Insert
     // M22 user presets
@@ -64,6 +78,8 @@ private:
     int mouse_held_key_ = -1;
     std::array<bool, 128> key_down_{};
     std::function<void()> scan_handler_;
+    std::function<void(std::uint32_t)> open_sampler_;
+    std::function<void(std::uint32_t)> open_player_;
 };
 
 } // namespace baccan::ui

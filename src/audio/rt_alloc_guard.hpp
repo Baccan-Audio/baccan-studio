@@ -2,6 +2,18 @@
 
 #include <cstdint>
 
+/// Marks an audio-thread entry point for RealtimeSanitizer (preset `rtsan`, Clang >= 20): everything
+/// it calls is checked for allocations, locks and blocking system calls. Without the mark the
+/// sanitizer checks nothing. It goes after `noexcept`, on the declaration and the definition.
+#if defined(__clang__)
+#if __has_cpp_attribute(clang::nonblocking)
+#define BACCAN_NONBLOCKING [[clang::nonblocking]]
+#endif
+#endif
+#if !defined(BACCAN_NONBLOCKING)
+#define BACCAN_NONBLOCKING
+#endif
+
 namespace baccan::audio {
 
 /// Marks the calling thread as executing inside the real-time audio callback (SPEC §4.1).

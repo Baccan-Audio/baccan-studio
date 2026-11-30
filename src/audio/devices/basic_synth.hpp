@@ -127,6 +127,7 @@ private:
     // M22 performance controllers (RT thread only)
     float bend_semitones_{0.0F};  ///< pitch bend, +-kBendRangeSemitones
     float mod_wheel_{0.0F};       ///< CC1: adds vibrato depth
+    float pressure_{0.0F};        ///< M26 channel pressure: adds vibrato depth like the mod wheel (the larger wins)
     bool  sustain_down_{false};   ///< CC64
     static constexpr float kBendRangeSemitones = 2.0F;
 

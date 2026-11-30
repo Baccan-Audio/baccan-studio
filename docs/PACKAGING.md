@@ -37,8 +37,10 @@ packaging/appimage/build-appimage.sh [output-dir]
 
 Builds a Release configuration, installs it into an AppDir and runs
 [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy) (downloaded on first use). JACK/PipeWire,
-ALSA, Vulkan and OpenGL are deliberately **not** bundled: they must match the host's audio server
-and GPU driver. Windows plugins (Wine + yabridge) also stay on the host, so they work from an
+ALSA, Vulkan, OpenGL and GLib/GIO are deliberately **not** bundled: they must match the host's audio
+server, GPU driver and GIO modules (a bundled GLib breaks the host's `gvfs` modules). SDL3 is built
+by CMake as a shared library and is picked up by the script (`LD_LIBRARY_PATH`) so that it gets
+bundled. Windows plugins (Wine + yabridge) also stay on the host, so they work from an
 AppImage exactly as from a native install.
 
 **FFmpeg.** The audio layer links FFmpeg (`libavformat`, `libavcodec`, `libswresample`) for wide
@@ -55,9 +57,10 @@ development builds) so that JACK clients talk to PipeWire.
 ## Flatpak (experimental)
 
 `packaging/flatpak/io.github.Baccan_Audio.BaccanStudio.yml` is a development manifest. It has not
-been built on a real system yet and needs two things before it could go to Flathub: the SDL3
-archive checksum, and vendored dependencies (the CMake project downloads them with `FetchContent`,
-which is not allowed in the Flathub build sandbox). Inside the sandbox **Windows plugins cannot be
+been built on a real system yet (`flatpak-builder` and the 24.08 runtime are not available on the
+development machine) and needs vendored dependencies before it could go to Flathub: the CMake
+project downloads them, SDL3 included, with `FetchContent`, which is not allowed in the Flathub
+build sandbox. Inside the sandbox **Windows plugins cannot be
 used**: yabridge and Wine live on the host. Use the native or AppImage build for them.
 
 ## Windows plugin support (optional step)
@@ -82,4 +85,7 @@ pin can be dropped.
 ## Releases
 
 Tagging `vX.Y.Z` runs `.github/workflows/release.yml`, which builds the AppImage and attaches it to
-the GitHub release (see the workflow for details; it has not run yet).
+the GitHub release. The AppImage build was reproduced in an Ubuntu 24.04 container (the same steps
+as the workflow) and the result starts and renders with Vulkan on the host; the first run of the
+workflow itself on GitHub still needs the `SUBMODULES_TOKEN` secret while the plugin repositories
+are private.

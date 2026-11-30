@@ -1,5 +1,7 @@
 #include "plugins/vst3_abi.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -13,7 +15,14 @@ namespace {
 
 using namespace baccan::plugins::vst3;
 
-#if defined(BACCAN_TEST_YABRIDGE_MARKER)
+#if defined(BACCAN_TEST_VST3_SIDECHAIN_FX)
+// M24 host test variant: an effect with an auxiliary (sidechain) input bus and 100 samples of
+// latency. out = in * 0.1 while the key peaks above 0.5, else in; delayed by kLatency samples.
+constexpr auto kTestVst3Cid =
+    make_tuid(0xBACCAA03U, 0x11223344U, 0x55667788U, 0x99AABBCCU);
+constexpr const char* kTestVst3Name = "Baccan Sidechain Test FX";
+constexpr bool kSidechainFx = true;
+#elif defined(BACCAN_TEST_YABRIDGE_MARKER)
 extern "C" __attribute__((used)) const char kYabridgeMarker[] =
     "libyabridge-vst3.so yabridge_version_test_marker";
 constexpr auto kTestVst3Cid =
@@ -24,6 +33,10 @@ constexpr auto kTestVst3Cid =
     make_tuid(0xBACCAA01U, 0x11223344U, 0x55667788U, 0x99AABBCCU);
 constexpr const char* kTestVst3Name = "Baccan Native VST3 Synth";
 #endif
+#if !defined(BACCAN_TEST_VST3_SIDECHAIN_FX)
+constexpr bool kSidechainFx = false;
+#endif
+constexpr std::uint32_t kFxLatency = 100;
 
 struct DummyVst3StateBlob {
     std::uint32_t magic{0x56535433U}; // "VST3"
@@ -198,25 +211,28 @@ public:
     tresult setIoMode(int32 /*mode*/) override { return kResultOk; }
 
     int32 getBusCount(int32 type, int32 dir) override {
+        if (kSidechainFx && type == kAudio) {
+            return dir == kInput ? 2 : 1; // main + sidechain in, main out
+        }
         if (type == kAudio && dir == kOutput) {
             return 1;
         }
-        if (type == kEvent && dir == kInput) {
+        if (!kSidechainFx && type == kEvent && dir == kInput) {
             return 1;
         }
         return 0;
     }
 
     tresult getBusInfo(int32 type, int32 dir, int32 index, BusInfo& bus) override {
-        if (index != 0) {
+        if (index < 0 || index > ((kSidechainFx && type == kAudio && dir == kInput) ? 1 : 0)) {
             return kInvalidArgument;
         }
         bus = {};
         bus.media_type    = type;
         bus.direction     = dir;
         bus.channel_count = (type == kAudio) ? 2 : 1;
-        bus.bus_type      = kMain;
-        ascii_to_utf16("Main", bus.name, 128);
+        bus.bus_type      = index == 1 ? kAux : kMain;
+        ascii_to_utf16(index == 1 ? "Sidechain" : "Main", bus.name, 128);
         return kResultOk;
     }
 
@@ -285,7 +301,7 @@ public:
         return (symbolic_sample_size == kSample32) ? kResultTrue : kResultFalse;
     }
 
-    uint32 getLatencySamples() override { return 0; }
+    uint32 getLatencySamples() override { return kSidechainFx ? kFxLatency : 0U; }
 
     tresult setupProcessing(ProcessSetup& setup) override {
         sample_rate_ = (setup.sample_rate > 1000.0) ? setup.sample_rate : 48000.0;
@@ -295,6 +311,28 @@ public:
     tresult setProcessing(TBool /*state*/) override { return kResultOk; }
 
     tresult process(ProcessData& data) override {
+        if (kSidechainFx) {
+            if (data.num_outputs < 1 || data.outputs == nullptr || data.num_inputs < 1 || data.inputs == nullptr) {
+                return kResultOk;
+            }
+            const bool has_key = data.num_inputs > 1 && data.inputs[1].channel_buffers32 != nullptr &&
+                                 data.inputs[1].num_channels >= 2;
+            for (int32 f = 0; f < data.num_samples; ++f) {
+                float key = 0.0F;
+                if (has_key) {
+                    key = std::max(std::fabs(data.inputs[1].channel_buffers32[0][f]),
+                                   std::fabs(data.inputs[1].channel_buffers32[1][f]));
+                }
+                const float gain = key > 0.5F ? 0.1F : 1.0F;
+                for (int c = 0; c < 2; ++c) {
+                    const float v = data.inputs[0].channel_buffers32[c][f] * gain;
+                    data.outputs[0].channel_buffers32[c][f] = ring_[c][ring_pos_];
+                    ring_[c][ring_pos_] = v;
+                }
+                ring_pos_ = (ring_pos_ + 1U) % kFxLatency;
+            }
+            return kResultOk;
+        }
         if (data.input_parameter_changes != nullptr) {
             const int32 nparams = data.input_parameter_changes->getParameterCount();
             for (int32 i = 0; i < nparams; ++i) {
@@ -315,6 +353,7 @@ public:
                             sustain_ = val >= 0.5;
                             if (!sustain_ && release_pending_) {
                                 note_on_ = false;
+                                held_.fill(false);
                                 release_pending_ = false;
                             }
                         } else if (q->getParameterId() == 101U) {
@@ -331,12 +370,18 @@ public:
                 Event ev{};
                 if (data.input_events->getEvent(i, ev) == kResultOk) {
                     if (ev.type == 0U) { // kNoteOnEvent
-                        note_on_ = (ev.note_on.velocity > 0.0F);
+                        if (ev.note_on.pitch >= 0 && ev.note_on.pitch < 128) {
+                            held_[static_cast<std::size_t>(ev.note_on.pitch)] = ev.note_on.velocity > 0.0F;
+                        }
+                        note_on_ = std::any_of(held_.begin(), held_.end(), [](bool h) { return h; });
                     } else if (ev.type == 1U) { // kNoteOffEvent
                         if (sustain_) {
                             release_pending_ = true; // held by the pedal
                         } else {
-                            note_on_ = false;
+                            if (ev.note_off.pitch >= 0 && ev.note_off.pitch < 128) {
+                                held_[static_cast<std::size_t>(ev.note_off.pitch)] = false;
+                            }
+                            note_on_ = std::any_of(held_.begin(), held_.end(), [](bool h) { return h; });
                         }
                     }
                 }
@@ -462,10 +507,13 @@ private:
     double              color_{0.5};
     std::uint32_t       patch_id_{99U};
     bool                note_on_{false};
+    std::array<bool, 128> held_{}; ///< keys currently held
     bool                sustain_{false};
     bool                release_pending_{false};
     double              bend_{0.5};
     double              phase_{0.0};
+    std::array<std::array<float, kFxLatency>, 2> ring_{};
+    std::uint32_t       ring_pos_{0};
 };
 
 class DummyVst3Factory final : public IPluginFactory2 {
@@ -523,7 +571,7 @@ public:
         std::snprintf(info->category, sizeof(info->category), "%s", kVstAudioEffectClass);
         std::snprintf(info->name, sizeof(info->name), "%s", kTestVst3Name);
         std::snprintf(info->sub_categories, sizeof(info->sub_categories), "%s",
-                      "Instrument|Synth");
+                      kSidechainFx ? "Fx" : "Instrument|Synth");
         std::snprintf(info->vendor, sizeof(info->vendor), "%s", "Baccan Test Suite");
         std::snprintf(info->version, sizeof(info->version), "%s", "1.0.0");
         std::snprintf(info->sdk_version, sizeof(info->sdk_version), "%s", "VST 3.7");

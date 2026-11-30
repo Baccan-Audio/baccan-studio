@@ -34,6 +34,9 @@ public:
     }
     /// M25: automation recording (the "Auto" button cycles Off / Write / Touch).
     void set_automation_recorder(audio::AutomationRecorder* recorder) { automation_ = recorder; }
+    /// Space bar: play / pause, but while a take is being recorded it stops the recording and
+    /// puts the take on the timeline (pausing alone would leave the capture running).
+    void toggle_play_or_stop_recording();
     /// Count-in / punch toggles (persisted by the owner via the getters).
     bool count_in = false;
     bool punch = false;

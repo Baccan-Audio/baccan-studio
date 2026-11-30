@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iterator>
+#include <optional>
+#include <vector>
 #include <utility>
 
 namespace baccan::core {
@@ -43,7 +46,101 @@ std::vector<std::pair<std::uint32_t, float>> default_params_for_builtin(std::str
     return {};
 }
 
+/// Every decoded audio buffer a project holds (clips, frozen clips, sample slots), sorted, once;
+/// the zones of the player banks in `skip` are left out.
+std::vector<const AudioClipBuffer*> audio_of(const ProjectModel& project,
+                                             const std::vector<const void*>& skip = {}) {
+    std::vector<const AudioClipBuffer*> out;
+    const auto device = [&out, &skip](const std::optional<DeviceInstanceModel>& d) {
+        if (d.has_value() && !(d->bank != nullptr && std::ranges::binary_search(skip, d->bank.get()))) {
+            for (const SampleSlotModel& s : d->slots()) {
+                out.push_back(s.source.get());
+                out.push_back(s.buffer.get());
+            }
+        }
+    };
+    for (const TrackModel& t : project.tracks) {
+        for (const std::vector<ClipModel>* clips : {&t.clips, &t.frozen_clips}) {
+            for (const ClipModel& c : *clips) {
+                out.push_back(c.audio_buffer.get());
+                out.push_back(c.unstretched_audio.get());
+            }
+        }
+        device(t.instrument);
+        std::ranges::for_each(t.inserts, device);
+    }
+    std::ranges::for_each(project.master.inserts, device);
+    std::ranges::sort(out);
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    std::erase(out, nullptr);
+    return out;
+}
+
+/// The player banks a project holds, sorted.
+std::vector<const void*> banks_of(const ProjectModel& project) {
+    std::vector<const void*> out;
+    const auto device = [&out](const std::optional<DeviceInstanceModel>& d) {
+        if (d.has_value() && d->bank != nullptr) {
+            out.push_back(d->bank.get());
+        }
+    };
+    for (const TrackModel& t : project.tracks) {
+        device(t.instrument);
+        std::ranges::for_each(t.inserts, device);
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+std::uint64_t bytes_of(const AudioClipBuffer& b) noexcept {
+    return (static_cast<std::uint64_t>(b.samples_l.size()) + b.samples_r.size()) * sizeof(float);
+}
+
 } // namespace
+
+std::vector<const AudioClipBuffer*> CommandBus::changed_audio(const ProjectModel& before, const ProjectModel& after) {
+    // A bank both hold is the same audio on both sides (banks never change): not walked (a knob
+    // turned on a player with thousands of zones stays cheap).
+    const std::vector<const void*> banks_before = banks_of(before);
+    const std::vector<const void*> banks_after = banks_of(after);
+    std::vector<const void*> shared;
+    std::ranges::set_intersection(banks_before, banks_after, std::back_inserter(shared));
+    const std::vector<const AudioClipBuffer*> a = audio_of(before, shared);
+    const std::vector<const AudioClipBuffer*> b = audio_of(after, shared);
+    std::vector<const AudioClipBuffer*> out;
+    std::ranges::set_symmetric_difference(a, b, std::back_inserter(out));
+    return out;
+}
+
+void CommandBus::trim_history_audio() {
+    std::optional<std::vector<const AudioClipBuffer*>> current; // made only when needed
+    const auto count = [&]() {
+        std::vector<const AudioClipBuffer*> held;
+        for (const std::vector<UndoEntry>* stack : {&undo_stack_, &redo_stack_}) {
+            for (const UndoEntry& e : *stack) {
+                held.insert(held.end(), e.changed_audio.begin(), e.changed_audio.end());
+            }
+        }
+        std::ranges::sort(held);
+        held.erase(std::unique(held.begin(), held.end()), held.end());
+        std::uint64_t bytes = 0;
+        if (!held.empty() && !current.has_value()) {
+            current = audio_of(model_);
+        }
+        for (const AudioClipBuffer* b : held) {
+            if (!std::ranges::binary_search(*current, b)) {
+                bytes += bytes_of(*b);
+            }
+        }
+        return bytes;
+    };
+    history_audio_bytes_ = count();
+    while (history_audio_bytes_ > undo_audio_budget_ && undo_stack_.size() > 1) {
+        undo_stack_.erase(undo_stack_.begin()); // the oldest; the newest step always stays
+        ++dropped_for_memory_;
+        history_audio_bytes_ = count();
+    }
+}
 
 CommandBus::CommandBus(ProjectModel initial_model)
     : model_(std::move(initial_model)) {
@@ -51,8 +148,10 @@ CommandBus::CommandBus(ProjectModel initial_model)
 
 void CommandBus::reset_model(ProjectModel new_model) {
     model_ = std::move(new_model);
+    ++generation_;
     undo_stack_.clear();
     redo_stack_.clear();
+    history_audio_bytes_ = 0;
     last_coalesce_key_ = 0;
     notify_listener();
 }
@@ -115,13 +214,17 @@ bool CommandBus::execute(std::string description, const ProjectMutation& mutate,
     if (violates_freeze_lock(model_, candidate)) {
         return false;
     }
+    keep_natural_source_offsets(model_, candidate); // D-022: a tempo edit does not move trimmed audio
 
     if (coalesce_key != 0 && coalesce_key == last_coalesce_key_ && !undo_stack_.empty() &&
         undo_stack_.back().coalesce_key == coalesce_key) {
         model_ = candidate;
-        undo_stack_.back().after = std::move(candidate);
-        undo_stack_.back().description = std::move(description);
+        UndoEntry& back = undo_stack_.back();
+        back.after = std::move(candidate);
+        back.description = std::move(description);
+        back.changed_audio = changed_audio(back.before, back.after);
         redo_stack_.clear();
+        trim_history_audio();
         notify_listener();
         return true;
     }
@@ -132,12 +235,14 @@ bool CommandBus::execute(std::string description, const ProjectMutation& mutate,
     entry.before = std::move(model_);
     model_ = candidate;
     entry.after = std::move(candidate);
+    entry.changed_audio = changed_audio(entry.before, entry.after);
 
     if (undo_stack_.size() >= kMaxUndoHistory) {
         undo_stack_.erase(undo_stack_.begin());
     }
     undo_stack_.push_back(std::move(entry));
     redo_stack_.clear();
+    trim_history_audio();
     last_coalesce_key_ = coalesce_key;
     notify_listener();
     return true;
@@ -184,6 +289,7 @@ bool CommandBus::undo() {
     undo_stack_.pop_back();
     model_ = entry.before;
     redo_stack_.push_back(std::move(entry));
+    trim_history_audio(); // what only the history holds changed with the current state
     last_coalesce_key_ = 0;
     notify_listener();
     return true;
@@ -197,6 +303,7 @@ bool CommandBus::redo() {
     redo_stack_.pop_back();
     model_ = entry.after;
     undo_stack_.push_back(std::move(entry));
+    trim_history_audio(); // what only the history holds changed with the current state
     last_coalesce_key_ = 0;
     notify_listener();
     return true;
@@ -248,6 +355,13 @@ std::uint32_t append_track(ProjectModel& proj, TrackCategory kind, const std::st
 }
 
 } // namespace
+
+namespace detail {
+std::uint32_t append_instrument_track(ProjectModel& project, const std::string& name,
+                                      std::string_view instrument_id) {
+    return append_track(project, TrackCategory::Instrument, name, 0x4FB3A6FF, std::string(instrument_id));
+}
+} // namespace detail
 
 std::uint32_t CommandBus::create_track(TrackCategory kind, std::string name,
                                        std::uint32_t color_rgba,
@@ -350,6 +464,19 @@ bool CommandBus::rename_track(std::uint32_t track_id, std::string new_name) {
             return false;
         }
         trk->name = name;
+        return true;
+    });
+}
+
+bool CommandBus::set_project_title(std::string title) {
+    if (title.empty()) {
+        return false;
+    }
+    return execute("Rename Project", [title = std::move(title)](ProjectModel& proj) {
+        if (proj.title == title) {
+            return false;
+        }
+        proj.title = title;
         return true;
     });
 }
@@ -488,33 +615,75 @@ bool CommandBus::unfreeze_track(std::uint32_t track_id) {
     });
 }
 
-std::uint32_t CommandBus::bounce_track(std::uint32_t track_id, ClipModel rendered_clip) {
+std::uint32_t CommandBus::bounce_track(std::uint32_t track_id, ClipModel rendered_clip,
+                                       const std::vector<std::uint32_t>& rendered_clip_ids) {
     std::uint32_t created = 0;
-    const bool ok = execute("Bounce Track", [&](ProjectModel& proj) {
-        const TrackModel* src = proj.find_track(track_id);
+    const bool ok = execute("Render in Place", [&](ProjectModel& proj) {
+        TrackModel* src = proj.find_track(track_id);
         if (src == nullptr || !src->is_source() || src->frozen || rendered_clip.audio_buffer == nullptr) {
             return false;
+        }
+        for (const std::uint32_t id : rendered_clip_ids) {
+            if (proj.find_clip(track_id, id) == nullptr) {
+                return false;
+            }
         }
         TrackModel copy;
         copy.track_id = proj.next_track_id++;
         copy.kind = TrackCategory::Audio;
-        copy.name = src->name + " (bounce)";
+        copy.name = src->name + " (render)";
         copy.color_rgba = src->color_rgba;
         copy.strip = src->strip;
+        copy.strip.mute = false;
         copy.output_track_id = src->output_track_id;
         copy.sends = src->sends;
+        // The render is taken before the fader: what moves fader, pan and sends goes with it.
+        // Instrument and insert automation is already in the audio.
+        for (AutomationLane lane : src->automation_lanes) {
+            if (lane.target_kind == AutomationTargetKind::DeviceParam) {
+                continue;
+            }
+            lane.lane_id = proj.next_lane_id++;
+            for (AutomationPoint& point : lane.points) {
+                point.point_id = proj.next_point_id++;
+            }
+            copy.automation_lanes.push_back(std::move(lane));
+        }
         rendered_clip.clip_id = proj.next_clip_id++;
         rendered_clip.kind = ClipKind::Audio;
+        rendered_clip.muted = false;
         copy.clips.push_back(std::move(rendered_clip));
         created = copy.track_id;
-        // Next to the original, which goes silent so the sound is not doubled (one undo step).
+        // What was rendered goes silent so that the sound is not doubled.
+        if (rendered_clip_ids.empty()) {
+            src->strip.mute = true;
+        } else {
+            for (const std::uint32_t id : rendered_clip_ids) {
+                proj.find_clip(track_id, id)->muted = true;
+            }
+        }
         const auto it = std::ranges::find_if(
             proj.tracks, [track_id](const TrackModel& t) { return t.track_id == track_id; });
-        it->strip.mute = true;
         proj.tracks.insert(it + 1, std::move(copy));
         return true;
     });
     return ok ? created : 0;
+}
+
+std::size_t CommandBus::set_clips_muted(const std::vector<ClipRef>& clips, bool muted) {
+    std::size_t changed = 0;
+    const bool ok = execute(muted ? "Mute Clips" : "Unmute Clips", [&](ProjectModel& proj) {
+        for (const ClipRef& ref : clips) {
+            const TrackModel* track = proj.find_track(ref.track_id);
+            ClipModel* clip = proj.find_clip(ref.track_id, ref.clip_id);
+            if (track != nullptr && !track->frozen && clip != nullptr && clip->muted != muted) {
+                clip->muted = muted;
+                ++changed;
+            }
+        }
+        return changed > 0;
+    });
+    return ok ? changed : 0;
 }
 
 bool CommandBus::set_sidechain(std::uint32_t track_id, int slot_index,
@@ -1055,7 +1224,8 @@ bool CommandBus::delete_marker(std::uint32_t marker_id) {
 
 std::uint32_t CommandBus::create_midi_clip(std::uint32_t track_id, std::string name,
                                            double start_beat, double length_beats,
-                                           std::vector<MidiNote> initial_notes) {
+                                           std::vector<MidiNote> initial_notes,
+                                           std::vector<ControllerLane> initial_controllers) {
     std::uint32_t created_id = 0;
     const bool ok = execute("Create MIDI Clip", [&](ProjectModel& proj) {
         TrackModel* trk = proj.find_track(track_id);
@@ -1076,6 +1246,20 @@ std::uint32_t CommandBus::create_midi_clip(std::uint32_t track_id, std::string n
             }
             clip.notes.push_back(note);
         }
+        for (ControllerLane lane : initial_controllers) { // M26: controllers recorded with the take
+            if (lane.points.empty()) {
+                continue;
+            }
+            if (lane.kind != ControllerKind::CC) {
+                lane.number = 0;
+            }
+            for (ControllerPoint& pt : lane.points) {
+                pt.point_id = proj.next_point_id++;
+                pt.value = std::clamp(pt.value, 0.0F, 1.0F);
+            }
+            std::ranges::stable_sort(lane.points, {}, &ControllerPoint::beat);
+            clip.controllers.push_back(std::move(lane));
+        }
         created_id = clip.clip_id;
         trk->clips.push_back(std::move(clip));
         return true;
@@ -1088,7 +1272,8 @@ std::uint32_t CommandBus::create_audio_clip(std::uint32_t track_id, std::string 
                                             std::string audio_path,
                                             std::shared_ptr<const AudioClipBuffer> audio_buffer,
                                             double source_offset_beats, double playback_rate,
-                                            bool preserve_pitch) {
+                                            bool preserve_pitch, SourceTempo source_tempo,
+                                            bool follow_tempo) {
     std::uint32_t created_id = 0;
     const bool ok = execute("Create Audio Clip", [&](ProjectModel& proj) {
         TrackModel* trk = proj.find_track(track_id);
@@ -1105,12 +1290,82 @@ std::uint32_t CommandBus::create_audio_clip(std::uint32_t track_id, std::string 
         clip.source_offset_beats = std::max(0.0, source_offset_beats);
         clip.playback_rate = playback_rate;
         clip.preserve_pitch = preserve_pitch;
+        clip.source_tempo = std::move(source_tempo);
+        clip.follow_tempo = follow_tempo && clip.source_tempo.known();
         prepare_clip_audio(clip, audio_buffer); // time-stretch rendering when needed (M16)
         created_id = clip.clip_id;
         trk->clips.push_back(std::move(clip));
         return true;
     });
     return ok ? created_id : 0;
+}
+
+CommandBus::HarmonyTracksResult CommandBus::create_harmony_tracks(std::uint32_t track_id, std::uint32_t clip_id,
+                                                                  const std::vector<HarmonyTrackSpec>& specs,
+                                                                  const std::string& group_name) {
+    HarmonyTracksResult result;
+    if (specs.empty() ||
+        std::ranges::any_of(specs, [](const HarmonyTrackSpec& s) { return s.pitch_edit == nullptr; })) {
+        return result;
+    }
+    const bool ok = execute(
+        specs.size() == 1 ? "Create Harmony Track" : "Create Harmony Tracks", [&](ProjectModel& proj) {
+            result = {};
+            const TrackModel* found = proj.find_track(track_id);
+            const ClipModel* found_clip = proj.find_clip(track_id, clip_id);
+            if (found == nullptr || found_clip == nullptr || found_clip->kind != ClipKind::Audio ||
+                found_clip->audio_buffer == nullptr) {
+                return false;
+            }
+            // Copies: adding tracks moves the originals.
+            const TrackModel source = *found;
+            const ClipModel clip = *found_clip;
+            std::uint32_t after = track_id;
+            // New tracks go right after the source, in order.
+            const auto place = [&proj, &after](std::uint32_t id) {
+                const auto by_id = [](std::uint32_t wanted) {
+                    return [wanted](const TrackModel& t) { return t.track_id == wanted; };
+                };
+                const auto it = std::ranges::find_if(proj.tracks, by_id(id));
+                TrackModel moved = std::move(*it);
+                proj.tracks.erase(it);
+                const auto anchor = std::ranges::find_if(proj.tracks, by_id(after));
+                proj.tracks.insert(anchor + 1, std::move(moved));
+                after = id;
+            };
+            std::uint32_t output = source.output_track_id;
+            if (!group_name.empty()) {
+                const std::uint32_t gid =
+                    append_track(proj, TrackCategory::Group, group_name, source.color_rgba, "");
+                proj.find_track(gid)->output_track_id = output;
+                place(gid);
+                result.group_track_id = gid;
+                output = gid;
+            }
+            for (const HarmonyTrackSpec& spec : specs) {
+                const std::uint32_t tid =
+                    append_track(proj, TrackCategory::Audio, spec.track_name, spec.color_rgba, "");
+                TrackModel* voice = proj.find_track(tid);
+                voice->strip.gain_db = std::clamp(source.strip.gain_db + spec.gain_db, -60.0F, 6.0F);
+                voice->strip.pan = std::clamp(spec.pan, -1.0F, 1.0F);
+                voice->output_track_id = output;
+                voice->sends = source.sends;
+                voice->input = source.input;
+                voice->input.monitor = false;
+                ClipModel copy = clip;
+                copy.clip_id = proj.next_clip_id++;
+                copy.name = spec.clip_name;
+                copy.pitch_edit = spec.pitch_edit;
+                result.voices.push_back({tid, copy.clip_id});
+                voice->clips.push_back(std::move(copy));
+                place(tid);
+            }
+            return true;
+        });
+    if (!ok) {
+        result = {};
+    }
+    return result;
 }
 
 bool CommandBus::move_resize_clip(std::uint32_t track_id, std::uint32_t clip_id,
@@ -1251,7 +1506,7 @@ bool CommandBus::set_controller_lane(std::uint32_t track_id, std::uint32_t clip_
         if (clip == nullptr || clip->kind != ClipKind::Midi) {
             return false;
         }
-        const std::uint8_t num = kind == ControllerKind::PitchBend ? 0 : std::min<std::uint8_t>(number, 127);
+        const std::uint8_t num = kind != ControllerKind::CC ? 0 : std::min<std::uint8_t>(number, 127);
         ControllerLane* lane = find_controller_lane(*clip, kind, num);
         if (points.empty()) {
             if (lane == nullptr) {
@@ -1285,7 +1540,7 @@ std::uint32_t CommandBus::add_controller_point(std::uint32_t track_id, std::uint
             if (clip == nullptr || clip->kind != ClipKind::Midi) {
                 return false;
             }
-            const std::uint8_t num = kind == ControllerKind::PitchBend ? 0 : std::min<std::uint8_t>(number, 127);
+            const std::uint8_t num = kind != ControllerKind::CC ? 0 : std::min<std::uint8_t>(number, 127);
             ControllerLane* lane = find_controller_lane(*clip, kind, num);
             if (lane == nullptr) {
                 clip->controllers.push_back({kind, num, {}});
@@ -1497,6 +1752,20 @@ bool CommandBus::remove_automation_lane(std::uint32_t track_id, std::uint32_t la
             trk->automation_lanes, [lane_id](const AutomationLane& l) { return l.lane_id == lane_id; });
         return erased > 0;
     });
+}
+
+std::size_t CommandBus::remove_all_automation(std::uint32_t track_id) {
+    std::size_t removed = 0;
+    const bool ok = execute("Delete All Automation", [track_id, &removed](ProjectModel& proj) {
+        for (TrackModel& trk : proj.tracks) {
+            if (track_id == 0 || trk.track_id == track_id) {
+                removed += trk.automation_lanes.size();
+                trk.automation_lanes.clear();
+            }
+        }
+        return removed > 0;
+    });
+    return ok ? removed : 0;
 }
 
 bool CommandBus::set_automation_lane_enabled(std::uint32_t track_id, std::uint32_t lane_id,

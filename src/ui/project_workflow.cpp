@@ -1,5 +1,6 @@
 #include "ui/project_workflow.hpp"
 
+#include "baccan/version.hpp"
 #include "core/project_io.hpp"
 
 #include <imgui.h>
@@ -74,15 +75,19 @@ void ProjectWorkflow::note_recent(const std::filesystem::path& file) {
     d_.settings_dirty = true;
 }
 
-bool ProjectWorkflow::save_to(const std::filesystem::path& file) {
+bool ProjectWorkflow::save_to(const std::filesystem::path& file, std::string* error_out) {
     core::ProjectModel snapshot = d_.bus.model();
     d_.engine.graph().capture_plugin_states(snapshot);
     std::string err;
     if (!core::save_project_file(snapshot, file, &err)) {
         d_.status = "Save error: " + err;
+        if (error_out != nullptr) {
+            *error_out = err;
+        }
         return false;
     }
     path_ = file;
+    d_.bus.break_coalescing(); // a later change is its own undo step: undo comes back to what was saved
     mark_saved();
     note_recent(file);
     d_.status = "Saved: " + file.filename().string();
@@ -107,6 +112,43 @@ bool ProjectWorkflow::load_from(const std::filesystem::path& file) {
     return true;
 }
 
+bool ProjectWorkflow::load_demo(const core::DemoSong& song) {
+    if (song.file == nullptr || song.file[0] == '\0') {
+        return false; // built-in loop
+    }
+    const char* base = SDL_GetBasePath();
+    const auto file = core::find_demo_file(
+        song, core::demo_search_dirs(base != nullptr ? std::filesystem::path(base) : std::filesystem::path()));
+    if (!file.has_value()) {
+        d_.status = std::string("Demo song not found: ") + song.title;
+        return false;
+    }
+    std::string err;
+    auto loaded = core::load_project_file(*file, &err);
+    if (!loaded.has_value()) {
+        d_.status = "Load error: " + err;
+        return false;
+    }
+    // Untitled on purpose: Save asks for a new name instead of overwriting the installed demo.
+    d_.bus.reset_model(std::move(*loaded));
+    path_.clear();
+    mark_saved();
+    d_.status = std::string("Loaded demo song: ") + song.title;
+    return true;
+}
+
+bool ProjectWorkflow::open_welcome_demo_if_due() {
+    if (!core::welcome_due(d_.settings.welcome_shown_for, kVersionMajor, kVersionMinor)) {
+        return false;
+    }
+    if (!load_demo(core::welcome_demo())) {
+        return false;
+    }
+    d_.settings.welcome_shown_for = core::welcome_stamp(kVersionMajor, kVersionMinor);
+    d_.settings_dirty = true;
+    return true;
+}
+
 void ProjectWorkflow::adopt_loaded_project(const std::filesystem::path& file) {
     path_ = file;
     mark_saved();
@@ -124,6 +166,38 @@ void ProjectWorkflow::ask_or_perform(Pending action) {
     open_unsaved_popup_ = true;
 }
 
+bool ProjectWorkflow::open_for_mcp(const std::filesystem::path& file, std::string& error) {
+    pending_ = {};
+    if (!load_from(file)) {
+        error = d_.status;
+        return false;
+    }
+    return true;
+}
+
+bool ProjectWorkflow::new_for_mcp(const std::string& demo, std::string& error) {
+    pending_ = {};
+    if (demo.empty()) {
+        perform({Kind::New, {}, {}});
+        return true;
+    }
+    for (const core::DemoSong& song : core::demo_catalog()) {
+        if (demo == song.id) {
+            if (song.file == nullptr || song.file[0] == '\0') {
+                perform({Kind::NewDemo, {}, demo}); // the built-in loop
+                return true;
+            }
+            if (load_demo(song)) {
+                return true;
+            }
+            error = d_.status;
+            return false;
+        }
+    }
+    error = "unknown demo: " + demo;
+    return false;
+}
+
 void ProjectWorkflow::perform(const Pending& action) {
     switch (action.kind) {
     case Kind::New:
@@ -132,12 +206,21 @@ void ProjectWorkflow::perform(const Pending& action) {
         mark_saved();
         d_.status = "New project";
         break;
-    case Kind::NewDemo:
-        d_.bus.reset_model(core::make_first_playable_demo_project());
-        path_.clear();
-        mark_saved();
-        d_.status = "Loaded First Playable Demo Song";
+    case Kind::NewDemo: {
+        const core::DemoSong* song = nullptr;
+        for (const core::DemoSong& d : core::demo_catalog()) {
+            if (action.demo_id == d.id) {
+                song = &d;
+            }
+        }
+        if (song == nullptr || !load_demo(*song)) {
+            d_.bus.reset_model(core::make_first_playable_demo_project());
+            path_.clear();
+            mark_saved();
+            d_.status = "Loaded First Playable Demo Song";
+        }
         break;
+    }
     case Kind::Open:
         (void)load_from(action.file);
         break;
@@ -149,12 +232,15 @@ void ProjectWorkflow::perform(const Pending& action) {
     }
 }
 
-void ProjectWorkflow::request_new() { ask_or_perform({Kind::New, {}}); }
-void ProjectWorkflow::request_new_demo() { ask_or_perform({Kind::NewDemo, {}}); }
-void ProjectWorkflow::request_open(const std::filesystem::path& file) {
-    ask_or_perform({Kind::Open, file});
+void ProjectWorkflow::request_new() { ask_or_perform({Kind::New, {}, {}}); }
+void ProjectWorkflow::request_new_demo() { ask_or_perform({Kind::NewDemo, {}, "first_playable"}); }
+void ProjectWorkflow::request_demo(const core::DemoSong& song) {
+    ask_or_perform({Kind::NewDemo, {}, song.id});
 }
-void ProjectWorkflow::request_quit() { ask_or_perform({Kind::Quit, {}}); }
+void ProjectWorkflow::request_open(const std::filesystem::path& file) {
+    ask_or_perform({Kind::Open, file, {}});
+}
+void ProjectWorkflow::request_quit() { ask_or_perform({Kind::Quit, {}, {}}); }
 
 void ProjectWorkflow::request_open_dialog() {
     // Ask about unsaved changes first only once a file was actually chosen (see poll()).
@@ -173,6 +259,24 @@ void ProjectWorkflow::save() {
 
 void ProjectWorkflow::save_as() {
     show_save_dialog(false);
+}
+
+bool ProjectWorkflow::save_for_mcp(const std::filesystem::path& requested, std::filesystem::path& saved,
+                                   std::string& error) {
+    if (requested.empty()) {
+        if (path_.empty()) {
+            error = "the project has never been saved: pass `path`";
+            return false;
+        }
+        if (core::is_legacy_project_file(path_)) {
+            error = "the project was opened from a legacy .baccan.json file: pass `path` to save it as .baccan";
+            return false;
+        }
+        saved = path_;
+    } else {
+        saved = std::filesystem::absolute(core::with_project_extension(requested));
+    }
+    return save_to(saved, &error);
 }
 
 void ProjectWorkflow::request_export() {
@@ -425,6 +529,23 @@ void ProjectWorkflow::check_recovery() {
     open_recovery_popup_ = !recoverable_.empty();
 }
 
+bool ProjectWorkflow::recover_autosave(const core::AutosaveInfo& info, std::string& error) {
+    auto loaded = core::load_project_file(info.project_file, &error);
+    if (!loaded.has_value()) {
+        return false;
+    }
+    d_.bus.reset_model(std::move(*loaded));
+    path_ = info.original_path;
+    saved_revision_ = d_.bus.revision() - 1; // recovered work counts as modified
+    autosaved_revision_ = saved_revision_;
+    d_.status = "Recovered autosave from " + format_time(info.saved_at_unix);
+    return true;
+}
+
+void ProjectWorkflow::refresh_recovery() {
+    recoverable_ = core::find_recoverable_autosaves(d_.config_dir, core::process_is_alive);
+}
+
 // ---- UI ---------------------------------------------------------------------------------------
 
 void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp) {
@@ -434,8 +555,16 @@ void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp)
     if (ImGui::MenuItem("New", "Ctrl+N")) {
         request_new();
     }
-    if (ImGui::MenuItem("New Demo Song (First Playable)")) {
-        request_new_demo();
+    if (ImGui::BeginMenu("Demo Songs")) {
+        for (const core::DemoSong& demo : core::demo_catalog()) {
+            if (ImGui::MenuItem(demo.title)) {
+                request_demo(demo);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", demo.description);
+            }
+        }
+        ImGui::EndMenu();
     }
     if (ImGui::MenuItem("Open...", "Ctrl+O")) {
         request_open_dialog();
@@ -697,12 +826,7 @@ void ProjectWorkflow::draw_recovery_modal() {
     const float fs = ImGui::GetFontSize();
     if (ImGui::Button("Recover", ImVec2(fs * 8.0F, 0.0F))) {
         std::string err;
-        if (auto loaded = core::load_project_file(newest.project_file, &err); loaded.has_value()) {
-            d_.bus.reset_model(std::move(*loaded));
-            path_ = newest.original_path;
-            saved_revision_ = d_.bus.revision() - 1; // recovered work counts as modified
-            autosaved_revision_ = saved_revision_;
-            d_.status = "Recovered autosave from " + format_time(newest.saved_at_unix);
+        if (recover_autosave(newest, err)) {
             for (const auto& info : recoverable_) {
                 core::remove_autosave(d_.config_dir, info.pid);
             }

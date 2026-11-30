@@ -6,7 +6,14 @@
 #include "baccan_drums/drum_machine_dsp.hpp"
 #define BACCAN_HAS_DRUMS_DSP 1
 #endif
+#if __has_include("baccan_sampler/sampler_device.hpp")
+#include "baccan_sampler/sampler_device.hpp"
+#include "baccan_sampler/player_device.hpp"
+#define BACCAN_HAS_SAMPLER_DSP 1
+#endif
+#include "baccan_fx/analyzers.hpp"
 #include "baccan_fx/fx_suite_dsp.hpp"
+#include "baccan_fx/voice.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -281,6 +288,29 @@ std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, b
     if (device_id == "baccan.compressor") {
         return std::make_unique<fx::BaccanCompressor>(is_on_aux);
     }
+    if (device_id == "baccan.voice") {
+        return std::make_unique<fx::BaccanVoice>();
+    }
+    if (device_id == "baccan.spectrum") {
+        return std::make_unique<fx::BaccanSpectrum>();
+    }
+    if (device_id == "baccan.scope") {
+        return std::make_unique<fx::BaccanScope>();
+    }
+    if (device_id == "baccan.vectorscope") {
+        return std::make_unique<fx::BaccanVectorscope>();
+    }
+    if (device_id == "baccan.meter") {
+        return std::make_unique<fx::BaccanMeter>();
+    }
+#ifdef BACCAN_HAS_SAMPLER_DSP
+    if (device_id == "baccan.sampler") {
+        return std::make_unique<sampler::BaccanSampler>();
+    }
+    if (device_id == "baccan.player") {
+        return std::make_unique<sampler::BaccanPlayer>();
+    }
+#endif
 #ifdef BACCAN_HAS_DRUMS_DSP
     if (device_id == "baccan.drums") {
         return std::make_unique<drums::BaccanDrums>();

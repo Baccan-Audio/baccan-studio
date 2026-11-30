@@ -1,6 +1,9 @@
 // M22: clip and track editing commands of the CommandBus.
 #include "core/command_bus.hpp"
 
+#include "core/audio_stretch.hpp"
+#include "core/pitch_edit.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -46,6 +49,11 @@ bool audio_continues(const ClipModel& a, const ClipModel& b, const TempoMap& map
         return false;
     }
     const double a_end = a.start_beat + a.length_beats;
+    if (clip_follows_tempo(a) || clip_follows_tempo(b)) { // D-022: offsets are beats of the source
+        return clip_follows_tempo(a) == clip_follows_tempo(b) && a.source_tempo == b.source_tempo &&
+               std::fabs(a_end - b.start_beat) < 1e-4 &&
+               std::fabs(a.source_offset_beats + a.length_beats - b.source_offset_beats) < 1e-4;
+    }
     // Real-time playback (D-017): the source advances with the timeline's seconds, measured in beats
     // at the base tempo.
     const double a_src_end =
@@ -86,6 +94,25 @@ void split_controllers(ClipModel& left, ClipModel& right, double d, ProjectModel
         }
     }
     std::erase_if(left.controllers, [](const ControllerLane& l) { return l.points.empty(); });
+}
+
+/// Baccan Tune: the pitch edit of audio clips merged into one. Notes are anchored to the source
+/// audio, so each clip keeps its own notes for the part it plays (see `tune::compose_edits`).
+std::shared_ptr<const tune::PitchEdit> merged_pitch_edit(const std::vector<ClipModel>& clips,
+                                                         const std::vector<std::size_t>& idx,
+                                                         const TempoMap& map) {
+    const std::shared_ptr<const tune::PitchEdit>& first = clips[idx.front()].pitch_edit;
+    const bool shared = std::ranges::all_of(idx, [&](std::size_t i) { return clips[i].pitch_edit == first; });
+    if (shared) {
+        return first; // e.g. rejoining an untouched split
+    }
+    std::vector<tune::EditWindow> windows;
+    for (const std::size_t i : idx) {
+        const ClipTuneMap m = clip_tune_map(clips[i], map);
+        windows.push_back({clips[i].pitch_edit.get(), m.window_start(), m.window_end()});
+    }
+    auto composed = tune::compose_edits(windows);
+    return composed.has_value() ? std::make_shared<const tune::PitchEdit>(std::move(*composed)) : nullptr;
 }
 
 /// Merges the clips at `idx` (indices into `clips`, any order) into the leftmost one; the others
@@ -167,6 +194,7 @@ void merge_into_first(ProjectModel& proj, std::vector<ClipModel>& clips, std::ve
             }
         }
     } else {
+        merged.pitch_edit = merged_pitch_edit(clips, idx, proj.transport.tempo_map());
         merged.fade_out_beats = clips[idx.back()].fade_out_beats;
         merged.fade_in_beats = std::min(merged.fade_in_beats, merged.length_beats);
         merged.fade_out_beats = std::min(merged.fade_out_beats, merged.length_beats - merged.fade_in_beats);
@@ -206,7 +234,8 @@ std::uint32_t CommandBus::merge_clips(std::uint32_t track_id, const std::vector<
             return trk->clips[a].start_beat < trk->clips[b].start_beat;
         });
         for (std::size_t k = 0; k < idx.size(); ++k) {
-            if (trk->clips[idx[k]].kind != trk->clips[idx[0]].kind) {
+            if (trk->clips[idx[k]].kind != trk->clips[idx[0]].kind ||
+                trk->clips[idx[k]].muted != trk->clips[idx[0]].muted) {
                 return false;
             }
             if (k > 0 && trk->clips[idx[0]].kind == ClipKind::Audio &&
@@ -242,7 +271,7 @@ int CommandBus::merge_track_clips(std::uint32_t track_id) {
             const ClipModel& c = trk->clips[pos];
             if (!run.empty()) {
                 const ClipModel& prev = trk->clips[run.back()];
-                const bool join = c.kind == prev.kind &&
+                const bool join = c.kind == prev.kind && c.muted == prev.muted &&
                                   (c.kind == ClipKind::Midi || audio_continues(prev, c, proj.transport.tempo_map()));
                 if (!join) {
                     run.clear();
@@ -272,7 +301,8 @@ int CommandBus::merge_track_clips(std::uint32_t track_id) {
     return ok ? removed : 0;
 }
 
-std::uint32_t CommandBus::split_clip(std::uint32_t track_id, std::uint32_t clip_id, double at_beat) {
+std::uint32_t CommandBus::split_clip(std::uint32_t track_id, std::uint32_t clip_id, double at_beat,
+                                     double margin_beats) {
     std::uint32_t new_id = 0;
     const bool ok = execute("Split Clip", [&](ProjectModel& proj) {
         TrackModel* trk = proj.find_track(track_id);
@@ -286,7 +316,7 @@ std::uint32_t CommandBus::split_clip(std::uint32_t track_id, std::uint32_t clip_
         ClipModel& left = *it;
         const double start = left.start_beat;
         const double end = start + left.length_beats;
-        if (at_beat <= start + kMinCutMargin || at_beat >= end - kMinCutMargin) {
+        if (at_beat <= start + margin_beats || at_beat >= end - margin_beats) {
             return false;
         }
         const double d = at_beat - start;
@@ -327,7 +357,9 @@ std::uint32_t CommandBus::split_clip(std::uint32_t track_id, std::uint32_t clip_
         } else {
             right.source_offset_beats =
                 left.source_offset_beats +
-                proj.transport.tempo_map().base_beats_between(start, at_beat) * source_rate(left);
+                (clip_follows_tempo(left)
+                     ? d // D-022: one source beat per timeline beat
+                     : proj.transport.tempo_map().base_beats_between(start, at_beat) * source_rate(left));
             left.fade_out_beats = 0.0;
             right.fade_in_beats = 0.0;
             left.fade_in_beats = std::min(left.fade_in_beats, left.length_beats);
@@ -365,7 +397,10 @@ bool CommandBus::trim_clip_start(std::uint32_t track_id, std::uint32_t clip_id,
             }
             const double end = clip->start_beat + clip->length_beats;
             double target = std::clamp(new_start_beat, 0.0, end - kMinClipBeats);
-            if (clip->kind == ClipKind::Audio) {
+            const bool followed = clip_follows_tempo(*clip);
+            if (followed) { // D-022: one source beat per timeline beat, none before the first sample
+                target = std::max(target, clip->start_beat - clip->source_offset_beats);
+            } else if (clip->kind == ClipKind::Audio) {
                 // Cannot extend before the first sample of the source.
                 const TempoMap map = proj.transport.tempo_map();
                 const double rate = source_rate(*clip);
@@ -378,7 +413,8 @@ bool CommandBus::trim_clip_start(std::uint32_t track_id, std::uint32_t clip_id,
                 return false;
             }
             const double source_delta =
-                proj.transport.tempo_map().base_beats_between(clip->start_beat, target) * source_rate(*clip);
+                followed ? delta
+                         : proj.transport.tempo_map().base_beats_between(clip->start_beat, target) * source_rate(*clip);
             clip->start_beat = target;
             clip->length_beats = end - target;
             if (clip->kind == ClipKind::Audio) {
@@ -429,6 +465,25 @@ bool CommandBus::trim_clip_start(std::uint32_t track_id, std::uint32_t clip_id,
             return true;
         },
         coalesce ? key_for(12, track_id, clip_id) : 0);
+}
+
+bool CommandBus::replace_clip_audio(std::string description,
+                                    const std::vector<ClipAudioReplacement>& replacements) {
+    return execute(std::move(description), [&replacements](ProjectModel& proj) {
+        bool changed = false;
+        for (const ClipAudioReplacement& r : replacements) {
+            const TrackModel* track = proj.find_track(r.track_id);
+            ClipModel* clip = proj.find_clip(r.track_id, r.clip_id);
+            if (track == nullptr || track->frozen || clip == nullptr || clip->kind != ClipKind::Audio ||
+                r.source == nullptr) {
+                continue;
+            }
+            clip->audio_path = r.audio_path;
+            prepare_clip_audio(*clip, r.source);
+            changed = true;
+        }
+        return changed;
+    });
 }
 
 bool CommandBus::set_clip_audio_params(std::uint32_t track_id, std::uint32_t clip_id, float gain_db,
@@ -585,7 +640,7 @@ std::vector<CommandBus::ClipRef> CommandBus::duplicate_clips(const std::vector<C
     if (clips.empty()) {
         return made;
     }
-    execute(clips.size() > 1 ? "Duplicate Clips" : "Duplicate Clip", [&](ProjectModel& proj) {
+    const bool done = execute(clips.size() > 1 ? "Duplicate Clips" : "Duplicate Clip", [&](ProjectModel& proj) {
         made.clear();
         double lo = 1e18;
         double hi = 0.0;
@@ -614,6 +669,9 @@ std::vector<CommandBus::ClipRef> CommandBus::duplicate_clips(const std::vector<C
         }
         return !made.empty();
     });
+    if (!done) { // refused (a frozen track): nothing was made
+        made.clear();
+    }
     return made;
 }
 
@@ -624,7 +682,7 @@ std::vector<CommandBus::ClipRef> CommandBus::paste_clips(const std::vector<Paste
     if (items.empty()) {
         return made;
     }
-    execute(items.size() > 1 ? "Paste Clips" : "Paste Clip", [&](ProjectModel& proj) {
+    const bool done = execute(items.size() > 1 ? "Paste Clips" : "Paste Clip", [&](ProjectModel& proj) {
         made.clear();
         double base = 1e18;
         for (const PasteItem& it : items) {
@@ -644,7 +702,42 @@ std::vector<CommandBus::ClipRef> CommandBus::paste_clips(const std::vector<Paste
         }
         return !made.empty();
     });
+    if (!done) { // refused (a frozen track): nothing was made
+        made.clear();
+    }
     return made;
+}
+
+bool CommandBus::relocate_clips(const std::vector<ClipMove>& moves) {
+    if (moves.empty()) {
+        return false;
+    }
+    return execute(moves.size() > 1 ? "Move Clips" : "Move Clip", [&moves](ProjectModel& proj) {
+        for (const ClipMove& move : moves) { // all or nothing
+            const ClipModel* clip = proj.find_clip(move.track_id, move.clip_id);
+            const TrackModel* to = proj.find_track(move.to_track_id);
+            if (clip == nullptr || to == nullptr || !kind_fits(clip->kind, to->kind)) {
+                return false;
+            }
+        }
+        bool changed = false;
+        for (const ClipMove& move : moves) {
+            ClipModel* clip = proj.find_clip(move.track_id, move.clip_id);
+            const double start = std::max(0.0, move.start_beat);
+            if (move.to_track_id == move.track_id) {
+                changed = changed || clip->start_beat != start;
+                clip->start_beat = start;
+                continue;
+            }
+            ClipModel moved = std::move(*clip);
+            moved.start_beat = start;
+            std::erase_if(proj.find_track(move.track_id)->clips,
+                          [&move](const ClipModel& c) { return c.clip_id == move.clip_id; });
+            proj.find_track(move.to_track_id)->clips.push_back(std::move(moved));
+            changed = true;
+        }
+        return changed;
+    });
 }
 
 } // namespace baccan::core

@@ -4,7 +4,14 @@
 #include "core/command_bus.hpp"
 #include "core/user_presets.hpp"
 
+#include <cstdint>
+#include <span>
+
 namespace baccan::audio {
+
+/// The whole opaque state of a plugin, however large. Empty if it cannot be saved. Main thread; the
+/// view is valid until the next call.
+[[nodiscard]] std::span<const std::uint8_t> save_device_state(const AudioDevice& device);
 
 /// Snapshot of a live device for a user preset: every parameter, plus the opaque plugin state for
 /// devices that have one (third-party plugins).

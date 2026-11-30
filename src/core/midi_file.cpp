@@ -1,3 +1,4 @@
+#include "core/utf8.hpp"
 #include "core/midi_file.hpp"
 
 #include <algorithm>
@@ -152,7 +153,8 @@ std::optional<MidiFile> parse_midi_file(std::span<const std::uint8_t> data, std:
                     break;
                 }
                 if (type == 0x03 && track.name.empty()) {
-                    track.name.assign(reinterpret_cast<const char*>(data.data() + mstart), mlen);
+                    track.name = text_to_utf8(
+                        {reinterpret_cast<const char*>(data.data() + mstart), mlen});
                 } else if (type == 0x51 && mlen == 3) {
                     file.tempos.push_back({tick, (static_cast<std::uint32_t>(data[mstart]) << 16U) |
                                                      (static_cast<std::uint32_t>(data[mstart + 1]) << 8U) |
@@ -185,6 +187,9 @@ std::optional<MidiFile> parse_midi_file(std::span<const std::uint8_t> data, std:
                 } else if (kind == 0xB0U && a < 120U) {
                     track.controllers.push_back({tick, ControllerKind::CC, a, static_cast<std::uint8_t>(channel),
                                                  static_cast<float>(b) / 127.0F});
+                } else if (kind == 0xD0U) {
+                    track.controllers.push_back({tick, ControllerKind::ChannelPressure, 0, static_cast<std::uint8_t>(channel),
+                                                 static_cast<float>(a) / 127.0F});
                 } else if (kind == 0xE0U) {
                     track.controllers.push_back({tick, ControllerKind::PitchBend, 0, static_cast<std::uint8_t>(channel),
                                                  static_cast<float>((static_cast<unsigned>(b) << 7U) | a) / 16383.0F});
@@ -332,6 +337,9 @@ std::vector<std::uint8_t> write_midi_file(const MidiFile& file) {
                 const auto v = static_cast<unsigned>(std::lround(std::clamp(c.value, 0.0F, 1.0F) * 16383.0F));
                 ev.push_back({c.tick, 0, {static_cast<std::uint8_t>(0xE0U | ch), static_cast<std::uint8_t>(v & 0x7FU),
                                           static_cast<std::uint8_t>((v >> 7U) & 0x7FU)}});
+            } else if (c.kind == ControllerKind::ChannelPressure) {
+                ev.push_back({c.tick, 0, {static_cast<std::uint8_t>(0xD0U | ch),
+                                          static_cast<std::uint8_t>(std::lround(std::clamp(c.value, 0.0F, 1.0F) * 127.0F))}});
             } else {
                 ev.push_back({c.tick, 0, {static_cast<std::uint8_t>(0xB0U | ch), static_cast<std::uint8_t>(c.number & 0x7FU),
                                           static_cast<std::uint8_t>(std::lround(std::clamp(c.value, 0.0F, 1.0F) * 127.0F))}});

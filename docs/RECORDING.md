@@ -9,18 +9,42 @@ to the physical capture ports in order (first microphone → `in_1`, …). Setti
 connects any capture port (another interface, another application) to any input; positions are
 kept in `settings.json` (`audio.input_ports`, `""` = not connected).
 
+## Choosing a microphone
+
+Ports are shown as people name them, not as the sound server lists them. The pickers (a track's
+input button in the Mixer, and the ports in Settings → Audio) group the sources by what they are:
+
+| Group | What is in it |
+|-------|---------------|
+| **Microphones and audio interfaces** | The capture channels of every sound card, USB interface and webcam microphone (Left, Right, Mono, Input 1…), one entry per device |
+| **Other applications** | Programs that send audio through JACK / PipeWire |
+| **Computer output (loopback)** | "Monitor of …": what the computer is playing, to record it |
+| **Cameras and capture cards**, **System helpers** | Video devices and PipeWire helper nodes |
+
+Only the first group is shown at first; tick **Show everything** for the rest, or type in the search
+box. In the Mixer, pick a channel (or **Stereo pair**) and Baccan maps it to a free engine input,
+connects it and points the track at it, all in one step; the mapping is saved in `settings.json`
+(`audio.input_ports`), the track keeps pointing at the engine input in the project. With 8 engine
+inputs in use, free one in Settings → Audio. With the direct ALSA backend there is one capture
+device, chosen in Settings → Audio (sound cards are listed once each; *Show advanced ALSA devices*
+adds the raw ALSA plugins).
+
 ## Per-track input
 
-Every **Audio** track has its own input (Mixer strip, under the FX slot):
+Every **Audio** track has its own input (Mixer strip, under the output menu):
 
 | Control | Meaning |
 |---------|---------|
-| **In N+M / In N** | Stereo pair or mono input (mono is recorded to both channels) |
+| **Mono / Stereo** | One input, heard in the centre and stored as a one-channel file, or a pair (left and right). Switching to mono keeps the first input of the pair unless only the second one carries signal |
+| source menu | The microphone or interface channel(s) to record; the tooltip names the left and right ports |
 | **R** | Record arm |
 | **IN** | Input monitoring: hear the input through the track (FX, fader, sends) |
-| meter | Live input level (orange when armed, red near clipping) |
+| meters | Live input level: one bar for mono, left above right for stereo (orange when armed, red near clipping) |
 
 Saved in the project (`tracks[].input` = `first_channel`, `stereo`, `monitor`; `armed`).
+
+A microphone on one input of a stereo track is heard on one side only: use **Mono**. For a take already
+recorded that way, right-click the clip and choose **Convert to mono → Left / Right channel only**.
 
 ## Recording
 
@@ -34,6 +58,13 @@ Saved in the project (`tracks[].input` = `first_channel`, `stereo`, `monitor`; `
   recording started (one undo step per take).
 - Takes are written to `<project folder>/<project name> Recordings/` (or
   `~/.config/baccan-studio/recordings/` for an unsaved project).
+
+## Takes and the tempo
+
+A take remembers the project tempo (and any tempo changes) it was recorded to and **follows the
+project tempo** afterwards: at another BPM it stays on its beats with the same pitch. A take during
+which the tempo was edited keeps its natural speed. See *Audio and the tempo* in the
+[user guide](USER_GUIDE.md) and D-022.
 
 ## Automation (MCP / CLI)
 

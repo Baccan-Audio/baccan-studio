@@ -4,6 +4,7 @@
 #include "audio/engine_command.hpp"
 #include "audio/graveyard.hpp"
 #include "audio/master_analysis.hpp"
+#include "audio/rt_alloc_guard.hpp"
 #include "audio/telemetry.hpp"
 #include "audio/transport.hpp"
 #include "core/project_model.hpp"
@@ -113,6 +114,14 @@ public:
     /// from the authoritative `ProjectModel`.
     void sync_from_project(const core::ProjectModel& project);
 
+    /// Non-RT (Baccan Tune, GUI): pitch-edited clips are rendered in the background by `renderer`
+    /// and previewed while they change. Set before the first sync; without one, syncing renders them
+    /// itself. The renderer must outlive the engine's use of it (set nullptr first).
+    void set_tune_renderer(TuneRenderService* renderer) noexcept { graph_.set_tune_renderer(renderer); }
+    /// Non-RT (D-022): the live stretcher of clips that follow the tempo. Set it before the first
+    /// project load (without one, loading stretches on the calling thread).
+    void set_stretch_service(TempoStretchService* service) noexcept { graph_.set_stretch_service(service); }
+
     /// Non-RT (M15): instantiate VST3 / yabridge plugins on loader threads (GUI only).
     void set_async_plugin_loading(bool enabled) noexcept { graph_.set_async_plugin_loading(enabled); }
 
@@ -162,7 +171,8 @@ public:
 
     /// M17: same with up to kMaxInputs mono input buffers (nullptr entries allowed).
     void process_block_inputs(float* out_l, float* out_r, std::uint32_t nframes,
-                              const float* const* inputs, std::uint32_t num_inputs) noexcept;
+                              const float* const* inputs, std::uint32_t num_inputs) noexcept
+        BACCAN_NONBLOCKING;
 
     /// RT: handles one raw MIDI message for the live MIDI target track (JACK / ALSA backends).
     void handle_midi_message_rt(const std::uint8_t* data, std::size_t size) noexcept;
@@ -230,6 +240,31 @@ public:
     void start_audition(std::shared_ptr<const core::AudioClipBuffer> buffer,
                         float gain = 0.85F) noexcept;
 
+    /// UI thread (Baccan Tune): previews frames [first, end) of a clip's buffer at `speed`, through
+    /// its live render `tune` when it has one, so edits made while it plays are heard.
+    void start_clip_audition(std::shared_ptr<const core::AudioClipBuffer> buffer, std::shared_ptr<TuneSlot> tune,
+                             std::size_t first, std::size_t end, double speed, float gain) noexcept;
+
+    /// UI thread (Audio Editor): like `start_clip_audition`, but the range repeats while
+    /// `set_audition_loop(true)`. Returns the preview's serial number (0: nothing to play).
+    std::uint32_t start_range_audition(std::shared_ptr<const core::AudioClipBuffer> buffer,
+                                       std::shared_ptr<TuneSlot> tune, std::size_t first, std::size_t end,
+                                       double speed, float gain, bool loop) noexcept;
+    /// Whether a range preview repeats; may be changed while it plays.
+    void set_audition_loop(bool loop) noexcept { audition_loop_.store(loop, std::memory_order_relaxed); }
+    /// True while the range preview `serial` is the one playing (no later preview replaced it).
+    [[nodiscard]] bool is_range_auditioning(std::uint32_t serial) const noexcept {
+        return serial != 0 && audition_serial_.load(std::memory_order_acquire) == serial && is_auditioning();
+    }
+    /// Buffer frame the range preview `serial` has reached; nullopt before it was first played.
+    [[nodiscard]] std::optional<double> audition_position(std::uint32_t serial) const noexcept {
+        const std::uint64_t packed = audition_position_.load(std::memory_order_acquire);
+        if (serial == 0 || static_cast<std::uint32_t>(packed >> 40U) != (serial & 0xFFFFFFU)) {
+            return std::nullopt;
+        }
+        return static_cast<double>(packed & 0xFFFFFFFFFFULL);
+    }
+
     /// UI thread: stops any active sample audition preview (M7).
     void stop_audition() noexcept;
 
@@ -251,10 +286,17 @@ public:
         bool stereo = true;  ///< inputs (first, first+1) or mono duplicated to L/R
     };
 
+    /// What a recording captures.
+    enum class CaptureSource : std::uint8_t {
+        Inputs, ///< the hardware inputs each target names
+        Master, ///< the Master mix as it plays (no metronome, no previews); inputs 0 / 1 = left / right
+    };
+
     /// Non-RT (M17): starts recording every target simultaneously. Frames are captured once the
     /// count-in (if any) is over; the take start beat is the transport position at that moment
     /// (`start_beat` is used when the transport does not move, e.g. in tests).
-    bool begin_recording(std::vector<CaptureTarget> targets, double start_beat);
+    bool begin_recording(std::vector<CaptureTarget> targets, double start_beat,
+                         CaptureSource source = CaptureSource::Inputs);
 
     /// Non-RT (M17): stops recording and returns one take per target (empty if nothing captured).
     std::vector<RecordedTake> stop_recording();
@@ -262,10 +304,13 @@ public:
     // ---- MIDI recording (M22) -------------------------------------------------------------------
     /// One note on / off played live on the target Instrument track.
     struct MidiCaptureEvent {
+        /// Note on / off, or (M26) a controller value: CC number in `key`, pitch bend, channel pressure.
+        enum class Kind : std::uint8_t { Note, CC, PitchBend, ChannelPressure };
         double beat = 0.0;     ///< absolute beat (take start + elapsed play time), block granularity
-        float velocity = 0.0F; ///< 0..1
-        std::uint8_t key = 0;
+        float velocity = 0.0F; ///< 0..1 (Note: velocity; controllers: the value, bend 0.5 = centre)
+        std::uint8_t key = 0;  ///< Note: pitch; CC: controller number
         bool on = true;
+        Kind kind = Kind::Note;
     };
     struct RecordedMidi {
         std::uint32_t track_id = 0;
@@ -314,9 +359,17 @@ private:
     struct AuditionBufferHolder {
         std::shared_ptr<const core::AudioClipBuffer> buffer;
         float gain = 0.85F;
+        // Baccan Tune: part of a clip, with its live render over the buffer.
+        std::shared_ptr<TuneSlot> tune;
+        std::size_t first = 0;
+        std::size_t end = 0;   ///< 0 = the whole buffer
+        double speed = 1.0;    ///< buffer seconds per second (varispeed clips)
+        std::size_t fade = 0;  ///< buffer frames faded at both ends
+        std::uint32_t serial = 0;
+        bool loopable = false; ///< repeats while `audition_loop_` is set
     };
 
-    static int jack_process_cb(std::uint32_t nframes, void* arg) noexcept;
+    static int jack_process_cb(std::uint32_t nframes, void* arg) noexcept BACCAN_NONBLOCKING;
     static int jack_xrun_cb(void* arg) noexcept;
     static int jack_sample_rate_cb(std::uint32_t nframes, void* arg) noexcept;
     static int jack_buffer_size_cb(std::uint32_t nframes, void* arg) noexcept;
@@ -329,7 +382,15 @@ private:
     void drain_commands_rt() noexcept;
     void process_jack_midi_rt(std::uint32_t nframes) noexcept;
     void mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept;
+    std::uint32_t start_audition_holder(AuditionBufferHolder* holder) noexcept; ///< returns its serial
+    /// Length of the crossfade between two renders of a pitch-edited clip (12 ms).
+    [[nodiscard]] std::uint32_t tune_fade_frames_rt() const noexcept {
+        return static_cast<std::uint32_t>(0.012 * std::max(8000.0, transport_.sample_rate()));
+    }
     void mix_audition_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept;
+    /// Pushes one block of `inputs` into the capture queue while a recording runs.
+    void capture_frames_rt(const float* const* inputs, std::uint32_t num_inputs,
+                           std::uint32_t nframes) noexcept;
     void capture_input_rt(const float* const* inputs, std::uint32_t num_inputs,
                           std::uint32_t nframes) noexcept;
     void process_count_in_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept;
@@ -351,6 +412,10 @@ private:
     std::atomic<bool> audition_active_{false};
     AuditionBufferHolder* active_audition_ = nullptr;
     double audition_read_pos_ = 0.0;
+    std::atomic<bool> audition_loop_{false};
+    std::atomic<std::uint32_t> audition_serial_{0};  ///< of the latest preview started (UI thread)
+    std::atomic<std::uint64_t> audition_position_{0}; ///< serial (24 bits) and buffer frame (40 bits)
+    std::uint64_t rt_frame_clock_ = 0; ///< output frames processed (times Baccan Tune crossfades)
 
     // Lock-free multi-input recording capture state (M8, M17)
     struct InputFrame {
@@ -362,6 +427,9 @@ private:
     std::atomic<bool> midi_capture_active_{false};
     std::atomic<std::uint32_t> midi_capture_track_{0};
     std::atomic<std::uint64_t> midi_capture_dropped_{0};
+    /// Last controller value captured per lane (RT thread only; reset by begin_midi_capture while
+    /// the capture is inactive): 0..127 CCs, 128 channel pressure, 129 pitch bend. -1 = none yet.
+    std::array<std::int32_t, 130> midi_capture_last_{};
     /// Beats elapsed since the capture started: advances per processed block while the transport
     /// plays (not during the count-in), so a take is linear even when the loop wraps or Stop rewinds.
     std::atomic<double> midi_capture_elapsed_{0.0};
@@ -369,6 +437,7 @@ private:
     void midi_capture_rt(const EngineCommand& cmd) noexcept;
     void midi_capture_advance_rt(std::uint32_t nframes, bool playing_at_block_start) noexcept;
     std::atomic<bool> capture_active_{false};
+    std::atomic<bool> capture_from_master_{false};
     std::atomic<bool> capture_started_{false};   ///< first frame captured (after count-in)
     std::atomic<double> capture_first_beat_{0.0}; ///< transport beat of the first frame
     std::atomic<float> capture_live_peak_{0.0F};

@@ -94,6 +94,8 @@ struct AppSettings {
     McpSettings mcp;
     /// Sample folders shown in the Browser (empty = defaults: assets, ~/Music, cwd).
     std::vector<std::string> browser_dirs;
+    /// Folders the preset player searches for sound packs and SFZ libraries, besides the usual ones.
+    std::vector<std::string> sound_dirs;
     /// Extra folders searched for samples when importing FL Studio projects.
     std::vector<std::string> flp_sample_dirs;
     /// M20: most recently used project files (newest first, at most `kMaxRecentProjects`).
@@ -102,6 +104,13 @@ struct AppSettings {
     /// M20: folder of the last project dialog / WAV export (start location of file dialogs).
     std::string last_project_dir;
     std::string last_export_dir;
+    /// "major.minor" of the version that last showed the welcome demo song (empty = never).
+    std::string welcome_shown_for;
+    /// The one folder where Baccan Studio saves samples ("Save as sample"). Empty =
+    /// `core::default_sample_dir()`. Always listed in the Browser.
+    std::string sample_save_dir;
+    /// Pitch editor: what is heard while a note is clicked or dragged ("voice", "tone", "off").
+    std::string pitch_preview = "voice";
     /// M20: crash-recovery autosave (writes `<config_dir>/autosave/` while the project is modified).
     bool autosave_enabled = true;
     std::uint32_t autosave_interval_s = 120; ///< 15..3600

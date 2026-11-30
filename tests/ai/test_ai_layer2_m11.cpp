@@ -2,6 +2,7 @@
 #include "ai/mcp_server.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/channel_strip.hpp"
+#include "audio/devices/device.hpp"
 #include "audio/rt_alloc_guard.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_model.hpp"
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -303,13 +305,6 @@ TEST_CASE("AiDspWorkerPool separates stems into Bass, Mid, and High WAV tracks v
 
 TEST_CASE("McpServer baccan://mixer/analysis and ai_auto_mix balance levels and EQ with Undo/Redo",
           "[ai][m11]") {
-    baccan::ai::AiDspWorkerPool pool;
-    std::atomic<int> job_value{0};
-    const std::uint64_t job_id = pool.submit_job([&job_value]() { job_value.store(42); });
-    pool.wait_for_job(job_id);
-    CHECK(pool.job_status(job_id) == baccan::ai::AiDspWorkerPool::JobStatus::Completed);
-    CHECK(job_value.load() == 42);
-
     baccan::audio::AudioEngine engine;
     baccan::core::ProjectModel proj;
     proj.title = "AutoMix M11";
@@ -373,6 +368,32 @@ TEST_CASE("McpServer baccan://mixer/analysis and ai_auto_mix balance levels and 
     CHECK(quiet_trk->strip.gain_db > 0.0F);
     CHECK(loud_trk->strip.gain_db < 0.0F);
 
+    // The bass-heavy track gets an equalizer: low shelf -3.6 dB, high shelf +3.6 dB; nothing else moves
+    // (the high-pass filter and the mid frequency stay where they were: AUDIT_2).
+    const auto eq_value = [&](std::uint32_t param) -> std::optional<float> {
+        for (const auto& slot : bus.model().find_track(quiet_tid)->inserts) {
+            if (slot.has_value() && slot->plugin_id == "baccan.eq3") {
+                for (const auto& [id, value] : slot->params) {
+                    if (id == param) {
+                        return value;
+                    }
+                }
+                const auto probe = baccan::audio::create_builtin_device("baccan.eq3", false);
+                return probe->param_info(param).default_normalized;
+            }
+        }
+        return std::nullopt;
+    };
+    REQUIRE(eq_value(1U).has_value());                              // Low Gain
+    CHECK(*eq_value(1U) == Catch::Approx((15.0 - 3.6) / 30.0).margin(0.003));
+    CHECK(*eq_value(0U) == Catch::Approx(0.0F));                    // High-Pass: off
+    CHECK(*eq_value(2U) == Catch::Approx(0.5F));                    // Mid Freq
+    CHECK(*eq_value(3U) == Catch::Approx(0.5F));                    // Mid Gain: 0 dB
+    CHECK(*eq_value(4U) == Catch::Approx((15.0 + 3.6) / 30.0).margin(0.003)); // High Gain: dull top lifted
+    for (const auto& slot : loud_trk->inserts) {
+        CHECK_FALSE(slot.has_value());
+    }
+
     // Verify Undo reverts strip gain change (first undo reverts loud_tid gain_db; remaining undos revert quiet_tid EQ & gain_db)
     REQUIRE(bus.undo());
     CHECK(bus.model().find_track(loud_tid)->strip.gain_db == Catch::Approx(0.0F));
@@ -381,6 +402,7 @@ TEST_CASE("McpServer baccan://mixer/analysis and ai_auto_mix balance levels and 
     }
     CHECK(bus.model().find_track(quiet_tid)->strip.gain_db == Catch::Approx(0.0F));
     CHECK(bus.model().find_track(loud_tid)->strip.gain_db == Catch::Approx(0.0F));
+    CHECK_FALSE(eq_value(1U).has_value()); // the equalizer it added is gone again
 
     // Verify Redo restores the balanced gains
     while (bus.can_redo()) {
@@ -388,4 +410,6 @@ TEST_CASE("McpServer baccan://mixer/analysis and ai_auto_mix balance levels and 
     }
     CHECK(bus.model().find_track(quiet_tid)->strip.gain_db > 0.0F);
     CHECK(bus.model().find_track(loud_tid)->strip.gain_db < 0.0F);
+    REQUIRE(eq_value(1U).has_value());
+    CHECK(*eq_value(1U) == Catch::Approx((15.0 - 3.6) / 30.0).margin(0.003));
 }

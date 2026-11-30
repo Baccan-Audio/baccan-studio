@@ -205,7 +205,7 @@ void AudioEngine::stop() noexcept {
     graveyard_.stop_maintenance_thread();
 }
 
-int AudioEngine::jack_process_cb(std::uint32_t nframes, void* arg) noexcept {
+int AudioEngine::jack_process_cb(std::uint32_t nframes, void* arg) noexcept BACCAN_NONBLOCKING {
     auto* self = static_cast<AudioEngine*>(arg);
     if (self == nullptr || self->out_port_l_ == nullptr || self->out_port_r_ == nullptr) {
         return 0;
@@ -528,6 +528,10 @@ bool AudioEngine::midi_message_to_command(const std::uint8_t* data, std::size_t 
         }
         return true;
     }
+    if (status == 0xD0U && size >= 2) {
+        out = EngineCommand::make_channel_pressure(target_track, static_cast<float>(data[1] & 0x7FU) / 127.0F, ch);
+        return true;
+    }
     if (status == 0xE0U && size >= 3) {
         // 14-bit pitch bend, centre 8192 -> [-1, 1].
         const int raw = (data[1] & 0x7F) | ((data[2] & 0x7F) << 7);
@@ -551,7 +555,9 @@ void AudioEngine::handle_midi_message_rt(const std::uint8_t* data, std::size_t s
     }
     EngineCommand cmd;
     if (midi_message_to_command(data, size, active_midi_track_id_.load(std::memory_order_relaxed), cmd)) {
-        if (cmd.type == EngineCommandType::NoteOn || cmd.type == EngineCommandType::NoteOff) {
+        if (cmd.type == EngineCommandType::NoteOn || cmd.type == EngineCommandType::NoteOff ||
+            cmd.type == EngineCommandType::PitchBend || cmd.type == EngineCommandType::ControlChange ||
+            cmd.type == EngineCommandType::ChannelPressure) {
             midi_capture_rt(cmd);
         }
         graph_.apply_command_rt(cmd);
@@ -608,7 +614,9 @@ void AudioEngine::drain_commands_rt() noexcept {
             transport_.set_metronome_enabled(cmd.u8_a != 0);
             break;
         default:
-            if (cmd.type == EngineCommandType::NoteOn || cmd.type == EngineCommandType::NoteOff) {
+            if (cmd.type == EngineCommandType::NoteOn || cmd.type == EngineCommandType::NoteOff ||
+                cmd.type == EngineCommandType::PitchBend || cmd.type == EngineCommandType::ControlChange ||
+                cmd.type == EngineCommandType::ChannelPressure) {
                 midi_capture_rt(cmd);
             }
             graph_.apply_command_rt(cmd);
@@ -625,9 +633,38 @@ void AudioEngine::midi_capture_rt(const EngineCommand& cmd) noexcept {
     }
     MidiCaptureEvent ev;
     ev.beat = midi_capture_elapsed_.load(std::memory_order_relaxed); // relative; made absolute at stop
-    ev.key = cmd.u8_a;
-    ev.on = cmd.type == EngineCommandType::NoteOn;
-    ev.velocity = ev.on ? cmd.float_a : 0.0F;
+    switch (cmd.type) {
+    case EngineCommandType::NoteOn:
+    case EngineCommandType::NoteOff:
+        ev.key = cmd.u8_a;
+        ev.on = cmd.type == EngineCommandType::NoteOn;
+        ev.velocity = ev.on ? cmd.float_a : 0.0F;
+        break;
+    case EngineCommandType::ControlChange:
+    case EngineCommandType::PitchBend:
+    case EngineCommandType::ChannelPressure: {
+        // M26: controller streams are recorded too, only where the value changes (7-bit CC /
+        // pressure, 14-bit bend), so a knob sweep stays well within the queue.
+        const bool bend = cmd.type == EngineCommandType::PitchBend;
+        const bool pressure = cmd.type == EngineCommandType::ChannelPressure;
+        const float value = bend ? std::clamp((cmd.float_a + 1.0F) * 0.5F, 0.0F, 1.0F)
+                                 : std::clamp(cmd.float_a, 0.0F, 1.0F);
+        const std::size_t slot = bend ? 129U : pressure ? 128U : std::min<std::size_t>(cmd.u8_a, 127U);
+        const auto q = static_cast<std::int32_t>(std::lround(static_cast<double>(value) * (bend ? 16383.0 : 127.0)));
+        if (midi_capture_last_[slot] == q) {
+            return;
+        }
+        midi_capture_last_[slot] = q;
+        ev.kind = bend ? MidiCaptureEvent::Kind::PitchBend
+                  : pressure ? MidiCaptureEvent::Kind::ChannelPressure
+                             : MidiCaptureEvent::Kind::CC;
+        ev.key = bend || pressure ? std::uint8_t{0} : cmd.u8_a;
+        ev.velocity = value;
+        break;
+    }
+    default:
+        return;
+    }
     if (!midi_capture_queue_->try_push(ev)) {
         midi_capture_dropped_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -656,6 +693,7 @@ bool AudioEngine::begin_midi_capture(std::uint32_t track_id) {
     while (midi_capture_queue_->try_pop(stale)) { // drop events of a previous take
     }
     midi_capture_dropped_.store(0, std::memory_order_relaxed);
+    midi_capture_last_.fill(-1);
     midi_capture_elapsed_.store(0.0, std::memory_order_relaxed);
     midi_capture_start_beat_ = transport_.beat_position();
     midi_capture_track_.store(track_id, std::memory_order_relaxed);
@@ -747,6 +785,10 @@ void AudioEngine::sync_from_project(const core::ProjectModel& project) {
     transport_.set_time_signature(project.transport.time_sig_num, project.transport.time_sig_den);
     transport_.set_loop(project.transport.loop_enabled, project.transport.loop_start_beats,
                         project.transport.loop_end_beats);
+    graph_.set_playhead_hint(transport_.is_playing()
+                                 ? std::optional<double>(static_cast<double>(transport_.sample_position()) /
+                                                         std::max(1.0, transport_.sample_rate()))
+                                 : std::nullopt);
     graph_.sync_from_project(project);
 
     // Ensure active_midi_track_id_ points to a valid Instrument track if possible.
@@ -868,14 +910,99 @@ void AudioEngine::start_audition(std::shared_ptr<const core::AudioClipBuffer> bu
         stop_audition();
         return;
     }
-    auto* holder = new (std::nothrow) AuditionBufferHolder{std::move(buffer), std::clamp(gain, 0.0F, 2.0F)};
+    auto* holder = new (std::nothrow) AuditionBufferHolder{};
     if (holder == nullptr) {
         return;
     }
+    holder->buffer = std::move(buffer);
+    holder->gain = std::clamp(gain, 0.0F, 2.0F);
+    start_audition_holder(holder);
+}
+
+void AudioEngine::start_clip_audition(std::shared_ptr<const core::AudioClipBuffer> buffer,
+                                      std::shared_ptr<TuneSlot> tune, std::size_t first, std::size_t end,
+                                      double speed, float gain) noexcept {
+    if (buffer == nullptr || first >= std::min(end, buffer->frame_count())) {
+        stop_audition();
+        return;
+    }
+    // D-022: a clip that follows the tempo and keeps its pitch asks for its source at the tempo's
+    // speed; play the same part of its stretched rendering instead, as the timeline does. While
+    // there is none (a pitch edit being rendered) play the source at its own speed: an audition is
+    // there to judge the pitch, which tape speed would change.
+    if (const TempoStretchService* stretcher = graph_.stretch_service();
+        stretcher != nullptr && std::fabs(speed - 1.0) > 1e-6) {
+        if (const auto rendering = stretcher->current_rendering(buffer.get())) {
+            const auto rate = static_cast<double>(buffer->sample_rate);
+            const auto at = [&](std::size_t frame) {
+                const double second = rendering->warp.output_at_source(static_cast<double>(frame) / rate);
+                return static_cast<std::size_t>(std::llround(std::max(0.0, second) * rate));
+            };
+            first = at(first);
+            end = at(std::min(end, buffer->frame_count()));
+            buffer = rendering->buffer;
+            tune.reset(); // the rendering holds the pitch edit
+            speed = 1.0;
+            if (first >= std::min(end, buffer->frame_count())) {
+                stop_audition();
+                return;
+            }
+        } else if (stretcher->keeps_pitch_of(buffer.get())) {
+            speed = 1.0;
+        }
+    }
+    auto* holder = new (std::nothrow) AuditionBufferHolder{};
+    if (holder == nullptr) {
+        return;
+    }
+    holder->first = first;
+    holder->end = std::min(end, buffer->frame_count());
+    holder->speed = std::clamp(speed, 0.05, 20.0);
+    holder->fade = std::min<std::size_t>(buffer->sample_rate / 200, (holder->end - first) / 2); // 5 ms
+    holder->gain = std::clamp(gain, 0.0F, 2.0F);
+    if (tune != nullptr && tune->source() == buffer) {
+        holder->tune = std::move(tune);
+    }
+    holder->buffer = std::move(buffer);
+    start_audition_holder(holder);
+}
+
+std::uint32_t AudioEngine::start_range_audition(std::shared_ptr<const core::AudioClipBuffer> buffer,
+                                                std::shared_ptr<TuneSlot> tune, std::size_t first,
+                                                std::size_t end, double speed, float gain, bool loop) noexcept {
+    if (buffer == nullptr || first >= std::min(end, buffer->frame_count())) {
+        stop_audition();
+        return 0;
+    }
+    auto* holder = new (std::nothrow) AuditionBufferHolder{};
+    if (holder == nullptr) {
+        return 0;
+    }
+    holder->first = first;
+    holder->end = std::min(end, buffer->frame_count());
+    holder->speed = std::clamp(speed, 0.05, 20.0);
+    holder->fade = std::min<std::size_t>(buffer->sample_rate / 500, (holder->end - first) / 2); // 2 ms
+    holder->gain = std::clamp(gain, 0.0F, 16.0F); // clip gain reaches +24 dB
+    holder->loopable = true;
+    if (tune != nullptr && tune->source() == buffer) {
+        holder->tune = std::move(tune);
+    }
+    holder->buffer = std::move(buffer);
+    set_audition_loop(loop);
+    return start_audition_holder(holder);
+}
+
+std::uint32_t AudioEngine::start_audition_holder(AuditionBufferHolder* holder) noexcept {
+    // 1 .. 2^24 - 1, so that a serial and a frame fit in one atomic position.
+    const std::uint32_t serial = (audition_serial_.load(std::memory_order_relaxed) % 0xFFFFFEU) + 1U;
+    holder->serial = serial;
+    audition_serial_.store(serial, std::memory_order_release);
+    audition_position_.store(0, std::memory_order_release);
     audition_stop_requested_.store(false, std::memory_order_release);
     AuditionBufferHolder* unconsumed = pending_audition_.exchange(holder, std::memory_order_acq_rel);
     delete unconsumed;
     audition_active_.store(true, std::memory_order_release);
+    return serial;
 }
 
 void AudioEngine::stop_audition() noexcept {
@@ -892,7 +1019,7 @@ void AudioEngine::mix_audition_rt(float* out_l, float* out_r, std::uint32_t nfra
             graveyard_.retire(active_audition_);
         }
         active_audition_ = next;
-        audition_read_pos_ = 0.0;
+        audition_read_pos_ = static_cast<double>(next->first);
         audition_active_.store(true, std::memory_order_release);
     }
 
@@ -912,7 +1039,11 @@ void AudioEngine::mix_audition_rt(float* out_l, float* out_r, std::uint32_t nfra
     }
 
     const auto& buf = *active_audition_->buffer;
-    const std::size_t total = buf.frame_count();
+    const std::size_t total = active_audition_->end > 0 ? active_audition_->end : buf.frame_count();
+    TuneSlot* const tune = active_audition_->tune.get();
+    if (tune != nullptr) { // (the timeline may have done it already in this block)
+        tune->begin_block_rt(rt_frame_clock_, tune_fade_frames_rt(), graveyard_);
+    }
     if (total == 0) {
         graveyard_.retire(active_audition_);
         active_audition_ = nullptr;
@@ -921,11 +1052,23 @@ void AudioEngine::mix_audition_rt(float* out_l, float* out_r, std::uint32_t nfra
     }
 
     const double engine_sr = std::max(8000.0, transport_.sample_rate());
-    const double step = static_cast<double>(buf.sample_rate) / engine_sr;
+    const double step = static_cast<double>(buf.sample_rate) * active_audition_->speed / engine_sr;
     const float gain = active_audition_->gain;
+    const std::size_t fade = active_audition_->fade;
+    const std::size_t first = active_audition_->first;
+    std::array<std::size_t, 4> cursor{};
 
+    const bool loop = active_audition_->loopable && audition_loop_.load(std::memory_order_relaxed);
     for (std::uint32_t i = 0; i < nframes; ++i) {
-        const auto idx0 = static_cast<std::size_t>(audition_read_pos_);
+        auto idx0 = static_cast<std::size_t>(audition_read_pos_);
+        if (idx0 >= total && loop && total > first) {
+            // Back to the start of the range, keeping the fraction of a frame.
+            audition_read_pos_ = static_cast<double>(first) +
+                                 std::fmod(audition_read_pos_ - static_cast<double>(first),
+                                           static_cast<double>(total - first));
+            idx0 = static_cast<std::size_t>(audition_read_pos_);
+            cursor = {};
+        }
         if (idx0 >= total) {
             graveyard_.retire(active_audition_);
             active_audition_ = nullptr;
@@ -935,15 +1078,40 @@ void AudioEngine::mix_audition_rt(float* out_l, float* out_r, std::uint32_t nfra
         }
         const std::size_t idx1 = std::min(idx0 + 1, total - 1);
         const auto frac = static_cast<float>(audition_read_pos_ - std::floor(audition_read_pos_));
-        const float sl = buf.samples_l[idx0] + frac * (buf.samples_l[idx1] - buf.samples_l[idx0]);
-        const float sr = buf.samples_r[idx0] + frac * (buf.samples_r[idx1] - buf.samples_r[idx0]);
-        out_l[i] += sl * gain;
-        out_r[i] += sr * gain;
+        float l0 = 0.0F;
+        float r0 = 0.0F;
+        float l1 = 0.0F;
+        float r1 = 0.0F;
+        if (tune != nullptr) {
+            tune->read_rt(idx0, i, cursor[0], cursor[1], l0, r0);
+            tune->read_rt(idx1, i, cursor[2], cursor[3], l1, r1);
+        } else {
+            l0 = buf.samples_l[idx0];
+            r0 = buf.samples_r[idx0];
+            l1 = buf.samples_l[idx1];
+            r1 = buf.samples_r[idx1];
+        }
+        float g = gain;
+        if (fade > 0) {
+            const std::size_t edge = std::min(idx0 - std::min(idx0, first), total - 1 - idx0);
+            if (edge < fade) {
+                g *= static_cast<float>(edge) / static_cast<float>(fade);
+            }
+        }
+        out_l[i] += (l0 + frac * (l1 - l0)) * g;
+        out_r[i] += (r0 + frac * (r1 - r0)) * g;
         audition_read_pos_ += step;
+    }
+    if (active_audition_ != nullptr && active_audition_->loopable) {
+        const auto frame = static_cast<std::uint64_t>(std::max(0.0, audition_read_pos_));
+        audition_position_.store((static_cast<std::uint64_t>(active_audition_->serial) << 40U) |
+                                     (frame & 0xFFFFFFFFFFULL),
+                                 std::memory_order_release);
     }
 }
 
-bool AudioEngine::begin_recording(std::vector<CaptureTarget> targets, double start_beat) {
+bool AudioEngine::begin_recording(std::vector<CaptureTarget> targets, double start_beat,
+                                  CaptureSource source) {
     if (capture_queue_ == nullptr || capture_active_.load(std::memory_order_acquire) ||
         targets.empty()) {
         return false;
@@ -976,6 +1144,7 @@ bool AudioEngine::begin_recording(std::vector<CaptureTarget> targets, double sta
     capture_started_.store(false, std::memory_order_relaxed);
     capture_live_peak_.store(0.0F, std::memory_order_relaxed);
     capture_dropped_frames_.store(0, std::memory_order_relaxed);
+    capture_from_master_.store(source == CaptureSource::Master, std::memory_order_relaxed);
     capture_active_.store(true, std::memory_order_release);
 
     capture_thread_ = std::thread([this, used]() {
@@ -1054,7 +1223,6 @@ void AudioEngine::capture_input_rt(const float* const* inputs, std::uint32_t num
         return;
     }
     // Input meters (always, also for armed-but-not-recording tracks)
-    float block_peak = 0.0F;
     for (std::size_t c = 0; c < kMaxInputs; ++c) {
         float peak = 0.0F;
         if (c < num_inputs && inputs != nullptr && inputs[c] != nullptr) {
@@ -1064,9 +1232,15 @@ void AudioEngine::capture_input_rt(const float* const* inputs, std::uint32_t num
         }
         const float prev = input_peaks_[c].load(std::memory_order_relaxed) * 0.85F;
         input_peaks_[c].store(std::max(peak, prev), std::memory_order_relaxed);
-        block_peak = std::max(block_peak, peak);
     }
-    if (!capture_active_.load(std::memory_order_acquire) || capture_queue_ == nullptr ||
+    if (!capture_from_master_.load(std::memory_order_relaxed)) {
+        capture_frames_rt(inputs, num_inputs, nframes);
+    }
+}
+
+void AudioEngine::capture_frames_rt(const float* const* inputs, std::uint32_t num_inputs,
+                                    std::uint32_t nframes) noexcept {
+    if (nframes == 0 || !capture_active_.load(std::memory_order_acquire) || capture_queue_ == nullptr ||
         count_in_active_.load(std::memory_order_acquire)) {
         return;
     }
@@ -1077,8 +1251,14 @@ void AudioEngine::capture_input_rt(const float* const* inputs, std::uint32_t num
         }
         capture_started_.store(true, std::memory_order_release);
     }
+    float block_peak = 0.0F;
     InputFrame f{};
     for (std::uint32_t i = 0; i < nframes; ++i) {
+        for (std::size_t c = 0; c < num_inputs && c < kMaxInputs; ++c) {
+            if (inputs != nullptr && inputs[c] != nullptr) {
+                block_peak = std::max(block_peak, std::fabs(inputs[c][i]));
+            }
+        }
         for (std::size_t c = 0; c < kMaxInputs; ++c) {
             f.ch[c] = (c < num_inputs && inputs != nullptr && inputs[c] != nullptr) ? inputs[c][i]
                                                                                     : 0.0F;
@@ -1141,10 +1321,11 @@ void AudioEngine::process_block(float* out_l, float* out_r, std::uint32_t nframe
 
 void AudioEngine::process_block_inputs(float* out_l, float* out_r, std::uint32_t nframes,
                                       const float* const* inputs,
-                                      std::uint32_t num_inputs) noexcept {
+                                      std::uint32_t num_inputs) noexcept BACCAN_NONBLOCKING {
     const ScopedRtAudioGuard rt_guard;
 
     graph_.swap_pending_plan_rt(graveyard_);
+    graph_.begin_tune_block_rt(rt_frame_clock_, tune_fade_frames_rt(), graveyard_);
     drain_commands_rt();
     capture_input_rt(inputs, num_inputs, nframes);
     graph_.schedule_timeline_rt(transport_, nframes);
@@ -1153,9 +1334,14 @@ void AudioEngine::process_block_inputs(float* out_l, float* out_r, std::uint32_t
     const core::TempoMap& block_map = graph_.rt_tempo_map();
     graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(),
                       block_map.bpm_at(transport_.beat_position(block_map)), graveyard_);
+    if (capture_from_master_.load(std::memory_order_relaxed) && out_l != nullptr && out_r != nullptr) {
+        const std::array<const float*, 2> mix{out_l, out_r}; // resampling the Master
+        capture_frames_rt(mix.data(), 2U, nframes);
+    }
     mix_metronome_rt(out_l, out_r, nframes);
     process_count_in_rt(out_l, out_r, nframes);
     mix_audition_rt(out_l, out_r, nframes);
+    rt_frame_clock_ += nframes;
     midi_capture_advance_rt(nframes, transport_.is_playing());
     transport_.advance(nframes, graph_.rt_tempo_map());
     if (out_l != nullptr && out_r != nullptr) {

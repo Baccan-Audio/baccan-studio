@@ -1,0 +1,588 @@
+// The MCP coverage audit (docs/AUDIT_MCP.md): no refusal without a reason, no "ok" that did
+// something else, schemas a strict client accepts.
+
+#include "ai/mcp_server.hpp"
+#include "audio/audio_engine.hpp"
+#include "core/app_settings.hpp"
+#include "core/audio_codecs.hpp"
+#include "core/command_bus.hpp"
+#include "core/project_session.hpp"
+#include "core/wav_io.hpp"
+
+#include "../player_test_utils.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+using nlohmann::json;
+namespace core = baccan::core;
+
+namespace {
+
+struct Studio {
+    baccan::audio::AudioEngine engine;
+    core::CommandBus bus{core::make_empty_project()};
+    baccan::ai::McpServer mcp{bus, engine};
+    std::uint32_t keys = 0;
+    std::uint32_t audio = 0;
+    std::uint32_t clip = 0;
+
+    Studio() {
+        bus.set_change_listener([this](const core::ProjectModel& p) { engine.sync_from_project(p); });
+        keys = bus.create_track(core::TrackCategory::Instrument, "Keys");
+        audio = bus.create_track(core::TrackCategory::Audio, "Take");
+        clip = bus.create_midi_clip(keys, "Verse", 0.0, 8.0);
+        bus.add_midi_note(keys, clip, 60, 100, 0.0, 1.0);
+        engine.sync_from_project(bus.model());
+    }
+
+    json request(const std::string& method, const json& params) {
+        const json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+        return json::parse(mcp.handle_jsonrpc_message(req.dump()));
+    }
+    json call(const std::string& tool, const json& args) {
+        return request("tools/call", {{"name", tool}, {"arguments", args}});
+    }
+    /// The structured reply of a call that must succeed.
+    json ok(const std::string& tool, const json& args) {
+        const json r = call(tool, args);
+        INFO(tool << " " << args.dump() << " -> " << r.dump());
+        REQUIRE(r.contains("result"));
+        CHECK_FALSE(r["result"].value("isError", false));
+        return r["result"]["structuredContent"];
+    }
+    /// The reason of a call that must be refused and change nothing.
+    std::string refused(const std::string& tool, const json& args) {
+        const core::ProjectModel before = bus.model();
+        const json r = call(tool, args);
+        INFO(tool << " " << args.dump() << " -> " << r.dump());
+        REQUIRE(r.contains("result"));
+        CHECK(r["result"].value("isError", false));
+        CHECK(bus.model() == before);
+        const json payload = r["result"]["structuredContent"];
+        const json error = payload.value("error", json(""));
+        return error.is_string() ? error.get<std::string>() : error.dump();
+    }
+    json tools() { return request("tools/list", json::object())["result"]["tools"]; }
+    json resource(const std::string& uri) {
+        const json r = request("resources/read", {{"uri", uri}});
+        INFO(uri << " -> " << r.dump());
+        REQUIRE(r.contains("result"));
+        return json::parse(r["result"]["contents"][0]["text"].get<std::string>());
+    }
+};
+
+/// A stereo file: silent for `silent` frames, then a square wave of half full scale (100 frames a half).
+std::string step_wav(const std::filesystem::path& file, std::size_t silent, std::size_t frames) {
+    std::vector<float> samples(frames, 0.0F);
+    for (std::size_t i = silent; i < frames; ++i) {
+        samples[i] = ((i - silent) / 100) % 2 == 0 ? 0.5F : -0.5F;
+    }
+    REQUIRE(core::write_audio_file(file, samples.data(), samples.data(), frames, 48000,
+                                   core::AudioExportFormat::WavFloat32, 0));
+    return file.string();
+}
+
+bool says(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+/// Arguments that name nothing there is, built from a tool's own schema.
+json nonsense(const json& tool) {
+    json args = json::object();
+    const json properties = tool.at("inputSchema").value("properties", json::object());
+    for (const auto& [name, property] : properties.items()) {
+        const json type = property.value("type", json("string"));
+        const std::string kind = type.is_string() ? type.get<std::string>() : "number";
+        if (name.find("path") != std::string::npos || name.find("dir") != std::string::npos || name == "folder") {
+            args[name] = "/proc/baccan-nowhere/x"; // nothing can be written there
+        } else if (kind == "integer") {
+            args[name] = 999999;
+        } else if (kind == "number") {
+            args[name] = 999999.0;
+        } else if (kind == "boolean") {
+            args[name] = true;
+        } else if (kind == "array") {
+            args[name] = json::array({999999});
+        } else if (kind == "object") {
+            args[name] = json::object();
+        } else {
+            args[name] = "__nothing__";
+        }
+    }
+    return args;
+}
+
+} // namespace
+
+TEST_CASE("MCP: no tool fails without saying why", "[mcp][audit]") {
+    Studio s;
+    std::vector<std::string> silent;
+    for (const json& tool : s.tools()) {
+        const std::string name = tool.at("name");
+        for (const json& args : {nonsense(tool), json::object()}) {
+            const json r = s.call(name, args);
+            if (r.contains("error")) {
+                if (r["error"].value("message", std::string{}).empty()) {
+                    silent.push_back(name);
+                }
+                continue;
+            }
+            if (r["result"].value("isError", false)) {
+                const json payload = r["result"].value("structuredContent", json::object());
+                if (!payload.contains("error") || payload["error"] == "") {
+                    silent.push_back(name + " " + args.dump());
+                }
+            }
+        }
+    }
+    INFO(json(silent).dump(1));
+    CHECK(silent.empty());
+}
+
+TEST_CASE("MCP: refusals name what is missing", "[mcp][audit]") {
+    Studio s;
+    CHECK(says(s.refused("track_rename", {{"track_id", 77}, {"name", "x"}}), "there is no track 77"));
+    CHECK(says(s.refused("clip_delete", {{"track_id", s.keys}, {"clip_id", 55}}), "\"Verse\""));
+    CHECK(says(s.refused("marker_delete", {{"marker_id", 9}}), "there is no marker 9"));
+    CHECK(says(s.refused("command_redo", json::object()), "nothing to redo"));
+    CHECK(says(s.refused("signature_set", {{"bar", 1}, {"numerator", 5}, {"denominator", 3}}), "denominator"));
+}
+
+TEST_CASE("MCP: schemas are objects a strict client accepts", "[mcp][audit]") {
+    Studio s;
+    for (const json& tool : s.tools()) {
+        INFO(tool.at("name"));
+        CHECK(tool.at("inputSchema").at("type") == "object");
+        CHECK(tool.at("inputSchema").at("properties").is_object());
+        CHECK_FALSE(tool.value("description", std::string{}).empty());
+    }
+}
+
+TEST_CASE("MCP: every argument is described", "[mcp][audit]") {
+    Studio s;
+    std::vector<std::string> silent;
+    for (const json& tool : s.tools()) {
+        for (const auto& [name, property] : tool.at("inputSchema").at("properties").items()) {
+            if (property.value("description", std::string{}).empty()) {
+                silent.push_back(tool.at("name").get<std::string>() + "." + name);
+            }
+        }
+    }
+    INFO(json(silent).dump(1));
+    CHECK(silent.empty());
+    const json templates = s.request("resources/templates/list", json::object())["result"]["resourceTemplates"];
+    CHECK(std::ranges::any_of(templates, [](const json& t) { return t["uriTemplate"] == "baccan://tracks/{track_id}"; }));
+    s.ok("transport_set_state", {{"metronome", true}});
+    const json undone = s.ok("command_undo", json::object());
+    CHECK(undone.at("undone").is_string());
+}
+
+TEST_CASE("MCP: an instrument never lands in an effect slot, nor an effect on the instrument", "[mcp][audit]") {
+    Studio s;
+    const std::string why = s.refused(
+        "plugin_load", {{"track_id", s.audio}, {"slot_role", "insert_fx"}, {"slot_index", 2},
+                        {"plugin_id", "baccan.synth"}});
+    CHECK(says(why, "is not an effect"));
+    s.refused("plugin_load", {{"track_id", s.keys}, {"slot_role", "instrument"}, {"plugin_id", "baccan.reverb"}});
+    s.refused("plugin_load", {{"track_id", s.keys}, {"slot_role", "instrument"}, {"plugin_id", "builtin.delay"}});
+    s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "instrument"}, {"plugin_id", "builtin.basic_synth"}});
+    s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "insert_fx"}, {"plugin_id", "builtin.delay"}});
+
+    const json catalog = json::parse(s.request("resources/read", {{"uri", "baccan://plugins/catalog"}})
+                                         ["result"]["contents"][0]["text"].get<std::string>());
+    for (const char* id : {"builtin.basic_synth", "builtin.delay", "builtin.reverb"}) {
+        CHECK(std::ranges::any_of(catalog["plugins"], [&](const json& p) { return p["plugin_id"] == id; }));
+    }
+}
+
+TEST_CASE("MCP: edits that would lose or invent something are refused or reported", "[mcp][audit]") {
+    Studio s;
+    CHECK(says(s.refused("clip_trim_start", {{"track_id", s.keys}, {"clip_id", s.clip}, {"new_start_beat", 50}}),
+               "nothing would be left"));
+    const json loop = s.ok("transport_set_loop", {{"enabled", true}, {"start_beat", 8}, {"end_beat", 4}});
+    CHECK(loop.at("clamped") == json::array({"end_beat"}));
+    const json state = s.ok("transport_set_state", {{"bpm", 5000}});
+    CHECK(state.at("bpm") == 999.0);
+    CHECK(state.at("clamped") == json::array({"bpm"}));
+
+    s.mcp.set_settings_handlers([] { return json{{"ui_scale", 1.0}, {"audio", {{"buffer", 256}}}}.dump(); },
+                                [](const std::string&, std::string&) { return true; });
+    CHECK(says(s.refused("settings_set", {{"path", "nope.nope"}, {"value", 1}}), "unknown setting"));
+    CHECK(says(s.refused("settings_set", {{"path", "audio.nope"}, {"value", 1}}), "buffer"));
+    s.ok("settings_set", {{"path", "audio.buffer"}, {"value", 128}});
+}
+
+TEST_CASE("MCP: notes of an existing clip are added, changed and deleted", "[mcp][audit]") {
+    Studio s;
+    const json added = s.ok("midi_add_notes", {{"track_id", s.keys}, {"clip_id", s.clip},
+                                               {"notes", {{{"pitch", 64}, {"start_beat", 1}, {"length_beats", 1}},
+                                                          {{"pitch", 67}, {"start_beat", 2}, {"length_beats", 1},
+                                                           {"velocity", 90}}}}});
+    REQUIRE(added.at("note_ids").size() == 2);
+    const json first = added.at("note_ids").at(0);
+    const auto undo = s.bus.undo_count();
+    const json moved = s.ok("midi_update_notes", {{"track_id", s.keys}, {"clip_id", s.clip},
+                                                  {"note_ids", {first}}, {"transpose", 12}, {"move_beats", 0.5}});
+    CHECK(moved.at("notes").at(0).at("pitch") == 76);
+    CHECK(moved.at("notes").at(0).at("start_beat") == 1.5);
+    CHECK(moved.at("notes").at(0).at("note_id") == first);
+    CHECK(s.bus.undo_count() == undo + 1);
+    s.ok("midi_update_notes", {{"track_id", s.keys}, {"clip_id", s.clip},
+                               {"notes", {{{"note_id", first}, {"velocity", 10}, {"length_beats", 2}}}}});
+    CHECK(says(s.refused("midi_update_notes", {{"track_id", s.keys}, {"clip_id", s.clip}, {"transpose", 100}}),
+               "outside 0..127"));
+    CHECK(says(s.refused("midi_add_notes", {{"track_id", s.keys}, {"clip_id", s.clip},
+                                            {"notes", {{{"pitch", 60}, {"start_beat", 0}}}}}),
+               "length_beats"));
+    s.ok("midi_delete_notes", {{"track_id", s.keys}, {"clip_id", s.clip}, {"note_ids", {first}}});
+    CHECK(s.bus.model().find_clip(s.keys, s.clip)->notes.size() == 2);
+    s.ok("midi_delete_notes", {{"track_id", s.keys}, {"clip_id", s.clip}, {"all", true}});
+    CHECK(s.bus.model().find_clip(s.keys, s.clip)->notes.empty());
+    REQUIRE(s.bus.undo());
+    CHECK(s.bus.model().find_clip(s.keys, s.clip)->notes.size() == 2);
+}
+
+TEST_CASE("MCP: clips move in time and between tracks, grow and go away", "[mcp][audit]") {
+    Studio s;
+    const std::uint32_t other = s.bus.create_track(core::TrackCategory::Instrument, "Second");
+    const auto undo = s.bus.undo_count();
+    const json moved = s.ok("clip_move", {{"track_id", s.keys}, {"clip_id", s.clip}, {"delta_beats", 4},
+                                          {"target_track_id", other}});
+    CHECK(moved.at("clips").at(0).at("start_beat") == 4.0);
+    CHECK(s.bus.undo_count() == undo + 1);
+    REQUIRE(s.bus.model().find_clip(other, s.clip) != nullptr);
+    CHECK(s.bus.model().find_clip(s.keys, s.clip) == nullptr);
+    CHECK(s.bus.model().find_clip(other, s.clip)->notes.size() == 1);
+    CHECK(says(s.refused("clip_move", {{"track_id", other}, {"clip_id", s.clip}, {"target_track_id", s.audio}}),
+               "audio clips on audio tracks"));
+    s.refused("clip_move", {{"track_id", other}, {"clip_id", s.clip}, {"delta_beats", -40}});
+    s.ok("clip_set_length", {{"track_id", other}, {"clip_id", s.clip}, {"length_beats", 32}});
+    CHECK(s.bus.model().find_clip(other, s.clip)->length_beats == 32.0);
+    s.ok("clips_delete", {{"clips", {{{"track_id", other}, {"clip_id", s.clip}}}}});
+    CHECK(s.bus.model().find_clip(other, s.clip) == nullptr);
+}
+
+TEST_CASE("MCP: a project is opened or started, never dropping unsaved work unasked", "[mcp][audit]") {
+    const baccan::test::TempDir dir{"mcp-project"};
+    Studio s; // it has unsaved tracks
+    CHECK(says(s.refused("project_new", json::object()), "unsaved changes"));
+    const std::string file = (dir.path / "song.baccan").string();
+    s.ok("project_save", {{"path", file}});
+    s.ok("project_new", json::object());
+    CHECK(s.bus.model().find_track(s.keys) == nullptr);
+    const json opened = s.ok("project_open", {{"path", file}});
+    CHECK(std::ranges::any_of(opened.at("tracks"), [](const json& t) { return t.at("name") == "Keys"; }));
+    s.bus.create_track(core::TrackCategory::Instrument, "New");
+    CHECK(says(s.refused("project_open", {{"path", file}}), "unsaved changes"));
+    s.ok("project_open", {{"path", file}, {"discard_changes", true}});
+    CHECK(says(s.refused("project_open", {{"path", (dir.path / "none.baccan").string()}}), ""));
+}
+
+TEST_CASE("MCP: switches list their choices and parameters take the text they show", "[mcp][audit]") {
+    Studio s;
+    s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "instrument"}, {"plugin_id", "baccan.sampler"}});
+    const std::uint32_t instance = s.bus.model().find_track(s.keys)->instrument->instance_id;
+    const auto parameters = [&] {
+        const json r = s.request("resources/read", {{"uri", "baccan://plugins/" + std::to_string(instance) +
+                                                                "/parameters"}});
+        return json::parse(r["result"]["contents"][0]["text"].get<std::string>())["parameters"];
+    };
+    const json before = parameters();
+    const auto filter = std::ranges::find_if(before, [](const json& p) { return p.contains("choices"); });
+    REQUIRE(filter != before.end());
+    const json& choices = (*filter)["choices"];
+    REQUIRE(choices.size() >= 2);
+    // Every listed label selects the choice that shows it.
+    for (const json& choice : choices) {
+        const json set = s.ok("plugin_set_param", {{"instance_id", instance}, {"param_id", (*filter)["id"]},
+                                                   {"value_text", choice["label"]}});
+        CHECK(set["display"] == choice["label"]);
+        const json by_value = s.ok("plugin_set_param", {{"instance_id", instance}, {"param_id", (*filter)["id"]},
+                                                        {"normalized_value", choice["normalized_value"]}});
+        CHECK(by_value["display"] == choice["label"]);
+    }
+    CHECK(says(s.refused("plugin_set_param", {{"instance_id", instance}, {"param_id", (*filter)["id"]},
+                                              {"value_text", "banana"}}),
+               "Choices:"));
+    const json gain = s.ok("plugin_set_param", {{"instance_id", instance}, {"param_name", "gain"},
+                                                {"value_text", "-6 dB"}});
+    CHECK(says(gain["display"].get<std::string>(), "-6.0"));
+    CHECK(says(s.refused("plugin_set_params_batch",
+                         {{"instance_id", instance}, {"params", {{"gain", "-3 dB"}, {"no_such", 0.5}}}}),
+               "no_such"));
+    // A run of changes to one parameter is one undo step.
+    s.bus.break_coalescing();
+    const auto undo = s.bus.undo_count();
+    for (const double v : {0.2, 0.3, 0.4}) {
+        s.ok("plugin_set_param", {{"instance_id", instance}, {"param_name", "pan"}, {"normalized_value", v}});
+    }
+    CHECK(s.bus.undo_count() == undo + 1);
+}
+
+TEST_CASE("MCP: a mix is measured, written to a file and its waveform read", "[mcp][audit]") {
+    const baccan::test::TempDir dir{"mcp-listen"};
+    Studio s;
+    s.ok("clip_set_length", {{"track_id", s.keys}, {"clip_id", s.clip}, {"length_beats", 4}});
+    const json mix = s.ok("audio_analyze", json::object());
+    CHECK_FALSE(mix.at("silent").get<bool>());
+    CHECK(mix.at("peak_dbfs").get<double>() > -60.0);
+    CHECK(mix.at("spectrum").size() == 30);
+    const json quiet = s.ok("audio_analyze", {{"track_id", s.audio}});
+    CHECK(quiet.at("silent").get<bool>());
+
+    const std::string file = (dir.path / "mix.wav").string();
+    const json written = s.ok("export_mix", {{"path", file}, {"format", "float32"}});
+    CHECK(std::filesystem::file_size(file) > 1000);
+    CHECK_FALSE(written.at("silent").get<bool>());
+    CHECK(says(s.refused("export_mix", {{"path", (dir.path / "no" / "x.wav").string()}}), "does not exist"));
+    CHECK(says(s.refused("export_mix", {{"path", file}, {"range", "loop"}}), "loop"));
+
+    const json added = s.ok("clip_create_audio", {{"track_id", s.audio}, {"audio_path", file}, {"start_beat", 0}});
+    const json wave = s.ok("audio_waveform", {{"track_id", s.audio}, {"clip_id", added.at("clip_id")},
+                                              {"bins", 16}, {"zero_crossing_near", 1000}});
+    CHECK(wave.at("peaks").size() == 16);
+    CHECK(wave.at("zero_crossing").is_number());
+}
+
+
+TEST_CASE("MCP: a clip's waveform counts samples as the Audio Editor does", "[mcp][audit]") {
+    const baccan::test::TempDir dir{"mcp-wave"};
+    Studio s; // 120 BPM: a beat is 24000 samples
+    const std::string file = step_wav(dir.path / "step.wav", 24000, 96000);
+    const json made = s.ok("clip_create_audio", {{"track_id", s.audio}, {"audio_path", file}, {"start_beat", 0}});
+    const json at{{"track_id", s.audio}, {"clip_id", made.at("clip_id")}};
+    const auto wave = [&](int from, int to) {
+        json args = at;
+        args.update({{"start", from}, {"end", to}, {"bins", 1}});
+        return s.ok("audio_waveform", args);
+    };
+    CHECK(wave(0, 1000).at("peaks").at(0).at(1) == 0.0);
+    s.ok("clip_trim_start", {{"track_id", s.audio}, {"clip_id", made.at("clip_id")}, {"new_start_beat", 1}});
+    const json trimmed = wave(0, 1000);
+    CHECK(trimmed.at("peaks").at(0).at(0) == -0.5);
+    CHECK(trimmed.at("peaks").at(0).at(1) == 0.5);
+    CHECK(trimmed.at("length_frames") == s.ok("audio_clip_info", at).at("length_frames"));
+    json past = at;
+    past["end"] = 96000; // the clip plays 72000 samples now
+    s.refused("audio_waveform", past);
+
+    json edit = at;
+    edit.update({{"operation", "silence"}, {"start", 130}, {"end", 5030}, {"snap_to_zero", true}, {"wait_ms", 50}});
+    const json snapped = s.ok("audio_clip_edit", edit).at("snapped");
+    REQUIRE(snapped.size() == 2);
+    CHECK(snapped.at(0).at("applied").get<int>() % 100 == 0);
+}
+
+TEST_CASE("MCP: a typed value keeps its unit and a clamp is told", "[mcp][audit]") {
+    Studio s;
+    s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "instrument"}, {"plugin_id", "baccan.synth"}});
+    const std::uint32_t instance = s.bus.model().find_track(s.keys)->instrument->instance_id;
+    const json cutoff{{"instance_id", instance}, {"param_name", "cutoff"}};
+    const auto with = [&](const char* text) {
+        json args = cutoff;
+        args["value_text"] = text;
+        return args;
+    };
+    CHECK(says(s.refused("plugin_set_param", with("-6 dB")), "unit"));
+    CHECK_FALSE(s.ok("plugin_set_param", with("1 kHz")).contains("clamped"));
+    const json high = s.ok("plugin_set_param", with("90 kHz"));
+    CHECK(high.at("clamped").at(0).at("requested") == "90 kHz");
+    const json batch = s.ok("plugin_set_params_batch", {{"instance_id", instance}, {"params", {{"cutoff", "1 Hz"}}}});
+    CHECK(batch.at("clamped").size() == 1);
+
+    // Saving ends an undo step: undo comes back to what was saved.
+    const baccan::test::TempDir dir{"mcp-undo-save"};
+    const auto set = [&](double v) {
+        json args = cutoff;
+        args["normalized_value"] = v;
+        return s.ok("plugin_set_param", args).at("normalized_value").get<double>();
+    };
+    const double saved = set(0.25);
+    s.ok("project_save", {{"path", (dir.path / "u.baccan").string()}});
+    json summary = s.resource("baccan://project/summary");
+    CHECK(summary.at("unsaved_changes") == false);
+    CHECK(says(summary.at("file").get<std::string>(), "u.baccan"));
+    set(0.75);
+    CHECK(s.resource("baccan://project/summary").at("unsaved_changes") == true);
+    s.ok("command_undo", json::object());
+    const core::DeviceInstanceModel& device = *s.bus.model().find_track(s.keys)->instrument;
+    const auto id = s.resource("baccan://plugins/" + std::to_string(instance) + "/parameters")["parameters"];
+    const auto found = std::ranges::find_if(id, [](const json& p) { return p.at("name") == "Cutoff"; });
+    REQUIRE(found != id.end());
+    CHECK(std::fabs(found->at("normalized_value").get<double>() - saved) < 1e-5);
+    CHECK(device.instance_id == instance);
+}
+
+TEST_CASE("MCP: what cannot be done is refused with its reason", "[mcp][audit]") {
+    Studio s;
+    const json notes{{"track_id", s.keys}, {"clip_id", s.clip}};
+    const auto on = [&](json extra) {
+        json args = notes;
+        args.update(extra);
+        return args;
+    };
+    const std::uint32_t note = s.bus.model().find_clip(s.keys, s.clip)->notes.front().note_id;
+    CHECK(says(s.refused("midi_update_notes", on({{"notes", {{{"note_id", note}, {"velocity", 5}}}}, {"transpose", 2}})),
+               "cannot go with notes"));
+    CHECK(says(s.refused("midi_quantize", on({{"grid_beats", 0.25}, {"note_ids", {99999}}})), "no note 99999"));
+    CHECK(says(s.refused("midi_quantize", on({{"grid_beats", 0.25}, {"strength", 5}})), "0 to 1"));
+    CHECK(s.ok("midi_quantize", on({{"grid_beats", 0.25}})).at("changed") == false);
+    s.ok("marker_add", {{"beat", 4}, {"name", "A"}});
+    const std::uint32_t marker = s.bus.model().markers.front().marker_id;
+    CHECK(says(s.refused("marker_update", {{"marker_id", marker}}), "beat, name or color"));
+    s.ok("marker_update", {{"marker_id", marker}, {"name", "A"}}); // already so
+    CHECK(says(s.refused("midi_learn_remove", {{"mapping_id", 999}}), "no MIDI mappings"));
+    CHECK(says(s.refused("tempo_move_point", {{"from_beat", 12}, {"to_beat", 16}}), "no tempo point"));
+    CHECK(says(s.refused("clip_trim_start", on({{"new_start_beat", -5}})), "0 or more"));
+    CHECK(says(s.refused("clip_duplicate", {{"clips", {{{"track_id", s.keys}, {"clip_id", 4444}}}}}), "no clip 4444"));
+    CHECK(says(s.refused("clip_paste", {{"clips", {{{"track_id", s.keys}, {"clip_id", s.clip}}}},
+                                        {"at_beat", 16}, {"target_track_id", s.audio}}),
+               "audio tracks"));
+    CHECK(says(s.refused("export_mix", {{"path", "mix.wav"}}), "absolute"));
+    CHECK(says(s.refused("export_mix", {{"path", "/tmp/x.wav"}, {"sample_rate", 12345}}), "sample_rate"));
+    const json named = s.ok("midi_add_notes", on({{"notes", {{{"pitch", "C5"}, {"start_beat", 3}, {"length_beats", 1}}}}}));
+    CHECK(s.bus.model().find_clip(s.keys, s.clip)->notes.back().pitch == 72);
+    CHECK(named.at("note_ids").size() == 1);
+
+    s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "instrument"}, {"plugin_id", "baccan.synth"}});
+    s.ok("track_freeze", {{"track_id", s.keys}});
+    const json clips{{"clips", {{{"track_id", s.keys}, {"clip_id", s.clip}}}}};
+    json muted = clips;
+    muted["muted"] = true;
+    CHECK(says(s.refused("clip_set_muted", muted), "frozen"));
+    CHECK(says(s.refused("clip_duplicate", clips), "frozen"));
+    CHECK(says(s.refused("clips_delete", clips), "frozen"));
+    CHECK(says(s.refused("clips_delete", {{"track_id", s.keys}, {"clip_id", s.clip}}), "frozen"));
+    CHECK(says(s.refused("midi_quantize", on({{"grid_beats", 1}})), "frozen"));
+    CHECK(says(s.refused("automation_set_lane", {{"track_id", s.keys}, {"target", "device_param"},
+                                                 {"slot_index", -1}, {"param_name", "cutoff"},
+                                                 {"points", {{{"beat", 0}, {"value", 0.5}}}}}),
+               "frozen"));
+    // The project itself refuses too: nothing is reported as made.
+    CHECK(s.bus.duplicate_clips({{s.keys, s.clip, 0.0}}, 0.0).empty());
+}
+
+TEST_CASE("MCP: one controller point is added, moved and deleted", "[mcp][audit]") {
+    Studio s;
+    const json base{{"track_id", s.keys}, {"clip_id", s.clip}, {"kind", "cc"}, {"number", 11}};
+    const auto with = [&](json extra) {
+        json args = base;
+        args.update(extra);
+        return args;
+    };
+    const json made = s.ok("midi_edit_controller_point", with({{"action", "add"}, {"beat", 1}, {"value", 0.5}}));
+    const json id = made.at("point_id");
+    s.ok("midi_edit_controller_point", with({{"action", "move"}, {"point_id", id}, {"value", 0.75}}));
+    CHECK(s.bus.model().find_clip(s.keys, s.clip)->controllers.front().points.front().value == 0.75F);
+    CHECK(says(s.refused("midi_edit_controller_point", with({{"action", "delete"}, {"point_id", 999}})), "point_id"));
+    s.ok("midi_edit_controller_point", with({{"action", "delete"}, {"point_id", id}}));
+}
+
+TEST_CASE("MCP: the sampler reports unread files, snaps points and moves only slices", "[mcp][audit]") {
+    const baccan::test::TempDir dir{"mcp-slices"};
+    Studio s;
+    const std::string file = step_wav(dir.path / "hits.wav", 0, 48000);
+    const json loaded = s.ok("sampler_add_samples",
+                             {{"audio_paths", {file, (dir.path / "gone.wav").string()}}});
+    CHECK(loaded.at("unread_files").size() == 1);
+    const json track = loaded.at("track_id");
+    const json zone = loaded.at("zone_ids").at(0);
+    CHECK(says(s.refused("sampler_move_slice", {{"track_id", track}, {"zone_id", zone}, {"frame", 10}}), "not sliced"));
+    const json set = s.ok("sampler_set_zone", {{"track_id", track}, {"zone_id", zone}, {"start", 140},
+                                               {"snap_to_zero", true}, {"detect_root", false}});
+    CHECK(set.at("snapped").at(0).at("applied").get<int>() % 100 == 0);
+
+    const json sliced = s.ok("sampler_slice", {{"track_id", track}, {"method", "equal"}, {"count", 4},
+                                               {"write_midi", false}});
+    const json zones = sliced.at("zone_ids");
+    REQUIRE(zones.size() == 4);
+    const json moved = s.ok("sampler_move_slice", {{"track_id", track}, {"zone_id", zones.at(1)}, {"frame", 0}});
+    CHECK(moved.at("clamped").at(0).at("requested") == 0);
+    CHECK(moved.at("start").get<int>() > 0);
+}
+
+TEST_CASE("MCP: settings keep their kind and range", "[mcp][audit]") {
+    Studio s;
+    core::AppSettings settings;
+    s.mcp.set_settings_handlers([&] { return core::to_json(settings); },
+                                [&](const std::string& patch, std::string& error) {
+                                    const auto next = core::apply_settings_patch(settings, patch, &error);
+                                    if (next.has_value()) {
+                                        settings = *next;
+                                    }
+                                    return next.has_value();
+                                });
+    const auto set = [](const char* path, json value) { return json{{"path", path}, {"value", std::move(value)}}; };
+    CHECK(says(s.refused("settings_set", set("ui_scale", "big")), "a number"));
+    CHECK(says(s.refused("settings_set", set("mcp.enabled", "no")), "true or false"));
+    CHECK(says(s.refused("settings_set", set("autosave_interval_s", -5)), "whole number"));
+    CHECK(says(s.refused("settings_set", set("renderer", "metal")), "does not take"));
+    CHECK(says(s.refused("settings_set", set("pitch_preview", "loud")), "does not take"));
+    CHECK(says(s.refused("settings_set", set("mcp.http_port", 80)), "1024"));
+    const json clamped = s.ok("settings_set", set("autosave_interval_s", 5));
+    CHECK(clamped.at("clamped").at(0).at("applied") == 15);
+    CHECK_FALSE(s.ok("settings_set", set("ui_scale", 1.25)).contains("clamped"));
+    CHECK(settings.ui_scale == 1.25F);
+}
+
+TEST_CASE("MCP: panic, preview, extensions, recovery and meter readings", "[mcp][audit]") {
+    const baccan::test::TempDir dir{"mcp-app"};
+    Studio s;
+    const json silenced = s.ok("transport_panic", json::object()).at("tracks");
+    CHECK(std::ranges::any_of(silenced, [&](const json& t) { return t == s.keys; }));
+    CHECK(std::ranges::none_of(silenced, [&](const json& t) { return t == s.audio; }));
+    s.refused("transport_panic", {{"track_id", s.audio}});
+    const std::string file = step_wav(dir.path / "p.wav", 0, 4800);
+    CHECK(s.ok("audio_preview", {{"path", file}}).at("seconds") == 0.1);
+    s.ok("audio_preview", {{"stop", true}});
+    CHECK(says(s.refused("audio_preview", json::object()), "give one of"));
+    const json made = s.ok("clip_create_audio", {{"track_id", s.audio}, {"audio_path", file}, {"start_beat", 0}});
+    s.ok("audio_preview", {{"track_id", s.audio}, {"clip_id", made.at("clip_id")}, {"end", 1000}});
+    CHECK(says(s.refused("plugin_scan", {{"action", "start"}}), "window"));
+    CHECK(says(s.refused("extension_action_run", {{"id", "x"}}), "not available"));
+    CHECK(says(s.refused("autosave_discard", {{"all", true}}), "not available"));
+
+    // An action that sends a command back must not lock the server up.
+    baccan::ai::AppHost host;
+    bool ran = false;
+    host.extension_actions = [] { return std::vector<baccan::ai::ExtensionActionInfo>{{"hello", "Hello"}}; };
+    host.run_extension_action = [&](const std::string&) {
+        s.ok("marker_add", {{"beat", 1}, {"name", "from the extension"}});
+        ran = true;
+        return true;
+    };
+    host.config_dir = [&] { return dir.path; };
+    s.mcp.set_app_host(host);
+    CHECK(s.resource("baccan://extensions").at("actions").at(0).at("id") == "hello");
+    s.ok("extension_action_run", {{"id", "hello"}});
+    CHECK(ran);
+    CHECK(says(s.refused("extension_action_run", {{"id", "bye"}}), "hello"));
+
+    core::ProjectModel left = core::make_empty_project();
+    left.title = "Left behind";
+    constexpr long kGone = 2000000000L; // no such process
+    REQUIRE(core::write_autosave(dir.path, kGone, left, dir.path / "old.baccan"));
+    const json listed = s.resource("baccan://autosaves").at("autosaves");
+    REQUIRE(listed.size() == 1);
+    CHECK(listed.at(0).at("pid") == kGone);
+    CHECK(says(s.refused("autosave_recover", {{"pid", kGone}}), "unsaved changes"));
+    s.ok("autosave_recover", {{"pid", kGone}, {"discard_changes", true}});
+    CHECK(s.bus.model().title == "Left behind");
+    CHECK(s.resource("baccan://autosaves").at("autosaves").empty());
+    REQUIRE(core::write_autosave(dir.path, kGone, left, {}));
+    CHECK(s.ok("autosave_discard", {{"pid", kGone}}).at("discarded").size() == 1);
+
+    const std::uint32_t track = s.bus.create_track(core::TrackCategory::Instrument, "Metered");
+    s.ok("plugin_load", {{"track_id", track}, {"slot_role", "insert_fx"}, {"slot_index", 0},
+                         {"plugin_id", "baccan.meter"}});
+    const std::uint32_t meter = s.bus.model().find_track(track)->inserts[0]->instance_id;
+    const json reading = s.ok("analyzer_read", {{"instance_id", meter}});
+    CHECK(reading.at("left").at("overs") == 0);
+    CHECK(says(s.refused("analyzer_read", {{"instance_id", 987654}}), "audio_analyze"));
+}

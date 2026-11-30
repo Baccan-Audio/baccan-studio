@@ -5,7 +5,7 @@
 ## Stack
 
 - **SDL3** for windows, input and events.
-- **Vulkan** as primary rendering backend, **OpenGL 4.6** as fallback, behind `ui::Renderer` (`src/ui/renderer.hpp`, `renderer_vk.cpp`, `renderer_gl.cpp`; see [D-010](DECISIONS.md#d-010)). Selectable in Settings → Interface, `--renderer=auto|vulkan|opengl`, `$BACCAN_RENDERER`.
+- **Vulkan** as primary rendering backend, **OpenGL 4.6** as fallback, behind `ui::Renderer` (`src/ui/renderer.hpp`, `renderer_vk.cpp`, `renderer_gl.cpp`; see [D-010](DECISIONS.md#d-010--vulkan-renderer-with-opengl-fallback-m13)). Selectable in Settings → Interface, `--renderer=auto|vulkan|opengl`, `$BACCAN_RENDERER`.
 - **Dear ImGui** *docking branch* with `ImGuiConfigFlags_DockingEnable` and `ImGuiConfigFlags_ViewportsEnable`.
 - Custom drawing with `ImDrawList` for timeline, waveforms, meters and knobs at 60/120 FPS.
 

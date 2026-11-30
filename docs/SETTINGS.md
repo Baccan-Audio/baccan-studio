@@ -19,7 +19,7 @@ transport it arrived on).
 | **MIDI** | Connect all MIDI sources automatically, or pick devices; live status | Immediately; hot-plugged devices are reconnected automatically |
 | **Plugins** | Default + custom CLAP/VST3 folders, out-of-process scan, background rescan with progress/cancel, crashed/failed list | Rescan |
 | **Plugins → Windows plugins** | Wine prefix detection, plugin folders found, yabridge status, *Add to yabridge & sync* | On demand |
-| **MCP / AI** | Enable server (SPEC AI-4), socket path, HTTP transport + port (SPEC AI-2), client config snippet | Immediately |
+| **MCP** | Enable server (SPEC AI-4), socket path, HTTP transport + port (SPEC AI-2), client config snippet | Immediately |
 | **Interface** | Video driver and renderer (Auto/Vulkan/OpenGL) + Vulkan GPU (next start), VSync, power saving when idle, UI scale (or follow display), reset layout | Immediately (driver/renderer: next start) |
 | **Library** | Browser sample folders, FL Studio import sample folders | Immediately |
 

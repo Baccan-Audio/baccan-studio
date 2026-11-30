@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -175,6 +176,36 @@ TEST_CASE("Out-of-process PluginScanner isolates crashing plugin and caches CLAP
     CHECK(scanner.find_descriptor("org.baccan.test.clap_synth").has_value());
     std::error_code ec;
     std::filesystem::remove(cache_path, ec);
+}
+
+TEST_CASE("A successful rescan replaces a binary's stale Crashed entry", "[plugins][m4]") {
+    auto& scanner = baccan::plugins::PluginScanner::global();
+    scanner.clear_external_descriptors();
+    scanner.set_worker_executable(test_worker_exe());
+
+    const auto binary = test_plugins_dir() / "test_synth.clap";
+    REQUIRE(std::filesystem::exists(binary));
+
+    // What a timed-out scan leaves behind: id = file path, status Crashed.
+    baccan::plugins::PluginDescriptor stale{};
+    stale.id          = binary.string();
+    stale.name        = binary.filename().string();
+    stale.format      = baccan::plugins::PluginFormat::Clap;
+    stale.binary_path = binary.string();
+    stale.status      = baccan::plugins::ScanStatus::Crashed;
+    scanner.register_descriptor(stale);
+
+    (void)scanner.scan_directories({test_plugins_dir()}, /*out_of_process=*/true);
+
+    std::size_t entries_for_binary = 0;
+    for (const auto& d : scanner.descriptors()) {
+        if (d.binary_path == binary.string()) {
+            ++entries_for_binary;
+            CHECK(d.status == baccan::plugins::ScanStatus::Ok);
+            CHECK(d.id == "org.baccan.test.clap_synth");
+        }
+    }
+    CHECK(entries_for_binary == 1U);
 }
 
 TEST_CASE("ClapHost processes RT audio/MIDI with zero allocations, saves state, and attaches X11 GUI",
@@ -675,3 +706,163 @@ TEST_CASE("VST3 MIDI mapping answers are only trusted when they name a real, uns
     CHECK_FALSE(trusted[2]);
     CHECK(trusted[64]);
 }
+
+TEST_CASE("Plugin lists offer each first-party device once", "[plugins][scanner]") {
+    using namespace baccan::plugins;
+    PluginScanner scanner;
+    scanner.clear_external_descriptors(); // built-ins only
+    // a scanned .clap build of a first-party device, as found in the build's plugins folder
+    PluginDescriptor twin{};
+    twin.id = "baccan.delay.clap";
+    twin.name = "Baccan Delay Pro";
+    twin.vendor = "Baccan Audio";
+    twin.format = PluginFormat::Clap;
+    twin.status = ScanStatus::Ok;
+    scanner.add_descriptor(twin);
+    PluginDescriptor third{};
+    third.id = "acme.reverb";
+    third.name = "Acme Reverb";
+    third.vendor = "Acme";
+    third.format = PluginFormat::Clap;
+    third.status = ScanStatus::Ok;
+    scanner.add_descriptor(third);
+
+    const auto all = scanner.descriptors();
+    const auto listed = scanner.listed_descriptors();
+    const auto count_name = [](const std::vector<PluginDescriptor>& v, std::string_view name) {
+        return std::ranges::count_if(v, [name](const PluginDescriptor& d) { return d.name == name; });
+    };
+    CHECK(count_name(all, "Baccan Delay Pro") == 3);    // baccan.delay, builtin.delay, the .clap
+    CHECK(count_name(listed, "Baccan Delay Pro") == 1);
+    CHECK(count_name(listed, "Baccan Multi-Wave Synth") == 1);
+    CHECK(count_name(listed, "Baccan Reverb Pro") == 1);
+    CHECK(count_name(listed, "Acme Reverb") == 1);       // third-party plugins are never hidden
+    CHECK(scanner.find_descriptor("builtin.delay").has_value()); // hidden entries still load by id
+}
+
+namespace {
+
+/// Plays two notes, then "all notes off" (what Stop / Pause / Panic send), and returns the energy
+/// of the block after it: every held note must end, not just one of them.
+float energy_after_all_notes_off(baccan::audio::AudioDevice& host) {
+    using namespace baccan::audio;
+    host.activate(48000.0, 256U);
+    std::array<float, 256> out_l{};
+    std::array<float, 256> out_r{};
+    std::array<NoteEvent, 3> on{};
+    on[0].type = NoteEventType::NoteOn;
+    on[0].key = 60;
+    on[0].velocity = 0.9F;
+    on[1].type = NoteEventType::NoteOn;
+    on[1].key = 67;
+    on[1].velocity = 0.9F;
+    on[2].type = NoteEventType::NoteOn; // the same key on another channel counts separately
+    on[2].key = 72;
+    on[2].channel = 3;
+    on[2].velocity = 0.9F;
+    ProcessContext ctx{};
+    ctx.out_l = out_l.data();
+    ctx.out_r = out_r.data();
+    ctx.nframes = 256U;
+    ctx.sample_rate = 48000.0;
+    ctx.note_events = on.data();
+    ctx.note_event_count = 3U;
+    host.process(ctx);
+    const float sounding = rms_energy(out_l.data(), out_l.size());
+    REQUIRE(sounding > 0.05F); // the notes do sound
+
+    NoteEvent off{};
+    off.type = NoteEventType::AllNotesOff;
+    ctx.note_events = &off;
+    ctx.note_event_count = 1U;
+    host.process(ctx);
+    ctx.note_events = nullptr;
+    ctx.note_event_count = 0U;
+    host.process(ctx);
+    return rms_energy(out_l.data(), out_l.size());
+}
+
+} // namespace
+
+TEST_CASE("All notes off releases every held note in CLAP and VST3 hosts", "[plugins][m26]") {
+    {
+        auto clap = baccan::plugins::ClapHost::create((test_plugins_dir() / "test_synth.clap").string(),
+                                                     "org.baccan.test.clap_synth");
+        REQUIRE(clap != nullptr);
+        CHECK(energy_after_all_notes_off(*clap) < 1e-6F);
+    }
+    for (const char* filename : {"test_vst3.vst3", "test_yabridge.vst3"}) {
+        auto vst = baccan::plugins::Vst3Host::create((test_plugins_dir() / filename).string());
+        REQUIRE(vst != nullptr);
+        CHECK(energy_after_all_notes_off(*vst) < 1e-6F);
+    }
+}
+
+namespace {
+
+/// Parameter 0 of both test synths is the output gain.
+void check_parameters_reach_the_processor(baccan::audio::AudioDevice& host) {
+    using namespace baccan::audio;
+    host.activate(48000.0, 256U);
+    std::array<float, 256> out_l{};
+    std::array<float, 256> out_r{};
+    NoteEvent on{};
+    on.type = NoteEventType::NoteOn;
+    on.key = 60;
+    on.velocity = 0.9F;
+    ProcessContext ctx{};
+    ctx.out_l = out_l.data();
+    ctx.out_r = out_r.data();
+    ctx.nframes = 256U;
+    ctx.sample_rate = 48000.0;
+    ctx.note_events = &on;
+    ctx.note_event_count = 1U;
+    const auto block = [&] {
+        const ScopedRtAudioGuard rt_guard; // as automation does
+        host.process(ctx);
+        return rms_energy(out_l.data(), out_l.size());
+    };
+    {
+        const ScopedRtAudioGuard rt_guard;
+        host.set_param_normalized(0U, 0.0F);
+    }
+    CHECK(block() < 1e-6F);
+    CHECK(host.get_param_normalized(0U) == 0.0F);
+    ctx.note_events = nullptr;
+    ctx.note_event_count = 0U;
+    host.set_param_normalized(0U, 0.9F); // from the main thread
+    CHECK(block() > 0.05F);
+
+    // Several threads set parameters while audio runs (UI, plugin GUI, automation).
+    std::atomic<bool> stop{false};
+    std::thread audio_thread([&] {
+        while (!stop.load()) {
+            const ScopedRtAudioGuard rt_guard;
+            host.set_param_normalized(0U, 0.4F);
+            host.process(ctx);
+        }
+    });
+    for (int i = 0; i < 20000; ++i) {
+        host.set_param_normalized(static_cast<std::uint32_t>(i % 2), static_cast<float>(i % 100) / 100.0F);
+    }
+    stop.store(true);
+    audio_thread.join();
+    host.set_param_normalized(0U, 0.0F); // the last value wins
+    host.refresh_latency();              // main-thread housekeeping
+    CHECK(block() < 1e-6F);
+}
+
+} // namespace
+
+TEST_CASE("Plugin parameters set from any thread reach the processor (CLAP and VST3)", "[plugins][params]") {
+    {
+        auto clap = baccan::plugins::ClapHost::create((test_plugins_dir() / "test_synth.clap").string(),
+                                                     "org.baccan.test.clap_synth");
+        REQUIRE(clap != nullptr);
+        check_parameters_reach_the_processor(*clap);
+    }
+    auto vst = baccan::plugins::Vst3Host::create((test_plugins_dir() / "test_vst3.vst3").string());
+    REQUIRE(vst != nullptr);
+    check_parameters_reach_the_processor(*vst);
+}
+

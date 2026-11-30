@@ -1,9 +1,9 @@
 [submodule "plugins/baccan-synth"]
 	path = plugins/baccan-synth
-	url = git@github.com:Baccan-Audio/baccan-synth.git
+	url = https://github.com/Baccan-Audio/baccan-synth.git
 [submodule "plugins/baccan-fx"]
 	path = plugins/baccan-fx
-	url = git@github.com:Baccan-Audio/baccan-fx.git
+	url = https://github.com/Baccan-Audio/baccan-fx.git
 [submodule "plugins/baccan-drums"]
 	path = plugins/baccan-drums
-	url = git@github.com:Baccan-Audio/baccan-drums.git
+	url = https://github.com/Baccan-Audio/baccan-drums.git

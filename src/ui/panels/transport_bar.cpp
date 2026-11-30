@@ -35,7 +35,7 @@ TransportBar::TransportBar(audio::AudioEngine& engine, core::CommandBus& command
 }
 
 void TransportBar::toggle_record() {
-    if ((engine_.is_capturing_audio() || engine_.is_capturing_midi())) {
+    if (session_->active) {
         stop_and_commit();
         return;
     }
@@ -46,6 +46,17 @@ void TransportBar::stop_and_commit() {
     const std::filesystem::path dir =
         recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings";
     (void)audio::stop_recording_and_commit(engine_, bus_, *session_, dir);
+}
+
+void TransportBar::toggle_play_or_stop_recording() {
+    const bool playing = engine_.transport().is_playing();
+    // Only the transport's own take: the sampler records independently of the transport.
+    if (session_->active && (playing || engine_.is_counting_in())) {
+        engine_.submit_command(audio::EngineCommand::make_play(false)); // the cursor stays where the take ended
+        stop_and_commit();
+        return;
+    }
+    engine_.submit_command(audio::EngineCommand::make_play(!playing));
 }
 
 void TransportBar::draw_toolbar() {
@@ -59,12 +70,12 @@ void TransportBar::draw_toolbar() {
     ImGui::SameLine();
     if (ImGui::Button("Stop", ImVec2(ImGui::GetFrameHeight() * 2.4F, 0.0F))) {
         engine_.submit_command(audio::EngineCommand::make_stop());
-        if ((engine_.is_capturing_audio() || engine_.is_capturing_midi())) {
+        if (session_->active) {
             stop_and_commit();
         }
     }
     ImGui::SameLine();
-    const bool capturing = (engine_.is_capturing_audio() || engine_.is_capturing_midi());
+    const bool capturing = session_->active;
     const bool counting = engine_.is_counting_in();
     if (toggle_button(counting ? "1..2.." : "Rec", recording || capturing,
                       IM_COL32(170, 40, 40, 255))) {

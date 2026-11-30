@@ -1,11 +1,15 @@
 #include "core/audio_codecs.hpp"
 #include "core/wav_io.hpp"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <cmath>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <string>
 #include <numbers>
 #include <vector>
 
@@ -130,3 +134,64 @@ TEST_CASE("Decoder picks the format by content, not by extension", "[m21]") {
     CHECK_FALSE(is_supported_audio_file("song.txt"));
 }
 #endif
+
+TEST_CASE("WAV: extensible files decode to their sound, unknown formats never to silence", "[m21][wav]") {
+    const auto dir = temp_dir("baccan-wav-extensible");
+    // Mono WAVE files with a plain or an extensible "fmt " chunk, each sample half of full scale.
+    const auto write = [&dir](const char* name, std::uint16_t format, std::uint16_t bits, bool extensible) {
+        std::string out;
+        const auto put = [&out](std::uint32_t v, int bytes) {
+            for (int i = 0; i < bytes; ++i) {
+                out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFU));
+            }
+        };
+        constexpr std::uint32_t kFrames = 64;
+        const std::uint32_t width = bits / 8U;
+        const std::uint32_t fmt = extensible ? 40U : 16U;
+        out += "RIFF";
+        put(4U + 8U + fmt + 8U + kFrames * width, 4);
+        out += "WAVEfmt ";
+        put(fmt, 4);
+        put(extensible ? 0xFFFEU : format, 2);
+        put(1, 2);
+        put(44100, 4);
+        put(44100 * width, 4);
+        put(width, 2);
+        put(bits, 2);
+        if (extensible) {
+            put(22, 2);
+            put(bits, 2);
+            put(4, 4);
+            put(format, 2); // the sub-format identifier begins with the format
+            out += std::string("\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71", 14);
+        }
+        out += "data";
+        put(kFrames * width, 4);
+        for (std::uint32_t i = 0; i < kFrames; ++i) {
+            if (format == 3) {
+                put(0x3F000000U, 4); // 0.5 as a float
+            } else {
+                put(1U << (bits - 2U), static_cast<int>(width));
+            }
+        }
+        const auto file = dir / name;
+        std::ofstream(file, std::ios::binary) << out;
+        return file;
+    };
+    for (const bool extensible : {false, true}) {
+        for (const auto [format, bits] : {std::pair<std::uint16_t, std::uint16_t>{1, 16}, {1, 24}, {1, 32}, {3, 32}}) {
+            INFO("format " << format << ", " << bits << " bit, extensible " << extensible);
+            const auto audio = load_audio_file(write("a.wav", format, bits, extensible));
+            REQUIRE(audio != nullptr);
+            REQUIRE(audio->frame_count() == 64U);
+            CHECK(audio->samples_l[10] == Catch::Approx(0.5F));
+            CHECK(audio->samples_r[63] == Catch::Approx(0.5F));
+        }
+    }
+    // A format the built-in reader does not know (A-law): decoded by FFmpeg or refused.
+    const auto alaw = load_audio_file(write("alaw.wav", 6, 8, true));
+    if (alaw != nullptr) {
+        CHECK(std::ranges::any_of(alaw->samples_l, [](float v) { return std::abs(v) > 0.0F; }));
+    }
+    std::filesystem::remove_all(dir);
+}

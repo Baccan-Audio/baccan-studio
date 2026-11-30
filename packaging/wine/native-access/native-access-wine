@@ -1,0 +1,21 @@
+#!/bin/bash
+# Launch Native Instruments' Native Access in its own Wine prefix.
+# Also the handler for native-access:// links (the login callback from the browser).
+# Background and full recipe: docs/PLUGIN_HOSTING.md, "Native Instruments ... under Wine".
+#
+# Native Access 2 needs a newer Wine than Ubuntu's 10.0 (verified with WineHQ wine-staging 11.22).
+# Override the defaults with:
+#   BACCAN_NI_WINE_BIN  directory that holds the `wine` binary to use
+#   BACCAN_NI_PREFIX    Wine prefix with Native Access installed
+#
+# stdio is redirected to a log on purpose: when started from a browser / xdg-open, Node inside
+# the Wine process otherwise dies with "open EISDIR" before it can pass the link on.
+set -u
+W="${BACCAN_NI_WINE_BIN:-$HOME/.local/opt/wine-staging-11.22/opt/wine-staging/bin}"
+export PATH="$W:$PATH"
+export WINEPREFIX="${BACCAN_NI_PREFIX:-$HOME/.wine-ni}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/native-access-wine.log"
+mkdir -p "$(dirname "$LOG")"
+cd "$WINEPREFIX/drive_c/Program Files/Native Instruments/Native Access" || exit 1
+exec "$W/wine" "Native Access.exe" --no-sandbox "$@" </dev/null >>"$LOG" 2>&1

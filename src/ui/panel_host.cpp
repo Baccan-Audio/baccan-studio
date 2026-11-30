@@ -26,7 +26,11 @@ std::string PanelHost::window_name(const Panel& panel) {
 void PanelHost::add(std::unique_ptr<Panel> panel) {
     Entry entry;
     entry.window_name = window_name(*panel);
+    const bool unknown = !settings_.panels.contains(panel->id());
     entry.state = &settings_.panel(panel->id());
+    if (unknown) {
+        entry.state->visible = panel->visible_by_default();
+    }
     // A panel persisted as detached must be re-created as an independent window on startup.
     entry.pending_detach = entry.state->detached;
     entry.sync_grace_frames = kSyncGraceFrames;
@@ -63,6 +67,33 @@ void PanelHost::set_detached(const std::string& panel_id, bool detached) {
     dirty_ = true;
 }
 
+void PanelHost::show(const std::string& panel_id, const std::string& beside_id) {
+    Entry* entry = find(panel_id);
+    if (entry == nullptr) {
+        return;
+    }
+    if (!entry->state->visible) {
+        entry->state->visible = true;
+        entry->sync_grace_frames = kSyncGraceFrames;
+        dirty_ = true;
+    }
+    entry->focus_frames = 2;
+    entry->dock_beside = entry->state->detached ? std::string{} : beside_id;
+}
+
+void PanelHost::hide(const std::string& panel_id) {
+    Entry* entry = find(panel_id);
+    if (entry != nullptr && entry->state->visible) {
+        entry->state->visible = false;
+        dirty_ = true;
+    }
+}
+
+bool PanelHost::is_visible(const std::string& panel_id) const {
+    const Entry* entry = find(panel_id);
+    return entry != nullptr && entry->state->visible;
+}
+
 bool PanelHost::is_detached(const std::string& panel_id) const {
     const Entry* entry = find(panel_id);
     return entry != nullptr && entry->state->detached;
@@ -71,6 +102,7 @@ bool PanelHost::is_detached(const std::string& panel_id) const {
 void PanelHost::reset_states() {
     for (Entry& entry : entries_) {
         *entry.state = core::PanelState{};
+        entry.state->visible = entry.panel->visible_by_default();
         entry.pending_detach = false;
         entry.pending_attach = false;
         entry.sync_grace_frames = kSyncGraceFrames;
@@ -124,6 +156,18 @@ void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
         const ImGuiID target = state.last_dock_id != 0 ? state.last_dock_id : dockspace_id;
         ImGui::SetNextWindowDockID(target, ImGuiCond_Always);
         entry.pending_attach = false;
+    }
+
+    if (!entry.dock_beside.empty()) {
+        // Only applies to a window without a saved place.
+        if (const Entry* other = find(entry.dock_beside); other != nullptr && other->state->last_dock_id != 0) {
+            ImGui::SetNextWindowDockID(other->state->last_dock_id, ImGuiCond_FirstUseEver);
+        }
+        entry.dock_beside.clear();
+    }
+    if (entry.focus_frames > 0) {
+        --entry.focus_frames;
+        ImGui::SetNextWindowFocus();
     }
 
     if (state.detached) {

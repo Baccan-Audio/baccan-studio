@@ -74,6 +74,13 @@ TEST_CASE("AudioEngine live PipeWire/JACK thread runs callbacks with 0 RT alloca
           "[audio][engine][jack]") {
     AudioEngine engine;
     engine.setup_default_m2_session();
+    // Tests must never be heard: name playback ports that do not exist, so the JACK client runs
+    // its callbacks without being connected to the speakers (ALSA fallback: the null device).
+    AudioEngine::BackendConfig silent;
+    silent.output_ports = {"baccan-tests:silent_l", "baccan-tests:silent_r"};
+    silent.auto_connect_inputs = false;
+    silent.alsa_playback = "null";
+    engine.set_backend_config(silent);
     reset_rt_alloc_violations();
 
     REQUIRE(engine.start(true));

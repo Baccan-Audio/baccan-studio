@@ -1,5 +1,8 @@
+#include "audio/audio_engine.hpp"
 #include "audio/audio_graph.hpp"
+#include "audio/device_presets.hpp"
 #include "audio/rt_alloc_guard.hpp"
+#include "core/command_bus.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -175,3 +178,65 @@ TEST_CASE("AudioGraph multi-core Stage 1 matches single-core bit-identically wit
     }
     CHECK(energy > 0.01F);
 }
+
+TEST_CASE("two syncs between audio blocks keep alive what the audio thread still uses", "[audio][graph]") {
+    using namespace baccan;
+    core::CommandBus bus;
+    audio::AudioEngine engine; // never started: this thread plays both parts
+    engine.graph().prepare(48000.0, 256);
+    const std::uint32_t first = bus.create_track(core::TrackCategory::Instrument, "A");
+    const std::uint32_t second = bus.create_track(core::TrackCategory::Instrument, "B");
+    engine.sync_from_project(bus.model());
+    std::array<float, 256> left{};
+    std::array<float, 256> right{};
+    engine.process_block(left.data(), right.data(), 256); // the audio thread now plays both tracks
+
+    REQUIRE(bus.remove_track(first));
+    engine.sync_from_project(bus.model()); // not taken by the audio thread yet
+    REQUIRE(bus.remove_track(second));
+    engine.sync_from_project(bus.model()); // still the old plan on the audio thread
+
+    // Live MIDI is handled before the next block swaps plans: the strip must still exist.
+    engine.set_active_midi_track_id(second);
+    const std::array<std::uint8_t, 3> note_on{0x90, 60, 100};
+    engine.handle_midi_message_rt(note_on.data(), note_on.size());
+    engine.process_block(left.data(), right.data(), 256);
+    engine.process_block(left.data(), right.data(), 256);
+    engine.graveyard().drain();
+    CHECK(engine.graph().find_strip(second) == nullptr);
+}
+
+namespace {
+
+/// A plugin that behaves like the CLAP and VST3 hosts: it reports the size it wanted to write.
+struct LargeStateDevice final : baccan::audio::AudioDevice {
+    explicit LargeStateDevice(std::size_t bytes) : size(bytes) {}
+    std::size_t size;
+    const char* id() const noexcept override { return "test.large"; }
+    const char* name() const noexcept override { return "Large"; }
+    baccan::audio::DeviceKind kind() const noexcept override { return baccan::audio::DeviceKind::AudioEffect; }
+    void activate(double, std::uint32_t) noexcept override {}
+    void reset() noexcept override {}
+    void process(const baccan::audio::ProcessContext&) noexcept override {}
+    std::uint32_t param_count() const noexcept override { return 0; }
+    baccan::audio::ParamInfo param_info(std::uint32_t) const noexcept override { return {}; }
+    float get_param_normalized(std::uint32_t) const noexcept override { return 0.0F; }
+    void set_param_normalized(std::uint32_t, float) noexcept override {}
+    void format_param(std::uint32_t, float, char*, std::size_t) const noexcept override {}
+    bool has_state_stream() const noexcept override { return true; }
+    std::size_t save_state_to_buffer(std::uint8_t* dst, std::size_t capacity) const noexcept override {
+        std::fill_n(dst, std::min(capacity, size), std::uint8_t{7});
+        return size;
+    }
+};
+
+} // namespace
+
+TEST_CASE("a plugin state larger than the usual buffer is saved whole", "[audio][presets]") {
+    const LargeStateDevice device((16U << 20) + 5U);
+    const auto state = baccan::audio::save_device_state(device);
+    REQUIRE(state.size() == device.size);
+    CHECK(state.back() == 7);
+    CHECK(baccan::audio::save_device_state(LargeStateDevice(std::size_t{1} << 40)).empty());
+}
+

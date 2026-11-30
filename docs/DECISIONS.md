@@ -73,6 +73,7 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
   - Vulkan device selection prefers the **integrated GPU** (it usually drives the panel on laptops/APUs, saves power and avoids waking a dedicated GPU for a 2D UI); `vulkan_gpu` (device-name substring) overrides it from Settings → Interface.
   - Vulkan support is optional at build time (`find_package(Vulkan)`); without it a stub keeps OpenGL-only builds working.
   - Present mode: FIFO with VSync, MAILBOX/IMMEDIATE without (swapchain rebuilt at runtime). The main swapchain has `TRANSFER_SRC` usage so `--screenshot` works on both backends.
+- **Update (2026-11-23):** the integrated-first rule applies to **laptops** only (a real battery in `/sys/class/power_supply`; wireless mice report `scope=Device` and do not count). On a desktop the **discrete GPU** is preferred: the monitors are normally wired to it, and presenting from the integrated GPU to a window on another GPU's output made RADV crash inside `vkCreateSwapchainKHR` (an uncatchable segfault). Because such a crash cannot be handled, `auto` now writes `<config>/vulkan-init.lock` before the Vulkan attempt and removes it afterwards: if the lock is still there at the next start the previous attempt crashed and `auto` uses OpenGL (message on stderr) until Vulkan is chosen explicitly (setting, `--renderer=vulkan`, `$BACCAN_RENDERER`), which removes the lock and retries.
 - **Consequences:** both backends render the same ImGui draw data, including detached panels (multi-viewport, backend-managed swapchains). Plugin editor windows are plain X11/SDL windows and are unaffected.
 
 ## D-011 — Windows plugin editors: yabridge from source, X11-only embedding (M19/M20)
@@ -145,4 +146,116 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
   - **Audio clips play in real time.** Source position (seconds) = `(T(b) - T(clip start)) * rate + source_offset_beats * 60 / base_bpm`, `base_bpm` = tempo at beat 0 (same as before for a constant tempo). Split, left trim and the merge test convert beat distances to "base beats" through the same map (`TempoMap::base_beats_between`), so pieces of a clip cut across a tempo change still play seamlessly and merge back.
   - **BPM field** edits the tempo at beat 0; points further along are edited in the tempo lane.
 - **Consequences / limits:** audio clips that were time-stretched to the old tempo at import (FLP import, `playback_rate != 1`) and AI audio-to-MIDI keep assuming a constant tempo. VST3 / CLAP receive the tempo at the start of each block.
+- **Update (D-022):** clips that *follow* the tempo no longer play in real time; the rule above still holds for every other audio clip. A tempo edit now re-expresses their `source_offset_beats` so that it stays the same time in the file.
 
+## D-018 — Editors drawn by the host for first-party devices (M26)
+
+- **Status:** Accepted (2026-11-24)
+- **Context:** the first-party devices only had the generic Device Rack knobs. Analyzers (spectrum, scope) and a pitch editor need a real interface: curves, drag interactions, big displays. Third-party CLAP / VST3 plugins draw their own X11 GUI, but a first-party plugin would then need its own toolkit and a second GPU renderer, and the Extension SDK's `render_cb` (D-004) leaves the ImGui-version question open.
+- **Decision:** a first-party device that wants an editor returns `true` from `AudioDevice::has_imgui_editor()`; the **UI layer** draws it with the application's own Dear ImGui (`src/ui/panels/plugin_editors.*`, drawing code in the plugin repository's `analyzer_ui.*`, linked into the application). The editor is a normal floating / dockable ImGui window, opened from the Device Rack (*Open editor*). The device exposes thread-safe read access to what the editor needs (e.g. `SignalTap`, a wait-free stereo ring); the audio thread never touches ImGui and the editor never blocks the audio thread. Every parameter change made in an editor goes through `CommandBus::set_device_param` (undoable, coalesced) and the engine, exactly like a Device Rack knob, so MCP / CLI parity (AGENTS invariant 7) is unchanged.
+- **Why not CLAP `gui` for these:** it would duplicate the renderer, fonts and theme and could not share the host's GPU path; the editors are only needed for in-process first-party devices.
+- **Consequences:** a first-party device with an editor is built into the application (the analyzers are not in `baccan-fx.clap`); the editor code depends on the application's Dear ImGui version. If third parties ever need the same, the Extension SDK gets a versioned ImGui-context contract (D-004) rather than a second mechanism.
+- **Update (2026-11-25, more analyzers):** measurements that must see every sample (meter holds and maxima, correlation and spectrogram history, a freeze) read the `SignalTap` through a cursor, and the application calls `AudioDevice::pump_analysis()` once per frame for every such device, editor open or not and also while minimised. All of it stays on the UI thread; audio that was overwritten before it was read (a UI blocked for about a second at 48 kHz) is detected, and the meter says so. The spectrogram is a view of Baccan Spectrum, not a device of its own: both pictures share FFT size, channel, range and slope, and one window can show them over one frequency axis. A trigger such as the meter's *Reset* is a parameter that acts when it crosses the middle, so MCP, the CLI and automation can use it; the editor's button resets the readings without touching the project.
+
+## D-019 — Local AI runs as out-of-process jobs, applied through the CommandBus (M27)
+
+- **Status:** Superseded by D-027 (2026-11-30): the code and its design documents were removed.
+
+## D-020 — Baccan Tune renders time-domain, per edited segment, outside the audio thread (M26)
+
+- **Status:** Accepted (2026-11-25), implementation decision of stages 3 and 4; the sound is still to be judged by ear.
+- **Context:** pitch edits must be heard from the timeline while notes are dragged, without the audio thread ever waiting, and an export must equal what was heard.
+- **Decision:**
+  - **TD-PSOLA** for voiced audio and similarity-search overlap-add (onsets locked) for unvoiced audio; **no phase vocoder** for monophonic material, no new dependency.
+  - Only **edited segments** are processed; everything else is the source itself (bit identical). Any range of a segment renders to the same samples, so preview, finished render and offline export are one algorithm at one quality.
+  - Live: a worker publishes immutable **versions** into a per-clip slot (one atomic exchange); the audio thread crossfades and retires them through the graveyard. Offline engines render synchronously while they synchronise.
+  - Renders are a cache in memory, never saved in the project; pitch drags use the normal engine resync (measured cheap).
+- **Consequences:** polyphonic material (stage 6) will need another renderer behind the same segment interface; until a clip's first render is ready (after loading, or after a rate change) it plays its own audio.
+
+## D-021 — Harmony voices are pitch-edited clip copies; one key conversion (M26)
+
+- **Status:** Accepted (2026-11-25), implementation decision of Baccan Tune stage 5; the sound is still to be judged by ear.
+- **Context:** the harmony tools need extra voices from a melody that stay editable, and the project has two key types: `core::MusicalKey` / `KeyMode` (the symbolic analysis, major or minor) and `tune::Scale` / `ScaleType` (13 scales).
+- **Decision:**
+  - **The types stay separate.** `tune/` has no dependency on the model, and the analysis cannot name modes. There is exactly one conversion, `core::tune_scale_of` (major → `Major`, minor → `NaturalMinor`; the analysis also counts a raised seventh in minor keys, which the voices pick up from the chords), next to `core::chord_pitch_mask`.
+  - **Suggested key:** the project's analysed key first, then the clip's seven-note scale, then the key analysed from the melody; never a default presented as a suggestion; always editable.
+  - **A voice is a new audio track with a copy of the clip** (shared audio buffer) carrying its own `PitchEdit`, created by one compound command. No rendered or mixed-down audio is written; a "stack" is a Group track.
+  - **Tuning:** voices that move by steps of the key land exactly on its notes; unisons, octaves and semitone intervals keep the singer's tuning.
+  - **Chords** (from MIDI) change a voice's note only where the sung note is a chord note and the voice's is not, by at most two semitones.
+  - Sends and output are copied from the source track; inserts and automation are not (plugin instances and their state would multiply; group the tracks to share effects).
+- **Consequences:** rendering, preview, export, freeze, save and editing needed no new path; many voices on long clips queue on the single render thread; voices do not follow later edits of the melody. Unifying the key types, or suggesting the editor's own scale from the analysis, stays possible through the same conversion.
+
+## D-022 — Audio clips follow the project tempo through the tempo their audio was made at
+
+- **Status:** Accepted (2026-11-25), implementation decision; the sound is measured on synthetic signals and still to be judged by ear.
+- **Context:** a take recorded at 120 BPM stayed unchanged when the project went to 144. A clip stored only a constant `playback_rate`, applied once at import, and nothing recorded the tempo audio was made at.
+- **Decision:**
+  - A clip stores **what its audio is** (`source_tempo`: a BPM and, for audio made across tempo changes, further points, counted from the first sample) and **whether it follows** (`follow_tempo`). The speed is derived, never stored: timeline beat `b` plays source beat `offset + b - start`. `source_offset_beats` of a followed clip counts source beats, so split, trim and merge are plain beat arithmetic and the length in beats does not change with the tempo.
+  - **One mapping** (`core::ClipTimeline`, `core::ClipWarp`) serves the engine, offline renders, the waveform and Baccan Tune.
+  - **Defaults:** audio made in the application follows (recordings, freeze / bounce renders); imported files and projects saved before do not. A take recorded while the tempo was being edited does not. Switching following on without a known source tempo assumes the clip is right as it plays now.
+  - **Switching keeps the audio:** changing the mode or the source BPM keeps the same part of the file and recomputes offset, length and fades. One exception: when the clip's beats, counted at the stated source tempo, end exactly at the end of the file, they are a take's own beats and stay.
+  - **Keeping the pitch** uses the WSOLA stretch along the tempo map, over the whole source: pieces of a split share one rendering and join exactly. Attacks are copied to their place on the warp and no other segment may take them along (the plain algorithm moved drum hits by up to 20 ms and lost some above 1.5x). The older fixed-rate `time_stretch` is unchanged, so existing stretched clips sound as before.
+  - **Renderings are derived data**, outside the model and the project file: a worker (`TempoStretchService`) makes them, publishes them into a per-clip slot the audio thread crossfades from (the pattern of D-020), and offline engines make them synchronously with the same function and cache. While none fits, the clip reads its source at the right speed (or an older rendering at the corrected one): always in time, pitch off.
+  - **Baccan Tune edits act on the source, the stretch comes after**, so a tempo change repeats neither analysis nor pitch render. Cost: the live preview of a note edit on a followed clip playing at another tempo is the whole clip's stretch (about 1.5 s per 5 minutes).
+- **Consequences / limits:** stretch quality is that of WSOLA (chords, very low bass and large ratios get rough); no warp markers: a take whose timing drifted from the click keeps its drift; frozen audio is stretched rather than re-rendered; the Pitch Editor draws a clip crossing a tempo change at its average speed; older versions of the application open new projects but ignore following.
+
+## D-023 — Voice processor and graphical equalizer: appended parameters, dynamic SVF cleaners
+
+- **Status:** Accepted (2026-11-25), implementation decision; the sound is still to be judged by ear.
+- **Context:** the equalizer had seven knobs, a crude fixed-shape 3-band section and no graphics; projects, presets and automation address its parameters by id. Speech needs sibilance and plosive reduction that acts only while they happen.
+- **Decision:**
+  - **The equalizer keeps parameters 0–6 and their code.** Six parametric bands are appended (ids 7–36), off by default and skipped while off, so old material is bit exact; no "mode" switch. The editor offers both, and its curve comes from the filters' own coefficients.
+  - **One filter type** for everything new: the trapezoidal state-variable filter (`svf.hpp`), stable under modulation and exactly transparent at 0 dB, so a dynamic filter that is not acting changes nothing.
+  - **Baccan Voice** is one device with a fixed order (high-pass, de-plosive, gate, compressor, tone, de-esser). It has a **constant 5 ms latency** for the de-plosive look-ahead (measured: a lone pop −22 dB with it, −7 dB without), reported through `latency_samples()` / the CLAP latency extension.
+  - Detectors are relative (share of high-frequency energy; low-band dominance and burst), so they do not depend on the recording level.
+  - **Editors** follow D-018 (drawn by the host). Unlike the analyzers, both devices are also in `baccan-fx.clap`, whose DSP headers need no UI. Gestures that move several values use `core::set_device_params_gesture` (one coalesced undo step on the CommandBus).
+- **Consequences:** a user preset that does not list a first-party parameter now sets it to its default (`apply_user_preset`). New bands or stages must be appended, never renumbered.
+
+## D-024 — The Audio Editor writes a new file per edit, for one clip (unreleased)
+
+- **Status:** Accepted (2026-11-25), implementation decision of the Audio Editor.
+- **Context:** an Edison-like editor changes samples, but files on disk may be shared (split pieces, other projects), edits must be undoable through the `CommandBus` (invariant 3), and the clip model plays a whole decoded buffer.
+- **Decision:**
+  - **No file is rewritten.** An edit that changes samples writes a new WAV holding what the clip plays plus 5 s on each side, and repoints only that clip (`CommandBus::edit_clip_audio`); trim and split only move the clip's window.
+  - **Positions are samples of the source at its own speed**, mapped by `core::clip_tune_map`; stretched clips are stretched again afterwards.
+  - **Clips that follow the tempo** (D-022) keep offset and length in beats of the source; the source tempo of a new file is counted from its first sample, with its changes left on their audio.
+  - **Pitch edits** stay with operations that keep the audio in place (notes shift with the cropped file). Operations that move audio (cut, delete, paste, reverse) are refused until the user prints the edits into the audio.
+  - **Work happens on worker threads**; the main thread applies the result only if the clip is unchanged. MCP never waits: clients poll.
+- **Consequences:** pieces become independent once edited; no separate edit-list format or project change is needed; memory and disk grow with every edit of a long clip (the undo history holds the buffers and files are not collected), which a later change should address.
+
+## D-025 — One sampling engine, two instruments; zones are project data (unreleased)
+
+- **Status:** Accepted (2026-11-25). The two-face design was approved by the maintainer; the split below is the implementation decision.
+- **Context:** the application needs a professional sampler and, later, a preset player with sound packs. Both play mapped samples. First-party instruments must be fully controllable (invariant 7), changes undoable (invariant 3) and the audio thread real-time safe (invariant 1).
+- **Decision:**
+  - **One engine** (`baccan_sampler/engine.hpp` in the `baccan-synth` repository) that takes an immutable *program* of plain zones and engine settings, and knows nothing about the project, the host or files. Baccan Sampler (`baccan.sampler`) is its first adapter; the preset player (name TBD, M31) will be the second.
+  - **Programs are swapped whole** through an atomic pointer with a retire ring (as the drum pads do, D-014 / M29, but one object for all zones). Sounding notes move to the same zone of the new program when its audio is unchanged, else they fade out.
+  - **Two layers of settings:** the sound (envelopes, filter, voices, tuning, LFO) is ordinary self-describing device parameters with factory presets; the zones are project data (`DeviceInstanceModel::samples` with a `SampleZone`) edited through `CommandBus` commands and their own MCP tools and resource, not parameters.
+  - **Credits are sample data** (`SampleCredit`: author, source, licence on `SampleSlotModel`, so drum pads have them too): every instrument of ours shows who made its sounds, also for CC0 material.
+  - **Effects are not inside the instrument:** the sampler window drives its track's insert slots (the existing Baccan effects), so no DSP is duplicated or coupled between the plugin repositories.
+  - **Modulation is a small fixed matrix** (four slots as ordinary parameters), so presets, automation and MCP see it without a new data type.
+  - **Zone positions are frames of the file**, which is never modified; sampler zones apply no load-time processing (unlike drum pads), so positions stay valid. Zones are embedded in `.baccan` like pad samples (D-014).
+  - **Destructive edits reuse the Audio Editor** on a zone seen as a clip; the new file replaces the old one in every zone of that sampler, with the points moved.
+  - Windowed-sinc interpolation with banks per transposition range, exact at the sample's own pitch.
+- **Consequences:** the drum machine keeps its own, simpler slots; a zone change rebuilds and republishes the program (cheap: pointers only); preset packs need a few engine additions (per-zone envelopes, SFZ choke groups) but no second engine; samples are held in memory (no streaming yet).
+
+## D-026 — The preset player: loaded instruments are shared, immutable zone banks with their credits (unreleased)
+
+- **Status:** Accepted (2026-11-25), implementation decision of M31. The player's shown name is still open.
+- **Context:** instruments from packs and SFZ files have up to thousands of zones, which are loaded whole and never edited one by one; projects must open without the pack; every sound must be credited; other people's files are untrusted.
+- **Decision:**
+  - **Zones in an immutable bank** (`DeviceInstanceModel::bank`, a shared pointer to a vector) next to the sampler's own `samples`; `slots()` reads either. Project copies and undo steps share the bank. Saving writes the same JSON as the sampler, so embedding in `.baccan` is unchanged.
+  - **The sound's reference** (authors, source, version, licence, requests, what was not reproduced, presets) is project data beside the zones.
+  - **One zone format** for projects and pack manifests; the engine gained per-zone envelopes with hold, `group` / `off_by`, round robin by count, random layers and per-zone velocity sensitivity.
+  - **Packs without complete credits are refused**; SFZ files, which carry none, take them from files beside the library and otherwise say they are unstated.
+  - **SFZ is a subset** and every opcode or region not reproduced is reported.
+  - **Decoding runs on worker threads**; the result is applied on the main thread through one `CommandBus` command. Consecutive loads on a track coalesce into one undo step, so passed-over sounds are freed.
+  - **Persisted and public names are neutral** (`baccan.player`, `player_*`); the shown name is one constant.
+- **Consequences:** memory grows with the instrument and with undo history across different instruments; expressive features of larger SFZ libraries are missing until the engine has them; distribution of packs is a later milestone.
+
+## D-027 — No generative AI inside the application (unreleased)
+
+- **Status:** Accepted (2026-11-30), the maintainer's decision.
+- **Context:** the music generated by the integrated ACE-Step backend was not usable, and the local models tried for an in-app assistant did not reach the thresholds set beforehand.
+- **Decision:** the AI panel, the job manager and worker protocol, the model manager, the GPU probe, the ACE-Step worker and their MCP / CLI surface are removed. The MCP server, the CLI, the plugins and the model-free DSP helpers stay (AGENTS.md invariant 7). The project harmony analysis moved to `src/core/project_harmony.*`. The `provenance` of generated clips is no longer read or written: a project that has it opens normally and drops it when saved.
+- **Consequences:** a later attempt starts from a new design, with models made for the task.

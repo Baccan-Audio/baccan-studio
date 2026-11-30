@@ -1,4 +1,5 @@
 # Flatpak manifest for Baccan Studio (EXPERIMENTAL, not yet built or tested on a real system).
+# SDL3 is not a separate module: the CMake project fetches and builds it (FetchContent).
 #
 # Development build from this checkout (network access during the build is needed because the
 # CMake project downloads its dependencies with FetchContent; Flathub would require vendoring them):
@@ -31,17 +32,6 @@ finish-args:
   - --talk-name=org.freedesktop.portal.Desktop
 
 modules:
-  - name: sdl3
-    buildsystem: cmake-ninja
-    config-opts:
-      - -DSDL_TESTS=OFF
-      - -DSDL_EXAMPLES=OFF
-      - -DCMAKE_BUILD_TYPE=Release
-    sources:
-      - type: archive
-        url: https://github.com/libsdl-org/SDL/releases/download/release-3.4.2/SDL3-3.4.2.tar.gz
-        sha256: ""   # fill in with `sha256sum SDL3-3.4.2.tar.gz` before building
-
   - name: baccan-studio
     buildsystem: cmake-ninja
     build-options:

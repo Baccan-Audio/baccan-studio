@@ -150,6 +150,14 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
     }
 
     if (kind_ == TrackKind::Instrument && instrument_ != nullptr) {
+        // An event can only land inside the block: one stamped at its end (the release at a loop
+        // wrap that falls on a block boundary) or past it would be skipped by instruments that only
+        // look at offsets below the block length, and its note would never stop.
+        if (count > 0) {
+            for (std::uint32_t i = 0; i < block_note_count_; ++i) {
+                block_notes_[i].sample_offset = std::min(block_notes_[i].sample_offset, count - 1U);
+            }
+        }
         ProcessContext ctx;
         ctx.out_l = pre_fader_l_.data();
         ctx.out_r = pre_fader_r_.data();

@@ -50,6 +50,7 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
 - Audio clips (M16, optional): `playback_rate` (source seconds per timeline second) and `preserve_pitch` (time-stretch vs varispeed); `source_offset_beats` is the offset into the source file.
 - Audio clips (M22, optional): `gain_db` (-60..+24), `fade_in_beats`, `fade_out_beats` (linear, timeline beats); absent = 0.
 - Audio tracks (M17, optional): `input` = `{first_channel (0-based engine input), stereo, monitor}`; `armed`.
+- Drum pad samples (M29, optional): a `baccan.drums` instrument may hold `samples` = a list of `{slot (0..15), name, audio_path, remove_dc?, trim_silence?, normalize?, fade?}`, at most one per slot. `audio_path` follows the rules of audio clips (embedded entry in a container, where it is stored once even if clips use it too). The flags are clean-up applied when the file is loaded; the stored audio is the original. A file that cannot be read keeps its entry. Older versions ignore the member and drop it when they save.
 - `markers` (M14, optional): Timeline section markers sorted by `beat`; `color` is `0xRRGGBBAA` as an integer. Files without markers load unchanged.
 - UI layout is **not** stored in the project but per user in `~/.config/baccan-studio/` (`SPEC PS-5`).
 
@@ -123,5 +124,26 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
   }
 }
 ```
+
+### Pitch edits of audio clips (Baccan Tune)
+
+An audio clip that was edited in the Pitch Editor has an extra `pitch_edit` object (absent otherwise).
+Times are seconds of the source file; fields at their default are not written.
+
+```json
+"pitch_edit": {
+  "duration_s": 11.44, "next_id": 14, "key": 9, "scale": "natural_minor",
+  "notes": [
+    { "id": 1, "start_s": 0.32, "end_s": 0.99, "pitch": 57.27,
+      "offset_cents": -27.0, "correction": 1.0, "drift": 0.0, "vibrato": 0.5,
+      "formant_cents": 100.0, "gain_db": -3.0, "out_start_s": 0.34, "out_end_s": 1.01,
+      "vibrato_hz": 5.4, "vibrato_cents": 28.0, "drift_cents": 6.0, "level_db": -14.2, "confidence": 0.98 }
+  ]
+}
+```
+
+Unknown or damaged values are clamped or ignored on load; they never stop the project from opening.
+The **rendered audio is not stored**: it is rebuilt from the clip's audio and this object after loading
+(see [PITCH_EDITOR.md](PITCH_EDITOR.md#stage-4-clip-integration)).
 
 A complete working example is committed in [`assets/demo/first_playable_demo.baccan`](../assets/demo/first_playable_demo.baccan).

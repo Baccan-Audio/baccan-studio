@@ -16,17 +16,6 @@ constexpr double kAbsoluteGate = -70.0; // LUFS
 
 LoudnessMeter::LoudnessMeter(double sample_rate)
     : sample_rate_(sample_rate > 1000.0 ? sample_rate : 48000.0) {
-    // 4x interpolator: 49-tap Blackman-windowed sinc centred on tap 24 (phase 0 = the input sample)
-    for (std::size_t p = 0; p < 4; ++p) {
-        for (std::size_t t = 0; t < 12; ++t) {
-            const std::size_t i = p + 4U * t; // 0..47 (+ tap 48 only exists for phase 0: dropped)
-            const double x = (static_cast<double>(i) - 24.0) / 4.0;
-            const double sinc = x == 0.0 ? 1.0 : std::sin(std::numbers::pi * x) / (std::numbers::pi * x);
-            const double w = 0.42 - 0.5 * std::cos(2.0 * std::numbers::pi * static_cast<double>(i) / 48.0) +
-                             0.08 * std::cos(4.0 * std::numbers::pi * static_cast<double>(i) / 48.0);
-            fir_[p][t] = static_cast<float>(sinc * w);
-        }
-    }
     design_filters();
     reset();
 }
@@ -68,8 +57,7 @@ void LoudnessMeter::design_filters() {
 void LoudnessMeter::reset() {
     for (Channel& c : ch_) {
         c.pre.z1 = c.pre.z2 = c.rlb.z1 = c.rlb.z2 = 0.0;
-        c.history.fill(0.0F);
-        c.hist_pos = 0;
+        c.true_peak.reset();
     }
     step_frames_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::llround(sample_rate_ * 0.1)));
     step_fill_ = 0;
@@ -88,22 +76,6 @@ void LoudnessMeter::set_sample_rate(double sample_rate) {
     reset();
 }
 
-void LoudnessMeter::push_true_peak(Channel& ch, float sample) {
-    ch.history[ch.hist_pos] = sample;
-    // Output phase p interpolates between the newest samples: y_p = sum_t x[n - t] * h[p + 4t]
-    double best = 0.0;
-    for (std::size_t p = 0; p < 4; ++p) {
-        double acc = 0.0;
-        for (std::size_t t = 0; t < 12; ++t) {
-            const std::size_t idx = (ch.hist_pos + ch.history.size() - t) % ch.history.size();
-            acc += static_cast<double>(ch.history[idx]) * static_cast<double>(fir_[p][t]);
-        }
-        best = std::max(best, std::fabs(acc));
-    }
-    true_peak_ = std::max(true_peak_, best);
-    ch.hist_pos = (ch.hist_pos + 1U) % ch.history.size();
-}
-
 void LoudnessMeter::process(const float* left, const float* right, std::size_t frames) {
     if (left == nullptr || right == nullptr) {
         return;
@@ -113,7 +85,7 @@ void LoudnessMeter::process(const float* left, const float* right, std::size_t f
         double energy = 0.0;
         for (std::size_t c = 0; c < 2; ++c) {
             sample_peak_ = std::max(sample_peak_, static_cast<double>(std::fabs(in[c])));
-            push_true_peak(ch_[c], in[c]);
+            true_peak_ = std::max(true_peak_, ch_[c].true_peak.push(in[c]));
             const double y = ch_[c].rlb.process(ch_[c].pre.process(static_cast<double>(in[c])));
             energy += y * y;
         }

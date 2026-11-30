@@ -29,4 +29,8 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
                     std::size_t frame_count, std::uint32_t sample_rate = 48000,
                     WavBitDepth depth = WavBitDepth::Pcm16);
 
+/// The same for a one-channel file (loading it puts the signal on both channels).
+bool write_mono_wav_file(const std::filesystem::path& path, const float* samples, std::size_t frame_count,
+                         std::uint32_t sample_rate = 48000, WavBitDepth depth = WavBitDepth::Pcm16);
+
 } // namespace baccan::core

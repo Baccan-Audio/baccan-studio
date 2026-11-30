@@ -1,6 +1,7 @@
 #include "plugins/clap_host.hpp"
 
 #include "baccan/version.hpp"
+#include "plugins/main_thread.hpp"
 #include "plugins/plugin_event_loop.hpp"
 
 #include <dlfcn.h>
@@ -295,6 +296,7 @@ void ClapHost::deactivate() noexcept {
 }
 
 void ClapHost::reset() noexcept {
+    held_notes_.fill(0);
     if (plugin_ != nullptr && activated_ && plugin_->reset != nullptr) {
         plugin_->reset(plugin_);
     }
@@ -326,9 +328,8 @@ void ClapHost::set_param_normalized(std::uint32_t param_id, float value) noexcep
     const float norm = std::clamp(value, 0.0F, 1.0F);
     CachedParam& cp = params_[param_id];
     cp.current_norm.store(norm, std::memory_order_release);
-    const auto plain =
-        static_cast<double>(cp.min_plain + norm * (cp.max_plain - cp.min_plain));
-    param_queue_.try_push(QueuedParamChange{cp.clap_param_id, plain});
+    cp.pending.store(true, std::memory_order_release);
+    params_pending_.store(true, std::memory_order_release);
 }
 
 bool ClapHost::parse_param_text(std::uint32_t param_id, const char* text,
@@ -379,10 +380,16 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
 
     const std::uint32_t nframes = std::min<std::uint32_t>(ctx.nframes, 4096U);
 
-    // Build pre-allocated input event list (queued parameter changes + block note events).
+    // Build pre-allocated input event list (changed parameters + block note events).
     rt_event_count_ = 0;
-    QueuedParamChange pq{};
-    while (param_queue_.try_pop(pq) && rt_event_count_ < kMaxBlockEvents) {
+    const std::uint32_t changed = params_pending_.exchange(false, std::memory_order_acq_rel) ? param_count_ : 0U;
+    static_assert(kMaxParams < kMaxBlockEvents);
+    for (std::uint32_t index = 0; index < changed; ++index) {
+        CachedParam& cp = params_[index];
+        if (!cp.pending.exchange(false, std::memory_order_acq_rel)) {
+            continue;
+        }
+        const float norm = cp.current_norm.load(std::memory_order_acquire);
         clap_event_param_value_t& pev = rt_events_[rt_event_count_++].param;
         pev = {};
         pev.header.size = sizeof(clap_event_param_value_t);
@@ -390,19 +397,21 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
         pev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
         pev.header.type = CLAP_EVENT_PARAM_VALUE;
         pev.header.flags = 0;
-        pev.param_id = pq.clap_param_id;
+        pev.param_id = cp.clap_param_id;
         pev.note_id = -1;
         pev.port_index = -1;
         pev.channel = -1;
         pev.key = -1;
-        pev.value = pq.plain_value;
+        pev.value = static_cast<double>(cp.min_plain + norm * (cp.max_plain - cp.min_plain));
     }
 
     for (std::uint32_t i = 0; i < ctx.note_event_count && rt_event_count_ < kMaxBlockEvents; ++i) {
         const audio::NoteEvent& nev = ctx.note_events[i];
         if (nev.type == audio::NoteEventType::PitchBend ||
-            nev.type == audio::NoteEventType::ControlChange) {
-            // M22: forwarded as raw MIDI (pitch bend 0xE0, controller 0xB0) on port 0.
+            nev.type == audio::NoteEventType::ControlChange ||
+            nev.type == audio::NoteEventType::ChannelPressure) {
+            // M22/M26: forwarded as raw MIDI (pitch bend 0xE0, controller 0xB0, channel pressure
+            // 0xD0) on port 0.
             clap_event_midi_t& mev = rt_events_[rt_event_count_++].midi;
             mev = {};
             mev.header.size = sizeof(clap_event_midi_t);
@@ -415,6 +424,9 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
                 mev.data[0] = static_cast<std::uint8_t>(0xE0U | (nev.channel & 0x0FU));
                 mev.data[1] = static_cast<std::uint8_t>(raw & 0x7F);
                 mev.data[2] = static_cast<std::uint8_t>((raw >> 7) & 0x7F);
+            } else if (nev.type == audio::NoteEventType::ChannelPressure) {
+                mev.data[0] = static_cast<std::uint8_t>(0xD0U | (nev.channel & 0x0FU));
+                mev.data[1] = static_cast<std::uint8_t>(std::clamp(nev.velocity, 0.0F, 1.0F) * 127.0F);
             } else {
                 mev.data[0] = static_cast<std::uint8_t>(0xB0U | (nev.channel & 0x0FU));
                 mev.data[1] = static_cast<std::uint8_t>(nev.key & 0x7FU);
@@ -437,6 +449,50 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
             xev.key = static_cast<std::int16_t>(nev.key);
             xev.value = static_cast<double>(nev.velocity);
             continue;
+        }
+        if (nev.type == audio::NoteEventType::AllNotesOff) {
+            // Stop, pause, loop wrap, Panic: end every note this plugin was given and has not
+            // received a note-off for, then also send the MIDI "all notes off" controller.
+            for (std::uint32_t key = 0; key < held_notes_.size() && rt_event_count_ < kMaxBlockEvents; ++key) {
+                for (std::uint32_t ch = 0; ch < 16U && held_notes_[key] != 0U && rt_event_count_ < kMaxBlockEvents; ++ch) {
+                    if ((held_notes_[key] & (1U << ch)) == 0U) {
+                        continue;
+                    }
+                    clap_event_note_t& off = rt_events_[rt_event_count_++].note;
+                    off = {};
+                    off.header.size = sizeof(clap_event_note_t);
+                    off.header.time = std::min(nev.sample_offset, nframes - 1);
+                    off.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+                    off.header.type = CLAP_EVENT_NOTE_OFF;
+                    off.note_id = -1;
+                    off.port_index = 0;
+                    off.channel = static_cast<std::int16_t>(ch);
+                    off.key = static_cast<std::int16_t>(key);
+                    off.velocity = 0.0;
+                    held_notes_[key] = static_cast<std::uint16_t>(held_notes_[key] & ~(1U << ch));
+                }
+            }
+            held_notes_.fill(0);
+            if (rt_event_count_ < kMaxBlockEvents) {
+                clap_event_midi_t& mev = rt_events_[rt_event_count_++].midi;
+                mev = {};
+                mev.header.size = sizeof(clap_event_midi_t);
+                mev.header.time = std::min(nev.sample_offset, nframes - 1);
+                mev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+                mev.header.type = CLAP_EVENT_MIDI;
+                mev.port_index = 0;
+                mev.data[0] = 0xB0U;
+                mev.data[1] = 123U; // all notes off
+                mev.data[2] = 0U;
+            }
+            continue;
+        }
+        if (nev.key < 128U && nev.channel < 16U) {
+            if (nev.type == audio::NoteEventType::NoteOn && nev.velocity > 0.0F) {
+                held_notes_[nev.key] = static_cast<std::uint16_t>(held_notes_[nev.key] | (1U << nev.channel));
+            } else {
+                held_notes_[nev.key] = static_cast<std::uint16_t>(held_notes_[nev.key] & ~(1U << nev.channel));
+            }
         }
         clap_event_note_t& cev = rt_events_[rt_event_count_++].note;
         cev = {};
@@ -664,6 +720,10 @@ void ClapHost::host_latency_changed(const clap_host_t* host) noexcept {
 }
 
 void ClapHost::refresh_latency() noexcept {
+    if (on_main_thread_outside_audio() && callback_requested_.exchange(false, std::memory_order_acq_rel) &&
+        plugin_ != nullptr && plugin_->on_main_thread != nullptr) {
+        plugin_->on_main_thread(plugin_);
+    }
     if (ext_latency_ == nullptr || ext_latency_->get == nullptr || plugin_ == nullptr) {
         return;
     }
@@ -679,8 +739,14 @@ void ClapHost::host_request_callback(const clap_host_t* host) noexcept {
         return;
     }
     auto* self = static_cast<ClapHost*>(host->host_data);
-    if (self != nullptr && self->plugin_ != nullptr && self->plugin_->on_main_thread != nullptr) {
+    if (self == nullptr || self->plugin_ == nullptr || self->plugin_->on_main_thread == nullptr) {
+        return;
+    }
+    // The plugin may ask from any thread, the audio one included: never run it there.
+    if (on_main_thread_outside_audio()) {
         self->plugin_->on_main_thread(self->plugin_);
+    } else {
+        self->callback_requested_.store(true, std::memory_order_release);
     }
 }
 

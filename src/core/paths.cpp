@@ -3,6 +3,9 @@
 #include <cstdlib>
 #include <system_error>
 
+#include <pwd.h>
+#include <unistd.h>
+
 namespace baccan::core {
 
 std::filesystem::path config_dir() {
@@ -12,7 +15,11 @@ std::filesystem::path config_dir() {
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
         return std::filesystem::path(home) / ".config" / "baccan-studio";
     }
-    return std::filesystem::current_path() / ".baccan-studio";
+    // Never the current directory: extensions (shared libraries) are loaded from here.
+    if (const passwd* user = ::getpwuid(::getuid()); user != nullptr && user->pw_dir != nullptr) {
+        return std::filesystem::path(user->pw_dir) / ".config" / "baccan-studio";
+    }
+    return "/nonexistent/baccan-studio";
 }
 
 bool ensure_dir(const std::filesystem::path& dir) {

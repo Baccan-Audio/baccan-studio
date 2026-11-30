@@ -85,6 +85,13 @@ public:
     bool load_cache(const std::filesystem::path& cache_path);
 
     [[nodiscard]] std::vector<PluginDescriptor> descriptors() const;
+    /// What the user should be offered: `descriptors()` without the redundant entries, i.e. the
+    /// legacy built-in aliases (`builtin.delay` for `baccan.delay`, ...) and the scanned `.clap`
+    /// builds of the first-party devices (same name and vendor as a built-in one). Hidden entries
+    /// still load by id, so old projects keep working.
+    [[nodiscard]] std::vector<PluginDescriptor> listed_descriptors() const;
+    /// Adds a descriptor (used by the scan results and by tests).
+    void add_descriptor(PluginDescriptor descriptor);
     [[nodiscard]] std::optional<PluginDescriptor> find_descriptor(std::string_view plugin_id) const;
 
     void register_descriptor(PluginDescriptor desc);

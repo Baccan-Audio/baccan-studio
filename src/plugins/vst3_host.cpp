@@ -1,5 +1,6 @@
 #include "plugins/vst3_host.hpp"
 
+#include "plugins/main_thread.hpp"
 #include "plugins/plugin_event_loop.hpp"
 
 #include <dlfcn.h>
@@ -777,6 +778,7 @@ void Vst3Host::setup_buses() {
 }
 
 void Vst3Host::refresh_latency() noexcept {
+    sync_controller();
     if (processor_ != nullptr && latency_dirty_.exchange(false, std::memory_order_acq_rel)) {
         latency_.store(processor_->getLatencySamples(), std::memory_order_release);
     }
@@ -849,7 +851,7 @@ void Vst3Host::deactivate() noexcept {
     }
 }
 
-void Vst3Host::reset() noexcept {}
+void Vst3Host::reset() noexcept { held_notes_.fill(0); }
 
 audio::ParamInfo Vst3Host::param_info(std::uint32_t index) const noexcept {
     if (index < param_count_) {
@@ -878,9 +880,32 @@ void Vst3Host::set_param_normalized(std::uint32_t param_id, float value) noexcep
     CachedParam& cp = params_[param_id];
     cp.current_norm.store(norm, std::memory_order_release);
     if (controller_ != nullptr) {
-        controller_->setParamNormalized(cp.vst_id, static_cast<double>(norm));
+        // The controller belongs to the main thread (and under yabridge each call is a round trip
+        // to Wine): from automation on the audio thread it is only marked, and told later.
+        if (on_main_thread_outside_audio()) {
+            cp.controller_stale.store(false, std::memory_order_release);
+            controller_->setParamNormalized(cp.vst_id, static_cast<double>(norm));
+        } else {
+            cp.controller_stale.store(true, std::memory_order_release);
+            controller_stale_.store(true, std::memory_order_release);
+        }
     }
-    param_queue_.try_push(QueuedParamChange{cp.vst_id, static_cast<double>(norm)});
+    cp.pending.store(true, std::memory_order_release);
+    params_pending_.store(true, std::memory_order_release);
+}
+
+void Vst3Host::sync_controller() const noexcept {
+    if (controller_ == nullptr || !on_main_thread_outside_audio() ||
+        !controller_stale_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    for (std::uint32_t i = 0; i < param_count_; ++i) {
+        const CachedParam& cp = params_[i];
+        if (cp.controller_stale.exchange(false, std::memory_order_acq_rel)) {
+            controller_->setParamNormalized(
+                cp.vst_id, static_cast<double>(cp.current_norm.load(std::memory_order_acquire)));
+        }
+    }
 }
 
 bool Vst3Host::parse_param_text(std::uint32_t param_id, const char* text,
@@ -936,25 +961,37 @@ void Vst3Host::process(const audio::ProcessContext& ctx) noexcept {
     const std::uint32_t nframes = std::min<std::uint32_t>(ctx.nframes, 4096U);
 
     StaticParameterChanges param_changes;
-    QueuedParamChange pq{};
-    while (param_queue_.try_pop(pq)) {
-        vst3::int32 q_idx = 0;
-        if (vst3::IParamValueQueue* q = param_changes.addParameterData(pq.vst_id, q_idx);
-            q != nullptr) {
-            vst3::int32 pt_idx = 0;
-            q->addPoint(0, pq.normalized_value, pt_idx);
+    const std::uint32_t changed = params_pending_.exchange(false, std::memory_order_acq_rel) ? param_count_ : 0U;
+    for (std::uint32_t index = 0; index < changed; ++index) {
+        CachedParam& cp = params_[index];
+        if (!cp.pending.exchange(false, std::memory_order_acq_rel)) {
+            continue;
         }
+        // Some room stays free for the controller changes below; the rest goes with the next block.
+        vst3::int32 q_idx = 0;
+        vst3::IParamValueQueue* q = param_changes.count < StaticParameterChanges::kMaxQueues - 8
+                                        ? param_changes.addParameterData(cp.vst_id, q_idx)
+                                        : nullptr;
+        if (q == nullptr) {
+            cp.pending.store(true, std::memory_order_release);
+            params_pending_.store(true, std::memory_order_release);
+            continue;
+        }
+        vst3::int32 pt_idx = 0;
+        q->addPoint(0, static_cast<double>(cp.current_norm.load(std::memory_order_acquire)), pt_idx);
     }
 
     StaticEventList event_list;
     for (std::uint32_t i = 0; i < ctx.note_event_count; ++i) {
         const audio::NoteEvent& nev = ctx.note_events[i];
         if (nev.type == audio::NoteEventType::PitchBend ||
-            nev.type == audio::NoteEventType::ControlChange) {
+            nev.type == audio::NoteEventType::ControlChange ||
+            nev.type == audio::NoteEventType::ChannelPressure) {
             // M22: VST3 has no MIDI controller events: they go through the controller's
             // IMidiMapping as parameter changes (the last value in the block wins).
-            const int ctl = nev.type == audio::NoteEventType::PitchBend ? vst3::kMidiCtrlPitchBend
-                                                                        : static_cast<int>(nev.key);
+            const int ctl = nev.type == audio::NoteEventType::PitchBend       ? vst3::kMidiCtrlPitchBend
+                            : nev.type == audio::NoteEventType::ChannelPressure ? vst3::kMidiCtrlAfterTouch
+                                                                                : static_cast<int>(nev.key);
             if (ctl >= 0 && ctl < vst3::kMidiCtrlCount && midi_param_valid_[static_cast<std::size_t>(ctl)]) {
                 const vst3::ParamID pid = midi_param_[static_cast<std::size_t>(ctl)];
                 // pitch bend: [-1, 1] -> [0, 1] (centre 0.5); controllers are already [0, 1]
@@ -968,6 +1005,34 @@ void Vst3Host::process(const audio::ProcessContext& ctx) noexcept {
         if (nev.type != audio::NoteEventType::NoteOn && nev.type != audio::NoteEventType::NoteOff &&
             nev.type != audio::NoteEventType::AllNotesOff) {
             continue;
+        }
+        if (nev.type == audio::NoteEventType::AllNotesOff) {
+            for (std::uint32_t key = 0; key < held_notes_.size(); ++key) {
+                for (std::uint32_t ch = 0; ch < 16U && held_notes_[key] != 0U; ++ch) {
+                    if ((held_notes_[key] & (1U << ch)) == 0U) {
+                        continue;
+                    }
+                    vst3::Event off{};
+                    off.bus_index = 0;
+                    off.sample_offset = static_cast<vst3::int32>(std::min(nev.sample_offset, nframes - 1));
+                    off.type = 1; // kNoteOffEvent
+                    off.note_off.channel = static_cast<vst3::int16>(ch);
+                    off.note_off.pitch = static_cast<vst3::int16>(key);
+                    off.note_off.velocity = 0.0F;
+                    off.note_off.note_id = -1;
+                    event_list.addEvent(off);
+                    held_notes_[key] = static_cast<std::uint16_t>(held_notes_[key] & ~(1U << ch));
+                }
+            }
+            held_notes_.fill(0);
+            continue;
+        }
+        if (nev.key < 128U && nev.channel < 16U) {
+            if (nev.type == audio::NoteEventType::NoteOn && nev.velocity > 0.0F) {
+                held_notes_[nev.key] = static_cast<std::uint16_t>(held_notes_[nev.key] | (1U << nev.channel));
+            } else {
+                held_notes_[nev.key] = static_cast<std::uint16_t>(held_notes_[nev.key] & ~(1U << nev.channel));
+            }
         }
         vst3::Event vev{};
         vev.bus_index = 0;
@@ -1049,6 +1114,7 @@ std::size_t Vst3Host::save_state_to_buffer(std::uint8_t* dst,
     if (component_ == nullptr) {
         return 0;
     }
+    sync_controller();
     BufferBStream stream(dst, capacity);
     if (component_->getState(&stream) != vst3::kResultOk) {
         return 0;

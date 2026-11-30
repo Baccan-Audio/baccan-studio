@@ -177,6 +177,7 @@ void BasicSynth::reset() noexcept {
     lfo_phase_ = 0.0F;
     bend_semitones_ = 0.0F;
     mod_wheel_ = 0.0F;
+    pressure_ = 0.0F;
     sustain_down_ = false;
 }
 
@@ -347,6 +348,9 @@ void BasicSynth::handle_note_event(const NoteEvent& ev) noexcept {
         break;
     case NoteEventType::PitchBend:
         bend_semitones_ = std::clamp(ev.velocity, -1.0F, 1.0F) * kBendRangeSemitones;
+        break;
+    case NoteEventType::ChannelPressure:
+        pressure_ = std::clamp(ev.velocity, 0.0F, 1.0F);
         break;
     case NoteEventType::ControlChange:
         if (ev.key == 1) {
@@ -542,7 +546,7 @@ void BasicSynth::process(const ProcessContext& ctx) noexcept {
         const float base_cutoff_hz = map_cutoff_hz(cutoff_norm);
         const float svf_k          = 2.0F - 2.0F * res;
         const float mod_pw         = std::clamp(pw_base + (lfo_val * lfo_depth * 0.25F), 0.08F, 0.92F);
-        const float lfo_pitch_semi = lfo_val * (lfo_depth * 0.15F + mod_wheel_ * 0.5F);
+        const float lfo_pitch_semi = lfo_val * (lfo_depth * 0.15F + std::max(mod_wheel_, pressure_) * 0.5F);
 
         float mix_l = 0.0F;
         float mix_r = 0.0F;

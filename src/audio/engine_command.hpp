@@ -19,6 +19,7 @@ enum class EngineCommandType : std::uint8_t {
     AllNotesOff,
     PitchBend,      ///< M22: float_a = bend in [-1, 1]
     ControlChange,  ///< M22: u8_a = controller number, float_a = value in [0, 1]
+    ChannelPressure, ///< M26: float_a = channel pressure (aftertouch) in [0, 1]
     SetStripGainDb,
     SetStripPan,
     SetStripMute,
@@ -138,6 +139,16 @@ struct EngineCommand {
         cmd.track_id = track_id;
         cmd.u8_b = channel;
         cmd.float_a = bend;
+        return cmd;
+    }
+
+    static constexpr EngineCommand make_channel_pressure(std::uint32_t track_id, float pressure,
+                                                         std::uint8_t channel = 0) noexcept {
+        EngineCommand cmd;
+        cmd.type = EngineCommandType::ChannelPressure;
+        cmd.track_id = track_id;
+        cmd.u8_b = channel;
+        cmd.float_a = pressure;
         return cmd;
     }
 

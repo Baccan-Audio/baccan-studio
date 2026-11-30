@@ -16,14 +16,21 @@ namespace baccan::ui {
 
 namespace {
 
-constexpr std::array<std::string_view, 7> kFirstPartyPresetPlugins{
+constexpr std::array<std::string_view, 14> kFirstPartyPresetPlugins{
     "baccan.synth",
     "baccan.drums",
+    "baccan.sampler",
+    "baccan.player",
     "baccan.reverb",
     "baccan.delay",
     "baccan.chorus",
     "baccan.eq3",
+    "baccan.voice",
     "baccan.compressor",
+    "baccan.spectrum",
+    "baccan.scope",
+    "baccan.vectorscope",
+    "baccan.meter",
 };
 
 [[nodiscard]] char ascii_lower(char ch) noexcept {
@@ -178,6 +185,10 @@ void BrowserPanel::scan_samples() {
         }
     }
 
+    if (!save_root_.empty()) {
+        roots.insert(roots.begin(), save_root_); // first, so the sample limit never hides it
+    }
+
     std::unordered_set<std::string> seen_paths;
     for (const auto& root : roots) {
         if (samples_.size() >= kMaxSamples) {
@@ -274,6 +285,14 @@ void BrowserPanel::cache_presets() {
 void BrowserPanel::draw_samples_tab() {
     const std::string_view filter(search_buf_.data());
 
+    if (open_libraries_) {
+        if (ImGui::SmallButton("Libraries...")) {
+            open_libraries_();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Add sample libraries and choose where new samples are saved");
+        }
+    }
     ImGui::BeginChild("##browser_samples_list", ImVec2(0.0F, 0.0F), ImGuiChildFlags_Borders);
     std::size_t shown = 0;
     for (std::size_t i = 0; i < samples_.size(); ++i) {
@@ -301,7 +320,8 @@ void BrowserPanel::draw_samples_tab() {
             ImGui::EndDragDropSource();
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s\nClick: Audition | Double-click / Drag: Add Audio Clip",
+            ImGui::SetTooltip("%s\nClick: Audition | Double-click: Add Audio Clip\n"
+                              "Drag: to the Timeline (audio clip) or onto a drum pad",
                               entry.path_str.c_str());
         }
         ImGui::PopID();
@@ -316,7 +336,7 @@ void BrowserPanel::draw_samples_tab() {
 
 void BrowserPanel::draw_plugins_tab() {
     const std::string_view filter(search_buf_.data());
-    const auto descriptors = plugins::PluginScanner::global().descriptors();
+    const auto descriptors = plugins::PluginScanner::global().listed_descriptors();
 
     ImGui::BeginChild("##browser_plugins_list", ImVec2(0.0F, 0.0F), ImGuiChildFlags_Borders);
     std::size_t shown = 0;
@@ -566,6 +586,9 @@ void BrowserPanel::apply_preset(const PresetEntry& entry) const {
     batch.reserve(param_count);
     for (std::uint32_t i = 0; i < param_count; ++i) {
         const audio::ParamInfo info = proto->param_info(i);
+        if (info.sample_slot >= 0) {
+            continue; // a factory preset leaves the pad sample settings alone
+        }
         batch.emplace_back(info.id, proto->get_param_normalized(info.id));
     }
 

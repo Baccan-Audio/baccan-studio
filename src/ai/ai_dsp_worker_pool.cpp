@@ -243,86 +243,6 @@ void process_stem_channel(const std::vector<float>& input, std::vector<float>& o
 
 } // namespace
 
-AiDspWorkerPool::AiDspWorkerPool() : worker_(&AiDspWorkerPool::worker_loop, this) {}
-
-AiDspWorkerPool::~AiDspWorkerPool() {
-    {
-        const std::scoped_lock lock(mutex_);
-        stopping_ = true;
-    }
-    cv_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
-    }
-}
-
-std::uint64_t AiDspWorkerPool::submit_job(std::function<void()> task) {
-    std::uint64_t id = 0;
-    {
-        const std::scoped_lock lock(mutex_);
-        if (stopping_) {
-            return 0U;
-        }
-        id = next_job_id_++;
-        statuses_[id] = JobStatus::Pending;
-        queue_.push_back(JobEntry{id, std::move(task)});
-    }
-    cv_.notify_one();
-    return id;
-}
-
-AiDspWorkerPool::JobStatus AiDspWorkerPool::job_status(std::uint64_t job_id) const {
-    const std::scoped_lock lock(mutex_);
-    const auto it = statuses_.find(job_id);
-    if (it == statuses_.end()) {
-        return JobStatus::Failed;
-    }
-    return it->second;
-}
-
-void AiDspWorkerPool::wait_for_job(std::uint64_t job_id) const {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_done_.wait(lock, [this, job_id]() {
-        const auto it = statuses_.find(job_id);
-        if (it == statuses_.end()) {
-            return true;
-        }
-        return it->second == JobStatus::Completed || it->second == JobStatus::Failed;
-    });
-}
-
-void AiDspWorkerPool::worker_loop() {
-    while (true) {
-        JobEntry entry;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
-            if (stopping_ && queue_.empty()) {
-                break;
-            }
-            entry = std::move(queue_.front());
-            queue_.pop_front();
-            statuses_[entry.id] = JobStatus::Running;
-        }
-
-        JobStatus final_status = JobStatus::Failed;
-        if (entry.task) {
-            try {
-                entry.task();
-                final_status = JobStatus::Completed;
-            } catch (...) {
-                final_status = JobStatus::Failed;
-            }
-        }
-
-        {
-            const std::scoped_lock lock(mutex_);
-            statuses_[entry.id] = final_status;
-        }
-        cv_done_.notify_all();
-    }
-}
-
 std::vector<core::MidiNote>
 AiDspWorkerPool::analyze_audio_to_midi(const core::AudioClipBuffer& buffer, double bpm,
                                        double min_note_beats) {
@@ -488,11 +408,11 @@ AutoMixPlan AiDspWorkerPool::compute_auto_mix_plan(const core::ProjectModel& mod
         if (suggest_eq) {
             if (band_low_db > band_mid_db + 6.0F) {
                 adj.apply_eq = true;
-                adj.eq_low_norm = 0.38F;
+                adj.eq_low_db = -3.6F; // tame a heavy low end
             }
             if (band_high_db < band_mid_db - 10.0F && band_mid_db > -50.0F) {
                 adj.apply_eq = true;
-                adj.eq_high_norm = 0.62F;
+                adj.eq_high_db = 3.6F; // lift a dull top
             }
         }
 

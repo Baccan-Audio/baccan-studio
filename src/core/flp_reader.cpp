@@ -98,6 +98,9 @@ std::string decode_text(std::span<const std::uint8_t> data, bool utf16) {
                     i += 2;
                 }
             }
+            if (cu >= 0xD800U && cu <= 0xDFFFU) {
+                cu = 0xFFFDU; // a surrogate without its pair
+            }
             append_utf8(out, cu);
         }
     } else {
@@ -534,7 +537,7 @@ std::optional<Project> parse_flp(std::span<const std::uint8_t> data, std::string
         return fail("Not an FL Studio project (missing FLhd header)");
     }
     const std::uint32_t hlen = rd_u32(&data[4]);
-    if (hlen < 6U || 8U + hlen + 8U > data.size()) {
+    if (hlen < 6U || hlen > data.size() - 16U) { // size >= 22: no overflow either way
         return fail("Corrupt FLP header");
     }
     Project proj;

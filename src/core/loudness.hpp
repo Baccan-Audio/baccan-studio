@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/true_peak.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -55,14 +57,12 @@ private:
     struct Channel {
         Biquad pre;
         Biquad rlb;
-        std::array<float, 12> history{}; ///< last input samples for the true-peak interpolator
-        std::size_t hist_pos = 0;
+        TruePeakDetector true_peak;
     };
 
     [[nodiscard]] static double to_db(double linear) noexcept;
     void design_filters();
     void end_of_step();          ///< a 100 ms step finished
-    void push_true_peak(Channel& ch, float sample);
 
     double sample_rate_;
     std::size_t step_frames_ = 4800;
@@ -76,7 +76,6 @@ private:
     std::vector<double> short_term_;     ///< mean square of the 3 s window, one per second
     double sample_peak_ = 0.0;
     double true_peak_ = 0.0;
-    std::array<std::array<float, 12>, 4> fir_{}; ///< polyphase 4x interpolator
 };
 
 } // namespace baccan::core

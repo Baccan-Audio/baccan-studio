@@ -1,5 +1,6 @@
 #include <clap/clap.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -26,6 +27,7 @@ struct DummyClapInstance {
     std::uint32_t        preset_tag{42U};
     bool                 note_active{false};
     std::uint8_t         active_key{60};
+    std::array<bool, 128> held{}; ///< keys currently held (a note-off for one key must not end the others)
     double               phase{0.0};
     bool                 gui_open{false};
     unsigned long        x11_window{0};
@@ -402,6 +404,7 @@ void plugin_reset(const clap_plugin_t* plugin) noexcept {
     auto* self = static_cast<DummyClapInstance*>(plugin->plugin_data);
     if (self != nullptr) {
         self->note_active = false;
+        self->held.fill(false);
         self->phase       = 0.0;
     }
 }
@@ -424,10 +427,19 @@ clap_process_status plugin_process(
             }
             if (hdr->type == CLAP_EVENT_NOTE_ON) {
                 const auto* nev = reinterpret_cast<const clap_event_note_t*>(hdr);
-                self->note_active = true;
                 self->active_key  = static_cast<std::uint8_t>(nev->key);
+                if (nev->key >= 0 && nev->key < 128) {
+                    self->held[static_cast<std::size_t>(nev->key)] = true;
+                }
+                self->note_active = true;
             } else if (hdr->type == CLAP_EVENT_NOTE_OFF || hdr->type == CLAP_EVENT_NOTE_CHOKE) {
-                self->note_active = false;
+                const auto* nev = reinterpret_cast<const clap_event_note_t*>(hdr);
+                if (nev->key < 0) {
+                    self->held.fill(false); // wildcard: every note
+                } else if (nev->key < 128) {
+                    self->held[static_cast<std::size_t>(nev->key)] = false;
+                }
+                self->note_active = std::ranges::any_of(self->held, [](bool h) { return h; });
             } else if (hdr->type == CLAP_EVENT_PARAM_VALUE) {
                 const auto* pev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
                 if (pev->param_id == 0U) {

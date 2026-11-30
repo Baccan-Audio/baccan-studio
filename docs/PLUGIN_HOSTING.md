@@ -62,7 +62,8 @@ and tests load synchronously.
 
 ## Out-of-process hosting (sandbox)
 
-> v0.1 ships **only the skeleton** (M4). Full implementation is in the backlog.
+> **Not used by the application yet.** The host and worker code exist and are tested (M4, M10), but plugins
+> are loaded inside the Baccan Studio process; only the scan runs in a separate one.
 
 Each plugin instance (or configurable group) can run in a child process, `baccan-plugin-worker`.
 
@@ -104,6 +105,75 @@ cp build/libyabridge-vst3.so build/yabridge-host.exe build/yabridge-host.exe.so 
 ```
 
 The optional installer step (ROADMAP M20, D-011) automates this. Re-check after `yabridgectl` updates, which may restore the old files.
+
+## Native Instruments (Native Access 2, Kontakt) under Wine
+
+Set up by hand on the maintainer's machine on 2026-11-23/24 (Ubuntu resolute, Wine 10.0 from Ubuntu, yabridge `7529c2d`). Each step below was a real blocker. The goal is to automate all of it for users (ROADMAP backlog, *Windows plugin setup assistant*); until then this is the manual recipe.
+
+**1. Dedicated prefix.** `WINEPREFIX=~/.wine-ni WINEARCH=win64 wineboot -i`, then `winecfg /v win10`. One prefix per vendor (reFX lives in `~/.wine-refx`) keeps a broken installer from affecting other plugins.
+
+**2. The installer never copies the app.** `Native-Access_2.exe` (NSIS, electron-builder) keeps showing "close Native Access" popups under Wine. Its check for a running instance fails, and it never extracts the app; only the VC++ redistributable gets installed. Workaround: extract it yourself.
+
+```bash
+7z x Native-Access_2.exe '$PLUGINSDIR/app-64.7z' '$R0/Uninstall Native Access.exe'
+7z x -o"$HOME/.wine-ni/drive_c/Program Files/Native Instruments/Native Access" '$PLUGINSDIR/app-64.7z'
+```
+
+Let the installer run first anyway: it installs `VC_redist.x64.exe`, which step 6 needs.
+
+**3. Wine 10.0 cannot run Native Access 2.** The Electron main process stops on a Chromium `CHECK` (`0x80000003`, bare `int3`, no message) about 1 s after start, before any window appears. `--disable-gpu` does not help. Wine logs `NtQueryInformationProcess ProcessCycleTime ... stub` just before the crash. **WineHQ wine-staging 11.22 works.** It can be used without root by extracting the official package:
+
+```bash
+curl -LO https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine-staging/wine-staging_11.22~resolute-1_amd64.deb
+dpkg-deb -x wine-staging_11.22~resolute-1_amd64.deb ~/.local/opt/wine-staging-11.22
+# wine binary: ~/.local/opt/wine-staging-11.22/opt/wine-staging/bin/wine
+```
+
+The system Wine stays in place for yabridge. Stop the old wineserver (`WINEPREFIX=~/.wine-ni /usr/lib/x86_64-linux-gnu/wine/wineserver -k`) and back up the prefix before the first start with the newer Wine, because it upgrades the prefix.
+
+**4. NTKDaemon must run as a Windows service.** Native Access talks to `NTKDaemonService` over ZeroMQ ("failed to send zmq request" otherwise). Install it from `resources/daemon/win/NTKDaemon <ver> Setup PC.exe` inside the app folder. Then set the service to start automatically (`HKLM\System\CurrentControlSet\Services\NTKDaemonService` → `Start` = 2) and start it with `wine net start NTKDaemonService` (the command waits forever but the service runs). Starting `NTKDaemon.exe` as a plain process is not enough.
+
+**5. Login callback.** After the browser login, NI redirects to `native-access://…`. Linux needs a handler that passes the link to Native Access in Wine. Use [`packaging/wine/native-access/native-access-wine`](../packaging/wine/native-access/native-access-wine) and its `.desktop` file, set as default for `x-scheme-handler/native-access` (`xdg-mime default native-access-wine.desktop x-scheme-handler/native-access`). The launcher **must redirect stdin/stdout/stderr**. When started by the browser, Node inside the Wine process otherwise dies with `Uncaught Exception: Error: open EISDIR` (in `createWritableStdioStream`) before it can hand the link to the running instance.
+
+**6. Kontakt aborts in Wine's `msvcp140.dll`.** Loading Kontakt 8 on a track ends with `wine: Call from … to unimplemented function msvcp140.dll.??4?$basic_istream@… aborting`. The native Microsoft DLLs are already in `system32` (from step 2's VC redist), but Wine prefers its builtin ones. Fix with DLL overrides:
+
+```bash
+for d in msvcp140 msvcp140_1 msvcp140_2 vcruntime140 vcruntime140_1 concrt140; do
+  WINEPREFIX=~/.wine-ni wine reg add 'HKCU\Software\Wine\DllOverrides' /v $d /t REG_SZ /d native,builtin /f
+done
+```
+
+**7. Register with yabridge.** `yabridgectl add "$HOME/.wine-ni/drive_c/Program Files/Common Files/VST3"` then `yabridgectl sync` (or Settings → Plugins → *Add to yabridge & sync*). Plugins seen this way: Kontakt 8, Reaktor 6, Guitar Rig 6, Komplete Kontrol, Supercharger.
+
+**8. Scan shows "crashed".** Baccan marks a plugin `Crashed` when its scan worker is killed after 45 s, not only when it really crashes. The first Wine 10 start on a prefix just upgraded by wine-staging (step 3) was slow enough that all NI plugins hit the limit. A rescan on a warm prefix reads them in 6–11 s each. Until 2026-11-24 such a rescan also left the old *Crashed* entry next to the good one ("Kontakt 8.vst3" crashed + "Kontakt 8" ok); fixed in `PluginScanner::scan_directories`, which now replaces every entry of a rescanned binary. Switching Wine versions on one prefix (Native Access on 11.22, plugins on 10.0) may repeat this slow start.
+
+**9. Kontakt 8 is very slow: use DXVK.** Kontakt 7/8 draw their editor with Direct3D 11. By default Wine translates it to OpenGL (wined3d), which makes the Kontakt 8 interface extremely slow; the `wined3d_swapchain_resize_buffers` lines come from it. DXVK translates Direct3D to Vulkan instead. Installed 2026-11-24 from the official release [doitsujin/dxvk v3.1.1](https://github.com/doitsujin/dxvk/releases/tag/v3.1.1):
+
+```bash
+tar xzf dxvk-3.1.1.tar.gz
+P=~/.wine-ni/drive_c/windows; mkdir -p ~/.wine-ni/dxvk-backup-wined3d/{system32,syswow64}
+for f in d3d8 d3d9 d3d10core d3d11 dxgi; do
+  cp -a $P/system32/$f.dll ~/.wine-ni/dxvk-backup-wined3d/system32/
+  cp -a $P/syswow64/$f.dll ~/.wine-ni/dxvk-backup-wined3d/syswow64/
+  install -m644 dxvk-3.1.1/x64/$f.dll $P/system32/
+  install -m644 dxvk-3.1.1/x32/$f.dll $P/syswow64/
+  WINEPREFIX=~/.wine-ni wine reg add 'HKCU\Software\Wine\DllOverrides' /v $f /t REG_SZ /d native /f
+done
+```
+
+Needs a Vulkan driver. To undo, copy the backup back and delete the five overrides.
+
+**GPU choice.** With several GPUs, pick the one that drives the monitor. On the maintainer's machine the NVIDIA RTX 4070 Ti is an eGPU with no display attached, kept for LLMs, so Kontakt must render on the integrated AMD Radeon 890M. DXVK's filter is set in the prefix's Windows environment, so every process in the prefix sees it, including the yabridge hosts started by Baccan:
+
+```bash
+WINEPREFIX=~/.wine-ni wine reg add 'HKCU\Environment' /v DXVK_FILTER_DEVICE_NAME /t REG_SZ /d Radeon /f
+```
+
+Check with `DXVK_LOG_LEVEL=info DXVK_LOG_PATH=none WINEPREFIX=~/.wine-ni wine dxdiag /t 'C:\dxdiag.txt'`: the log shows `Skipping: Device filter` for the other GPUs. The setup assistant should list the Vulkan devices and preselect the one connected to a display.
+
+Harmless log noise: `ntlm_auth was not found`, `cannot resolve resource: application_ITA` / `resources_ITA` / `lib_ITA`, `wined3d_swapchain_resize_buffers Something's still holding back buffer 0` (editor resize).
+
+Kontakt 8 loads and runs on a track after step 6 (verified by the maintainer, slow before step 9). With DXVK on the Radeon 890M the Kontakt 8 editor is much faster but still slow (maintainer, 2026-11-24); further tuning is open. Also unverified: the other NI plugins loaded on tracks, and the long-term effect of using two Wine versions on one prefix.
 
 ## MIDI performance data and plugin state (M22)
 

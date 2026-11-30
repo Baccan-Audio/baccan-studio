@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace baccan::core {
@@ -44,7 +45,54 @@ double unit_scale(const std::string& unit) {
     return 1.0;
 }
 
+/// The kind of unit a typed or displayed number carries: "hz" for Hz and kHz, "s" for s and ms, "pan"
+/// for L, R and C... Empty for a bare number.
+std::string unit_family(std::string_view text) {
+    std::string unit = lower(text);
+    if (const std::size_t inf = unit.find("inf"); inf != std::string::npos) {
+        unit.erase(inf, 3);
+    }
+    std::erase_if(unit, [](char c) { return std::isalpha(static_cast<unsigned char>(c)) == 0 && c != '%'; });
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 28> kAliases{{
+        {"k", "hz"},        {"hz", "hz"},         {"khz", "hz"},        {"hertz", "hz"},    {"s", "s"},
+        {"ms", "s"},        {"us", "s"},          {"sec", "s"},         {"secs", "s"},      {"second", "s"},
+        {"seconds", "s"},   {"db", "db"},         {"dbfs", "db"},       {"decibels", "db"}, {"percent", "%"},
+        {"l", "pan"},       {"r", "pan"},         {"c", "pan"},         {"left", "pan"},    {"right", "pan"},
+        {"center", "pan"},  {"centre", "pan"},    {"semi", "st"},       {"semitone", "st"}, {"semitones", "st"},
+        {"cent", "ct"},     {"cents", "ct"},      {"octaves", "oct"},
+    }};
+    for (const auto& [alias, family] : kAliases) {
+        if (unit == alias) {
+            return std::string(family);
+        }
+    }
+    return unit;
+}
+
 } // namespace
+
+std::string param_slug(std::string_view name) {
+    std::string slug;
+    slug.reserve(name.size());
+    bool prev_underscore = true;
+    for (const char c : name) {
+        const auto uc = static_cast<unsigned char>(c);
+        if ((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9')) {
+            slug.push_back(c);
+            prev_underscore = false;
+        } else if (uc >= 'A' && uc <= 'Z') {
+            slug.push_back(static_cast<char>(uc - 'A' + 'a'));
+            prev_underscore = false;
+        } else if (!prev_underscore) {
+            slug.push_back('_');
+            prev_underscore = true;
+        }
+    }
+    if (!slug.empty() && slug.back() == '_') {
+        slug.pop_back();
+    }
+    return slug;
+}
 
 bool param_text_number(std::string_view text, double& value_out) {
     const std::string t = lower(trim(text));
@@ -106,7 +154,8 @@ bool param_text_number(std::string_view text, double& value_out) {
     return true;
 }
 
-bool parse_param_text(const ParamFormatFn& format, std::string_view text, float& normalized_out) {
+bool parse_param_text(const ParamFormatFn& format, std::string_view text, float& normalized_out,
+                      ParamTextReport* report) {
     const std::string typed = trim(text);
     if (typed.empty() || !format) {
         return false;
@@ -171,6 +220,52 @@ bool parse_param_text(const ParamFormatFn& format, std::string_view text, float&
         return pick([&](const std::string& s) { return s == want; }) ||
                pick([&](const std::string& s) { return s.rfind(want, 0) == 0; }) ||
                pick([&](const std::string& s) { return s.find(want) != std::string::npos; });
+    }
+
+    // A unit the parameter never shows means the number was meant for something else. A parameter that
+    // shows bare numbers takes no frequency, time or level either.
+    if (const std::string unit = unit_family(typed); !unit.empty()) {
+        bool shows_units = false;
+        bool shows_this = false;
+        for (int i = 0; i <= kSamples; ++i) {
+            const auto a = static_cast<std::size_t>(i);
+            if (numeric[a]) {
+                const std::string theirs = unit_family(shown[a]);
+                shows_units = shows_units || !theirs.empty();
+                shows_this = shows_this || theirs == unit;
+            }
+        }
+        if (!shows_this && (shows_units || unit == "hz" || unit == "s" || unit == "db")) {
+            if (report != nullptr) {
+                report->foreign_unit = true;
+            }
+            return false;
+        }
+    }
+    if (report != nullptr) {
+        // "-inf" stands for itself where the parameter shows it.
+        constexpr double kInfinity = 1.0e6;
+        double lo = kInfinity;
+        double hi = -kInfinity;
+        bool minus_inf = false;
+        bool plus_inf = false;
+        for (int i = 0; i <= kSamples; ++i) {
+            const auto a = static_cast<std::size_t>(i);
+            if (!numeric[a]) {
+                continue;
+            }
+            if (number[a] <= -kInfinity) {
+                minus_inf = true;
+            } else if (number[a] >= kInfinity) {
+                plus_inf = true;
+            } else {
+                lo = std::min(lo, number[a]);
+                hi = std::max(hi, number[a]);
+            }
+        }
+        const bool below = target < lo - 1e-9 && !(minus_inf && target <= -kInfinity);
+        const bool above = target > hi + 1e-9 && !(plus_inf && target >= kInfinity);
+        report->clamped = below || above;
     }
 
     // Numeric: find where the displayed number crosses the target, then refine.

@@ -240,7 +240,10 @@ void AlsaBackend::thread_main() {
     std::vector<float> out_r(frames);
     std::array<std::vector<float>, kMaxCapture> in{};
     std::array<const float*, kMaxCapture> in_ptrs{};
-    for (std::uint32_t c = 0; c < capture_channels_; ++c) {
+    // A card may insist on more channels than asked for (`capture_channels_` is the interleave
+    // stride); the engine takes the first kMaxCapture of them.
+    const std::uint32_t inputs = std::min(capture_channels_, kMaxCapture);
+    for (std::uint32_t c = 0; c < inputs; ++c) {
         in[c].assign(frames, 0.0F);
         in_ptrs[c] = in[c].data();
     }
@@ -268,7 +271,7 @@ void AlsaBackend::thread_main() {
                 got = 0;
             }
             for (std::size_t f = 0; f < frames; ++f) {
-                for (std::uint32_t c = 0; c < capture_channels_; ++c) {
+                for (std::uint32_t c = 0; c < inputs; ++c) {
                     in[c][f] = f < static_cast<std::size_t>(got)
                                    ? to_float(cap_buf.data(), cf, f * capture_channels_ + c)
                                    : 0.0F;
@@ -308,7 +311,7 @@ void AlsaBackend::thread_main() {
         }
 
         block_(out_l.data(), out_r.data(), static_cast<std::uint32_t>(frames), in_ptrs.data(),
-               capture_channels_);
+               inputs);
 
         for (std::size_t f = 0; f < frames; ++f) {
             for (std::uint32_t c = 0; c < play_channels_; ++c) {
@@ -339,9 +342,8 @@ std::vector<AlsaDeviceInfo> AlsaBackend::list_pcm_devices(bool capture) {
         char* ioid = snd_device_name_get_hint(*h, "IOID");
         const bool dir_ok = ioid == nullptr || std::strcmp(ioid, capture ? "Input" : "Output") == 0;
         if (name != nullptr && dir_ok && std::strcmp(name, "null") != 0) {
-            std::string d = desc != nullptr ? desc : "";
-            std::ranges::replace(d, '\n', ' ');
-            out.push_back({name, d});
+            // keep the line break: the first line is the card, the second what the entry is
+            out.push_back({name, desc != nullptr ? desc : ""});
         }
         std::free(name);
         std::free(desc);

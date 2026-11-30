@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tempo_map.hpp"
+#include "tune/edit.hpp"
 
 #include <array>
 #include <filesystem>
@@ -41,6 +42,168 @@ struct TransportModel {
     bool operator==(const TransportModel&) const = default;
 };
 
+/// Decoded stereo audio buffer preloaded in RAM for an Audio Clip (SPEC CL-2).
+struct AudioClipBuffer {
+    std::uint32_t sample_rate = 48000;
+    std::vector<float> samples_l;
+    std::vector<float> samples_r;
+
+    [[nodiscard]] std::size_t frame_count() const noexcept {
+        return std::min(samples_l.size(), samples_r.size());
+    }
+
+    bool operator==(const AudioClipBuffer&) const = default;
+};
+
+/// Clean-up applied to a sample when it is loaded into a slot (Stage 2.5, `sample_processing.hpp`).
+/// Non-destructive: the project keeps the original audio and re-applies it when loading.
+struct SampleProcessing {
+    bool remove_dc = false;
+    bool trim_silence = false;
+    bool normalize = false;
+    bool fade = false;
+
+    [[nodiscard]] bool any() const noexcept {
+        return remove_dc || trim_silence || normalize || fade;
+    }
+    bool operator==(const SampleProcessing&) const = default;
+};
+
+/// Pads of the drum machine (`baccan.drums`) that can hold a sample.
+inline constexpr std::uint32_t kDrumSampleSlots = 16;
+inline constexpr std::string_view kDrumMachineId = "baccan.drums";
+/// Zones of Baccan Sampler (`baccan.sampler`): each is a sample slot with a mapping.
+inline constexpr std::uint32_t kSamplerMaxZones = 512;
+inline constexpr std::string_view kSamplerId = "baccan.sampler";
+
+/// How a sampler zone repeats (the values match `baccan::sampler::LoopMode`).
+enum class ZoneLoop : std::uint8_t {
+    Off = 0,
+    Forward = 1,      ///< repeats the loop for as long as the voice sounds
+    UntilRelease = 2, ///< repeats while the note is held, then plays on to the end
+};
+
+/// The preset player (`baccan.player`, docs/PLAYER.md). The id stays whatever it is called.
+inline constexpr std::string_view kPlayerId = "baccan.player";
+inline constexpr const char* kPlayerName = "Baccan Player"; ///< the shown name, in one place
+/// Zones of one player instrument: the largest SFZ programs met have about 9000 regions.
+inline constexpr std::uint32_t kPlayerMaxZones = 16384;
+
+/// The amplitude envelope of a zone that brings its own (times in seconds).
+struct ZoneEnvelope {
+    float attack_s = 0.0F;
+    float hold_s = 0.0F;
+    float decay_s = 0.0F;
+    float sustain = 1.0F; ///< 0 .. 1
+    float release_s = 0.03F;
+
+    bool operator==(const ZoneEnvelope&) const = default;
+};
+
+/// Mapping and playback of one sampler zone (docs/SAMPLER.md). Positions are frames of the sample's
+/// file; 0 for `end` and `loop_end` means "the end". The drum machine's pads do not use it.
+struct SampleZone {
+    std::uint8_t key_low = 0;
+    std::uint8_t key_high = 127;
+    std::uint8_t root_key = 60; ///< the key that plays the sample at its own pitch
+    std::uint8_t velocity_low = 1;
+    std::uint8_t velocity_high = 127;
+    bool key_track = true; ///< false: every key plays at the root pitch
+
+    float tune_cents = 0.0F; ///< -4800 .. +4800
+    float gain_db = 0.0F;    ///< -48 .. +24
+    float pan = 0.0F;        ///< -1 .. +1
+
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    ZoneLoop loop = ZoneLoop::Off;
+    std::uint64_t loop_start = 0;
+    std::uint64_t loop_end = 0;
+    float crossfade_ms = 0.0F; ///< 0 .. 1000, blended at the loop point
+    bool one_shot = false;     ///< plays to the end whatever the note length
+    bool reverse = false;
+
+    std::uint8_t choke_group = 0; ///< non-zero: a new note of the group silences the earlier ones
+    std::uint8_t rr_group = 0;    ///< non-zero: matching zones of the group take turns (round robin)
+
+    // Used by instruments loaded from a sound pack or an SFZ file; the sampler window leaves them be.
+    std::optional<ZoneEnvelope> envelope{}; ///< nullopt: the instrument's envelope
+    std::uint32_t group = 0;              ///< exclusive group (ignored when `choke_group` is set)
+    std::uint32_t off_by = 0;             ///< a new note of that group silences this zone
+    bool off_release = false;             ///< silenced voices run their release
+    std::uint16_t sequence_length = 1;    ///< round robin by count: this zone plays one note in so many,
+    std::uint16_t sequence_position = 1;  ///< namely this one (from 1)
+    float random_low = 0.0F;              ///< random layers: plays when the note's number is in
+    float random_high = 1.0F;             ///< [low, high)
+    float velocity_track = -1.0F;         ///< velocity sensitivity 0 .. 1; negative: the instrument's
+
+    bool operator==(const SampleZone&) const = default;
+};
+
+/// Who made a sample and under which terms (D-025). Kept with every sample in the project and shown
+/// by the instruments; Baccan credits the original authors, whatever the licence asks.
+struct SampleCredit {
+    std::string author;
+    std::string source;  ///< where it comes from: a URL, a collection, "Recorded in Baccan Studio"
+    std::string licence; ///< e.g. "CC0 1.0"
+
+    [[nodiscard]] bool empty() const noexcept { return author.empty() && source.empty() && licence.empty(); }
+    bool operator==(const SampleCredit&) const = default;
+};
+
+/// Audio assigned to one sample slot of a device (a drum pad, a sampler zone).
+struct SampleSlotModel {
+    std::uint32_t slot = 0; ///< pad index, or the id of a sampler zone
+    std::string name;       ///< shown to the user (file name)
+    std::string audio_path; ///< source file, as for audio clips (embedded in containers)
+    SampleProcessing processing; ///< drum pads only: sampler zones play the file as it is
+    std::shared_ptr<const AudioClipBuffer> source; ///< decoded file; null when it cannot be read
+    std::shared_ptr<const AudioClipBuffer> buffer; ///< what plays: `source` after `processing`
+    SampleZone zone;                               ///< sampler zones only
+    SampleCredit credit;
+
+    [[nodiscard]] bool missing() const noexcept { return buffer == nullptr; }
+    /// The decoded audio is derived from the file, so it does not take part.
+    bool operator==(const SampleSlotModel& other) const noexcept {
+        return slot == other.slot && name == other.name && audio_path == other.audio_path &&
+               processing == other.processing && zone == other.zone && credit == other.credit;
+    }
+};
+
+/// Parameter values an instrument suggests, by parameter id (normalized).
+struct InstrumentPreset {
+    std::string name;
+    std::vector<std::pair<std::uint32_t, float>> params;
+
+    bool operator==(const InstrumentPreset&) const = default;
+};
+
+/// Where the player's loaded instrument came from, and what its authors say. The project carries it
+/// together with the zones and their audio, so that it stays complete without the pack.
+struct SoundReference {
+    std::string origin;          ///< "pack" or "sfz"
+    std::string pack_id;         ///< empty for an SFZ file
+    std::string pack_name;       ///< for an SFZ file: its library, when known
+    std::string pack_version;
+    std::string instrument_id;
+    std::string instrument_name;
+    std::string category;
+    std::string path;            ///< the SFZ file or the pack folder it was loaded from
+    std::vector<std::string> authors;
+    std::string source;          ///< URL or description
+    std::string source_version;  ///< commit or version
+    std::string licence;
+    std::vector<std::string> requests; ///< what the authors ask of users, shown with the credits
+    std::vector<std::string> notes;    ///< what the import could not reproduce
+    std::vector<InstrumentPreset> presets;
+
+    bool operator==(const SoundReference&) const = default;
+};
+
+/// The zones of a loaded player instrument: never changed, only replaced, and shared between the
+/// project and its undo steps, so that thousands of zones cost nothing to keep.
+using SoundBank = std::shared_ptr<const std::vector<SampleSlotModel>>;
+
 /// State of a loaded built-in or external plugin instance (SPEC §7, §12).
 struct DeviceInstanceModel {
     std::uint32_t instance_id = 0;
@@ -50,9 +213,60 @@ struct DeviceInstanceModel {
     /// M24 sidechain: an effect insert keyed from this Source track (its signal after the track's
     /// own inserts, before its fader); 0 = no external key. Only meaningful on FX inserts.
     std::uint32_t sidechain_track_id = 0;
+    /// Samples loaded into the device's slots (drum pads, sampler zones), sorted by slot, at most
+    /// one per slot.
+    std::vector<SampleSlotModel> samples{};
+    /// The preset player only: the instrument its zones belong to.
+    std::optional<SoundReference> sound{};
+    SoundBank bank{}; ///< the preset player only: its zones, sorted by id (`samples` stays empty)
 
-    bool operator==(const DeviceInstanceModel&) const = default;
+    /// The device's sample slots wherever they are kept.
+    [[nodiscard]] const std::vector<SampleSlotModel>& slots() const noexcept {
+        return bank != nullptr ? *bank : samples;
+    }
+    [[nodiscard]] const SampleSlotModel* find_sample(std::uint32_t slot) const noexcept {
+        for (const SampleSlotModel& s : slots()) {
+            if (s.slot == slot) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    bool operator==(const DeviceInstanceModel& other) const noexcept {
+        return instance_id == other.instance_id && plugin_id == other.plugin_id && params == other.params &&
+               state_b64 == other.state_b64 && sidechain_track_id == other.sidechain_track_id && sound == other.sound &&
+               (bank == other.bank || slots() == other.slots()) && samples == other.samples;
+    }
 };
+
+/// True for devices whose pads can hold samples.
+[[nodiscard]] inline bool has_drum_sample_slots(const DeviceInstanceModel& device) noexcept {
+    return device.plugin_id == kDrumMachineId;
+}
+
+/// True for Baccan Sampler.
+[[nodiscard]] inline bool is_sampler(const DeviceInstanceModel& device) noexcept {
+    return device.plugin_id == kSamplerId;
+}
+
+/// True for the preset player.
+[[nodiscard]] inline bool is_player(const DeviceInstanceModel& device) noexcept {
+    return device.plugin_id == kPlayerId;
+}
+
+/// True for the instruments of the sampling engine: their slots are zones.
+[[nodiscard]] inline bool plays_sample_zones(const DeviceInstanceModel& device) noexcept {
+    return is_sampler(device) || is_player(device);
+}
+
+/// Number of sample slots a device can hold in the project (0: it holds no samples).
+[[nodiscard]] inline std::uint32_t sample_slot_capacity(const DeviceInstanceModel& device) noexcept {
+    if (has_drum_sample_slots(device)) {
+        return kDrumSampleSlots;
+    }
+    return is_sampler(device) ? kSamplerMaxZones : (is_player(device) ? kPlayerMaxZones : 0U);
+}
 
 /// Send routing from a Source Track to an Aux Track (SPEC §6.2).
 struct SendModel {
@@ -88,12 +302,14 @@ struct MidiNote {
     bool operator==(const MidiNote&) const = default;
 };
 
-/// M25 controller lanes inside a MIDI clip: a controller (CC number) or pitch bend drawn as a curve.
+/// M25 controller lanes inside a MIDI clip: a controller (CC number), pitch bend or (M26) channel
+/// pressure drawn as a curve.
 /// Values are normalized to [0, 1] (CC 0..127; pitch bend 0.5 = centre). Playback holds the last
 /// value (events are only sent where the curve changes).
 enum class ControllerKind : std::uint8_t {
     CC = 0,
     PitchBend = 1,
+    ChannelPressure = 2, ///< M26: channel aftertouch
 };
 
 struct ControllerPoint {
@@ -126,27 +342,26 @@ struct ControllerLane {
         return points.back().value;
     }
     [[nodiscard]] bool same_target(ControllerKind k, std::uint8_t n) const noexcept {
-        return kind == k && (k == ControllerKind::PitchBend || number == n);
+        return kind == k && (k != ControllerKind::CC || number == n);
     }
     bool operator==(const ControllerLane&) const = default;
-};
-
-/// Decoded stereo audio buffer preloaded in RAM for an Audio Clip (SPEC CL-2).
-struct AudioClipBuffer {
-    std::uint32_t sample_rate = 48000;
-    std::vector<float> samples_l;
-    std::vector<float> samples_r;
-
-    [[nodiscard]] std::size_t frame_count() const noexcept {
-        return std::min(samples_l.size(), samples_r.size());
-    }
-
-    bool operator==(const AudioClipBuffer&) const = default;
 };
 
 enum class ClipKind : std::uint8_t {
     Midi = 0,
     Audio = 1,
+};
+
+/// Audio clips: the tempo the source audio was made at (D-022). Beats and seconds are counted from
+/// the first sample of the source.
+struct SourceTempo {
+    double bpm = 0.0; ///< tempo at the first sample; 0 = unknown (a file nobody has described)
+    /// Later changes, in beats from the first sample (audio recorded or rendered across tempo changes).
+    std::vector<TempoPoint> points;
+
+    [[nodiscard]] bool known() const noexcept { return bpm > 0.0; }
+    [[nodiscard]] TempoMap map() const { return TempoMap(bpm, points, 4, 4, {}); }
+    bool operator==(const SourceTempo&) const = default;
 };
 
 /// Timeline clip residing on a Source Track (SPEC §6.4 CL-1, CL-2).
@@ -159,18 +374,37 @@ struct ClipModel {
     std::vector<MidiNote> notes;
     std::vector<ControllerLane> controllers; ///< M25: CC and pitch-bend curves (MIDI clips only)
     std::string audio_path; ///< Relative or absolute WAV path (SPEC PS-3)
-    /// Audio clips only: position inside the source file (in beats) that plays at `start_beat`.
+    /// Audio clips only: position inside the source that plays at `start_beat`. A clip that follows
+    /// the tempo counts it in the beats of `source_tempo`; any other clip in beats at the project's
+    /// base tempo (D-017), i.e. a time in the source file.
     double source_offset_beats = 0.0;
-    /// Audio clips (M16): source seconds played per timeline second (1 = original speed).
+    /// Audio clips (M16): source seconds played per timeline second (1 = original speed). Always 1
+    /// for a clip that follows the tempo.
     double playback_rate = 1.0;
-    /// true: time-stretch (keep pitch, `audio_buffer` pre-rendered); false: varispeed/transpose.
+    /// true: time-stretch (keep pitch); false: varispeed/transpose (the pitch follows the speed).
     bool preserve_pitch = true;
+    /// Audio clips (D-022): the source advances one beat of `source_tempo` per timeline beat, so the
+    /// clip keeps its musical position and length when the project tempo changes. Needs a known
+    /// `source_tempo`; `audio_buffer` then holds the source at its own speed.
+    bool follow_tempo = false;
+    SourceTempo source_tempo;
     /// Audio clips (M22): clip gain in dB and linear fades (timeline beats) applied identically by
     /// live playback and offline export.
     float gain_db = 0.0F;
     double fade_in_beats = 0.0;
     double fade_out_beats = 0.0;
+    /// Deactivated: stays on the timeline but is neither played nor rendered (a part that was
+    /// rendered in place, or muted by hand).
+    bool muted = false;
+    /// Audio clips (Baccan Tune): the notes found in the source and the user's pitch / time edits,
+    /// non-destructive. Null until the first edit. Immutable: an edit replaces the whole object (so
+    /// copying the model is cheap and a renderer can compare pointers).
+    std::shared_ptr<const tune::PitchEdit> pitch_edit;
+    /// What the clip reads: the decoded source, or (a clip stretched by `playback_rate` with
+    /// `preserve_pitch`) its time-stretched rendering.
     std::shared_ptr<const AudioClipBuffer> audio_buffer;
+    /// The decoded source at its own speed, set with `audio_buffer` by `prepare_clip_audio`.
+    std::shared_ptr<const AudioClipBuffer> unstretched_audio;
 
     bool operator==(const ClipModel& other) const noexcept;
 };

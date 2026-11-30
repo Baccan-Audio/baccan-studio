@@ -2,6 +2,7 @@
 #include "audio/recording_session.hpp"
 #include "audio/rt_alloc_guard.hpp"
 #include "core/command_bus.hpp"
+#include "core/wav_io.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -11,6 +12,8 @@
 #include <thread>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 using baccan::audio::AudioEngine;
@@ -161,6 +164,20 @@ TEST_CASE("M17: recording session commits one WAV + clip per armed track, with p
     CHECK(bus.model().find_track(a)->clips[0].audio_buffer->samples_r[10] ==
           Catch::Approx(0.1F)); // mono input 1 duplicated
     CHECK(bus.model().find_track(b)->clips[0].audio_buffer->samples_r[10] == Catch::Approx(0.4F));
+    // A mono input is stored as a one-channel file and comes back on both channels; stereo keeps two.
+    const auto channels = [](const std::string& file) {
+        std::ifstream in(file, std::ios::binary);
+        std::array<char, 24> header{};
+        in.read(header.data(), header.size());
+        return static_cast<int>(static_cast<unsigned char>(header[22]));
+    };
+    const std::string mono_file = bus.model().find_track(a)->clips[0].audio_path;
+    CHECK(channels(mono_file) == 1);
+    CHECK(channels(bus.model().find_track(b)->clips[0].audio_path) == 2);
+    const auto reloaded = baccan::core::load_audio_file(mono_file);
+    REQUIRE(reloaded != nullptr);
+    CHECK(reloaded->samples_l == reloaded->samples_r);
+    CHECK(reloaded->frame_count() == bus.model().find_track(a)->clips[0].audio_buffer->frame_count());
     fs::remove_all(dir);
 
     CHECK(baccan::audio::recordings_directory("/music/Song.baccan.json", "/cfg") ==
@@ -186,7 +203,7 @@ TEST_CASE("M18: ALSA device enumeration and direct ALSA backend (0 RT allocation
     engine.setup_default_m2_session();
     AudioEngine::BackendConfig cfg;
     cfg.backend = AudioEngine::Backend::Alsa;
-    cfg.alsa_playback = "default";
+    cfg.alsa_playback = "default"; // nothing is played: the engine only runs silent blocks
     cfg.requested_buffer_size = 512;
     cfg.requested_sample_rate = 48000;
     engine.set_backend_config(cfg);

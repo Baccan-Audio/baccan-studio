@@ -22,6 +22,8 @@ public:
     [[nodiscard]] virtual const char* title() const = 0;
     [[nodiscard]] virtual ImVec2 default_detached_size() const { return {720.0F, 420.0F}; }
     [[nodiscard]] virtual ImGuiWindowFlags window_flags() const { return ImGuiWindowFlags_None; }
+    /// false: the panel starts hidden until something shows it (View menu, "Edit pitch...").
+    [[nodiscard]] virtual bool visible_by_default() const { return true; }
 
     /// Optional toolbar drawn on the same row as the host's Detach/Dock button.
     virtual void draw_toolbar() {}

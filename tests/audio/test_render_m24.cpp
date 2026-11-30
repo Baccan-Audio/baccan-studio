@@ -218,7 +218,7 @@ TEST_CASE("bounce: a new audio track holds the render, the original goes silent,
     const core::TrackModel* b = s.bus.model().find_track(copy);
     REQUIRE(b != nullptr);
     CHECK(b->kind == core::TrackCategory::Audio);
-    CHECK(b->name == "latent (bounce)");
+    CHECK(b->name == "latent (render)");
     CHECK(b->strip.gain_db == Approx(-4.0F));          // fader / pan / sends carry over
     CHECK(s.bus.model().find_track(s.latent)->strip.mute); // the original is muted
     REQUIRE(b->clips.size() == 1);

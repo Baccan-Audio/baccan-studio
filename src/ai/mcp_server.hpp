@@ -4,6 +4,14 @@
 #include "audio/automation_recorder.hpp"
 #include "audio/midi_learn.hpp"
 #include "audio/recording_session.hpp"
+#include "audio/sampler_service.hpp"
+#include "audio/tune_render.hpp"
+#include "audio/tune_service.hpp"
+#include "ai/mcp_audio_edit.hpp"
+#include "ai/mcp_app.hpp"
+#include "ai/mcp_compose.hpp"
+#include "ai/mcp_player.hpp"
+#include "ai/mcp_sampler.hpp"
 #include "core/command_bus.hpp"
 
 #include <atomic>
@@ -19,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace baccan::ai {
 
@@ -41,7 +50,11 @@ public:
 
     /// Processes a single JSON-RPC 2.0 request and returns the serialized JSON-RPC 2.0 response.
     /// Used by the Unix socket service thread, stdio transport, and `BaccanHostApi`.
-    [[nodiscard]] std::string handle_jsonrpc_message(std::string_view request_json);
+    /// A request that makes a tool throw (wrong JSON types and the like) gets an error response.
+    /// `over_http`: it came through the network transport, which has no way to tell who is calling,
+    /// so it may not change application settings.
+    [[nodiscard]] std::string handle_jsonrpc_message(std::string_view request_json,
+                                                     bool over_http = false);
 
     /// Starts the background service thread listening on a local Unix domain socket (`AI-1`, `AI-2`).
     /// Fails (returns false) without touching the path when another live instance already
@@ -92,15 +105,67 @@ public:
     void set_automation_recorder(audio::AutomationRecorder* recorder) { automation_recorder_ = recorder; }
     /// M25: lets the `midi_learn_*` / `midi_inject_cc` tools drive MIDI learn (the app owns it).
     void set_midi_learn(audio::MidiLearn* learn) { midi_learn_ = learn; }
+    /// `clip_save_sample`: the folder samples are saved to (default: `core::default_sample_dir()`)
+    /// and a hook called after one was written (the app rescans the Browser).
+    void set_sample_dir_provider(std::function<std::filesystem::path()> dir,
+                                 std::function<void()> on_saved = {}) {
+        sample_dir_ = std::move(dir);
+        sample_saved_ = std::move(on_saved);
+    }
     void set_recording_context(audio::RecordingSession* session,
                                std::function<std::filesystem::path()> recordings_dir) {
         recording_session_ = session;
         recordings_dir_ = std::move(recordings_dir);
     }
 
+    /// Baccan Tune: the analysis service shared with the pitch editor (default: one created on first
+    /// use) and, in the app, what `tune_open_editor` calls.
+    void set_tune_service(audio::TuneService* service) { tune_service_ = service; }
+    /// The engine's live pitch-edit renderer, whose state the tune tools report (default: none,
+    /// edits are rendered while the engine synchronises).
+    void set_tune_renderer(const audio::TuneRenderService* renderer) { tune_renderer_ = renderer; }
+    void set_tune_editor_opener(
+        std::function<void(std::uint32_t, std::uint32_t, const std::vector<std::uint32_t>&)> open) {
+        tune_editor_opener_ = std::move(open);
+    }
+
+    /// Audio Editor: the job service shared with the panel (default: one created on first use) and,
+    /// in the app, what `audio_editor_open` calls.
+    void set_audio_edit_service(audio::AudioEditService* service) { audio_edit_service_ = service; }
+    void set_audio_editor_opener(AudioEditorOpener open) { audio_editor_opener_ = std::move(open); }
+    void set_audio_zone_editor_opener(AudioZoneEditorOpener open) { audio_zone_editor_opener_ = std::move(open); }
+
+    /// Baccan Sampler: the recorder shared with the sampler editor (default: one created on first
+    /// use) and, in the app, what `sampler_open_editor` calls.
+    void set_sampler_recorder(audio::sampler::Recorder* recorder) { sampler_recorder_ = recorder; }
+    void set_sampler_editor_opener(SamplerEditorOpener open) { sampler_editor_opener_ = std::move(open); }
+    /// The preset player: the service shared with its window (default: one created on first use),
+    /// the sound folders, and what `player_open_editor` calls.
+    void set_player_service(audio::player::PlayerService* service) { player_service_ = service; }
+    void set_sound_folders(SoundFolders folders) { sound_folders_ = std::move(folders); }
+    void set_player_editor_opener(PlayerEditorOpener open) { player_editor_opener_ = std::move(open); }
+
+    /// `plugin_open_editor`: shows or hides the editor window of a first-party device that draws
+    /// one (M26 analyzers). Set by the application; without it (stdio, tests) the tool reports
+    /// that there is no window to open.
+    using PluginEditorOpener = std::function<bool(std::uint32_t track_id, int slot_index, bool open)>;
+    void set_plugin_editor_opener(PluginEditorOpener open) { plugin_editor_opener_ = std::move(open); }
+
     using SettingsGetter = std::function<std::string()>;
     using SettingsSetter = std::function<bool(const std::string& patch_json, std::string& error)>;
     void set_settings_handlers(SettingsGetter getter, SettingsSetter setter);
+
+    /// `project_save` bridge. `requested` is the file the client asked for (empty = the project's
+    /// current file); on success `saved` is the file written. The app routes this through its
+    /// project workflow (current path, modified flag, recent projects). Without a saver (stdio,
+    /// tests) the server writes `requested` itself and a path is required.
+    using ProjectSaver = std::function<bool(const std::filesystem::path& requested,
+                                            std::filesystem::path& saved, std::string& error)>;
+    void set_project_saver(ProjectSaver saver);
+    /// `project_open` / `project_new` through the application's own project workflow.
+    void set_project_host(ProjectHost host) { project_host_ = std::move(host); }
+    /// What the application offers beside the project: extensions, crash recovery, the plugin scan.
+    void set_app_host(AppHost host) { app_host_ = std::move(host); }
 
     [[nodiscard]] bool is_running() const noexcept {
         return running_.load(std::memory_order_acquire);
@@ -113,16 +178,26 @@ private:
     void service_thread_loop();
     void http_thread_loop();
     std::string dispatch_socket_request(std::string request_json,
-                                        const std::atomic<bool>& transport_alive);
+                                        const std::atomic<bool>& transport_alive,
+                                        bool over_http = false);
+    std::string process_message(std::string_view request_json, bool over_http);
+    std::string dispatch_message(std::string_view request_json, bool over_http);
+    /// Why `args` hold an argument the tool's schema does not name; empty when they do not.
+    [[nodiscard]] std::string unknown_argument(const std::string& tool, const nlohmann::json& args);
+    std::map<std::string, std::vector<std::string>> argument_names_; ///< from the tools' schemas
+    /// A failed tool reply that gives no reason gets one (`explain_refusal`).
+    [[nodiscard]] std::string with_reason(std::string_view request_json, std::string reply) const;
 
     struct PendingRequest {
         std::string                request;
+        bool                       over_http = false;
         std::promise<std::string>  response;
     };
 
     core::CommandBus&     bus_;
     audio::AudioEngine&   engine_;
-    mutable std::mutex    dispatch_mutex_;
+    /// Recursive: an extension action run by a tool may send commands back (host_dispatch_json_command).
+    mutable std::recursive_mutex dispatch_mutex_;
 
     std::filesystem::path socket_path_;
     int                   listen_fd_{-1};
@@ -142,8 +217,35 @@ private:
     std::function<std::filesystem::path()> recordings_dir_;
     audio::AutomationRecorder* automation_recorder_ = nullptr;
     audio::MidiLearn* midi_learn_ = nullptr;
+    std::function<std::filesystem::path()> sample_dir_;
+    std::function<void()> sample_saved_;
+    std::unique_ptr<audio::TuneService> own_tune_service_;
+    audio::TuneService* tune_service_ = nullptr;
+    const audio::TuneRenderService* tune_renderer_ = nullptr;
+    std::function<void(std::uint32_t, std::uint32_t, const std::vector<std::uint32_t>&)> tune_editor_opener_;
+    [[nodiscard]] audio::TuneService& tune_service();
+    std::unique_ptr<audio::sampler::Recorder> own_sampler_recorder_;
+    audio::sampler::Recorder* sampler_recorder_ = nullptr;
+    SamplerEditorOpener sampler_editor_opener_;
+    [[nodiscard]] audio::sampler::Recorder& sampler_recorder();
+    std::unique_ptr<audio::player::PlayerService> own_player_service_;
+    audio::player::PlayerService* player_service_ = nullptr;
+    SoundFolders sound_folders_;
+    PlayerEditorOpener player_editor_opener_;
+    [[nodiscard]] audio::player::PlayerService& player_service();
+    std::unique_ptr<audio::AudioEditService> own_audio_edit_service_;
+    audio::AudioEditService* audio_edit_service_ = nullptr;
+    AudioEditorOpener audio_editor_opener_;
+    AudioZoneEditorOpener audio_zone_editor_opener_;
+    [[nodiscard]] audio::AudioEditService& audio_edit_service();
+    PluginEditorOpener plugin_editor_opener_;
     SettingsGetter settings_getter_;
     SettingsSetter settings_setter_;
+    ProjectSaver project_saver_;
+    ProjectHost project_host_;
+    AppHost app_host_;
+    std::uint64_t saved_revision_ = 0; ///< without a host: the revision last saved or opened
+    std::filesystem::path saved_file_;  ///< without a host: the project's file
 
     std::atomic<bool>                            main_thread_dispatch_{false};
     std::mutex                                   pending_mutex_;

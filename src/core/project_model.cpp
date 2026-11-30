@@ -24,10 +24,16 @@ bool ClipModel::operator==(const ClipModel& other) const noexcept {
         !doubles_close(length_beats, other.length_beats) || audio_path != other.audio_path ||
         !doubles_close(source_offset_beats, other.source_offset_beats) ||
         !doubles_close(playback_rate, other.playback_rate) ||
-        preserve_pitch != other.preserve_pitch || !floats_close(gain_db, other.gain_db) ||
+        preserve_pitch != other.preserve_pitch || muted != other.muted ||
+        follow_tempo != other.follow_tempo || !(source_tempo == other.source_tempo) ||
+        !floats_close(gain_db, other.gain_db) ||
         !doubles_close(fade_in_beats, other.fade_in_beats) ||
         !doubles_close(fade_out_beats, other.fade_out_beats) ||
         notes.size() != other.notes.size() || controllers.size() != other.controllers.size()) {
+        return false;
+    }
+    if (pitch_edit != other.pitch_edit &&
+        (pitch_edit == nullptr || other.pitch_edit == nullptr || !(*pitch_edit == *other.pitch_edit))) {
         return false;
     }
     for (std::size_t l = 0; l < controllers.size(); ++l) {

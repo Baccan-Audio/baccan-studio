@@ -92,6 +92,11 @@ std::shared_ptr<AudioClipBuffer> load_wav_file(const std::filesystem::path& path
             num_channels = read_u16_le(fmt + 2);
             sample_rate = read_u32_le(fmt + 4);
             bits_per_sample = read_u16_le(fmt + 14);
+            // WAVE_FORMAT_EXTENSIBLE (usual for 24-bit files): the format is the start of the
+            // sub-format identifier.
+            if (audio_format == 0xFFFEU && chunk_size >= 40) {
+                audio_format = read_u16_le(fmt + 24);
+            }
         } else if (std::memcmp(chunk_hdr, "data", 4) == 0) {
             pcm_data = data.data() + payload_offset;
             pcm_size = chunk_size;
@@ -101,6 +106,12 @@ std::shared_ptr<AudioClipBuffer> load_wav_file(const std::filesystem::path& path
     }
 
     if (pcm_data == nullptr || num_channels == 0 || sample_rate == 0 || bits_per_sample == 0) {
+        return nullptr;
+    }
+    // Anything else is left to the other decoders rather than read as silence.
+    const bool pcm = audio_format == 1 && (bits_per_sample == 8 || bits_per_sample == 16 || bits_per_sample == 24 ||
+                                           bits_per_sample == 32);
+    if (!pcm && !(audio_format == 3 && bits_per_sample == 32)) {
         return nullptr;
     }
     const std::size_t bytes_per_sample = bits_per_sample / 8U;
@@ -156,9 +167,12 @@ std::shared_ptr<AudioClipBuffer> load_wav_file(const std::filesystem::path& path
     return buf;
 }
 
-bool write_wav_file(const std::filesystem::path& path, const float* left, const float* right,
-                    std::size_t frame_count, std::uint32_t sample_rate, WavBitDepth depth) {
-    if (left == nullptr || right == nullptr || sample_rate == 0) {
+namespace {
+
+/// Writes `left` (and `right`, unless null: a mono file) as a RIFF WAVE file.
+bool write_wav_channels(const std::filesystem::path& path, const float* left, const float* right,
+                        std::size_t frame_count, std::uint32_t sample_rate, WavBitDepth depth) {
+    if (left == nullptr || sample_rate == 0) {
         return false;
     }
     if (path.has_parent_path()) {
@@ -170,10 +184,10 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
         return false;
     }
 
-    constexpr std::uint16_t kChannels = 2;
+    const std::uint16_t channels = right != nullptr ? 2U : 1U;
     const std::uint16_t bits_per_sample = depth == WavBitDepth::Pcm16 ? 16 : depth == WavBitDepth::Pcm24 ? 24 : 32;
     const std::uint16_t format_tag      = depth == WavBitDepth::Float32 ? 3U : 1U; // IEEE float / PCM
-    const auto block_align = static_cast<std::uint16_t>(kChannels * (bits_per_sample / 8));
+    const auto block_align = static_cast<std::uint16_t>(channels * (bits_per_sample / 8));
     const std::uint32_t byte_rate = sample_rate * block_align;
     const auto data_bytes = static_cast<std::uint32_t>(frame_count * block_align);
     const std::uint32_t riff_size = 36U + data_bytes;
@@ -185,7 +199,7 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
     out.write("fmt ", 4);
     write_u32_le(out, 16U);
     write_u16_le(out, format_tag);
-    write_u16_le(out, kChannels);
+    write_u16_le(out, channels);
     write_u32_le(out, sample_rate);
     write_u32_le(out, byte_rate);
     write_u16_le(out, block_align);
@@ -215,10 +229,25 @@ bool write_wav_file(const std::filesystem::path& path, const float* left, const 
     };
     for (std::size_t i = 0; i < frame_count; ++i) {
         write_sample(left[i]);
-        write_sample(right[i]);
+        if (right != nullptr) {
+            write_sample(right[i]);
+        }
     }
 
+    out.flush();
     return out.good();
+}
+
+} // namespace
+
+bool write_wav_file(const std::filesystem::path& path, const float* left, const float* right,
+                    std::size_t frame_count, std::uint32_t sample_rate, WavBitDepth depth) {
+    return right != nullptr && write_wav_channels(path, left, right, frame_count, sample_rate, depth);
+}
+
+bool write_mono_wav_file(const std::filesystem::path& path, const float* samples, std::size_t frame_count,
+                         std::uint32_t sample_rate, WavBitDepth depth) {
+    return write_wav_channels(path, samples, nullptr, frame_count, sample_rate, depth);
 }
 
 namespace {
@@ -313,6 +342,11 @@ std::shared_ptr<AudioClipBuffer> load_with_builtin_decoder(const std::filesystem
 } // namespace
 
 std::shared_ptr<AudioClipBuffer> load_audio_file(const std::filesystem::path& path) {
+    // Paths come from project files too: only a real local file, never a URL, pipe or device.
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        return nullptr;
+    }
     if (auto buf = load_with_builtin_decoder(path); buf != nullptr && buf->frame_count() > 0) {
         return buf;
     }

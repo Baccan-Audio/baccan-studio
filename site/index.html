@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baccan Studio — a free, native Linux DAW</title>
+<meta name="description" content="Baccan Studio is a free, open-source digital audio workstation built for Linux: detachable windows, a tidy mixer, CLAP, VST3 and Windows plugins, FL Studio import and an MCP server for AI assistants. Alpha software.">
+<meta name="theme-color" content="#0b0d11">
+<link rel="canonical" href="https://baccan-audio.github.io/baccan-studio/">
+<meta property="og:site_name" content="Baccan Studio">
+<meta property="og:title" content="Baccan Studio — a free, native Linux DAW">
+<meta property="og:description" content="Take the helm of your sound. Free and open source: detachable windows, a tidy mixer, CLAP / VST3 / Windows plugins, FL Studio import and an MCP server for AI assistants.">
+<meta property="og:image" content="https://baccan-audio.github.io/baccan-studio/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Baccan Studio: a ship's helm logo, the slogan “Take the helm of your sound.” and a screenshot of the DAW">
+<meta property="og:url" content="https://baccan-audio.github.io/baccan-studio/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Baccan Studio — a free, native Linux DAW">
+<meta name="twitter:description" content="Free and open source. Detachable windows, a tidy mixer, CLAP / VST3 / Windows plugins and an MCP server for AI assistants.">
+<meta name="twitter:image" content="https://baccan-audio.github.io/baccan-studio/assets/og.jpg">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Baccan Studio",
+  "applicationCategory": "MultimediaApplication",
+  "applicationSubCategory": "Digital audio workstation",
+  "operatingSystem": "Linux",
+  "description": "A free, open-source, native digital audio workstation for Linux (alpha).",
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "url": "https://baccan-audio.github.io/baccan-studio/",
+  "downloadUrl": "https://github.com/Baccan-Audio/baccan-studio/releases",
+  "codeRepository": "https://github.com/Baccan-Audio/baccan-studio",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" }
+}
+</script>
+<style>
+:root {
+  --bg: #0b0d11;
+  --bg-2: #0f1217;
+  --surface: #141820;
+  --surface-2: #1a1f29;
+  --line: #262c38;
+  --text: #e8eaee;
+  --muted: #a3abb8;
+  --dim: #808999;
+  --amber: #e0a030;
+  --amber-hi: #f5bc50;
+  --amber-soft: rgba(224, 160, 48, .13);
+  --sea: #3a7bd5;
+  --sea-hi: #7aa9ee;
+  --sea-soft: rgba(58, 123, 213, .14);
+  --radius: 16px;
+  --maxw: 1140px;
+  --font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --display: "Sora", var(--font);
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 76px; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 400 17px/1.65 var(--font); -webkit-font-smoothing: antialiased; overflow-x: hidden;
+}
+a { color: inherit; }
+img { max-width: 100%; height: auto; display: block; }
+code, pre { font-family: var(--mono); }
+.wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+@media (max-width: 600px) { .wrap { padding: 0 16px; } }
+
+:focus-visible { outline: 2px solid var(--amber-hi); outline-offset: 3px; border-radius: 6px; }
+.skip { position: absolute; left: 12px; top: -60px; z-index: 100; background: var(--amber); color: #1a1204; padding: 10px 16px;
+  border-radius: 10px; font-weight: 600; text-decoration: none; transition: top .15s; }
+.skip:focus { top: 10px; }
+
+/* navigation */
+.nav { position: sticky; top: 0; z-index: 50; background: rgba(11, 13, 17, .82);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-bottom: 1px solid transparent; transition: border-color .2s; }
+.nav.scrolled { border-bottom-color: var(--line); }
+.nav .wrap { display: flex; align-items: center; gap: 26px; height: 66px; }
+.brand { display: flex; align-items: center; gap: 11px; text-decoration: none; font: 700 18px var(--display); letter-spacing: -.01em; }
+.brand img { width: 32px; height: 32px; }
+.nav-links { display: flex; gap: 22px; margin-left: auto; align-items: center; }
+.nav-links a { text-decoration: none; color: var(--muted); font-size: 15px; transition: color .15s; }
+.nav-links a:hover { color: var(--text); }
+@media (max-width: 960px) { .nav-links a.opt { display: none; } }
+@media (max-width: 420px) { .nav-links a.opt2 { display: none; } .nav .wrap { gap: 12px; } .nav-links { gap: 14px; } }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 11px 20px; border-radius: 11px;
+  font: 600 15px var(--font); text-decoration: none; border: 1px solid #343b4a; background: var(--surface);
+  color: var(--text); transition: transform .15s, background .15s, border-color .15s; }
+.btn:hover { transform: translateY(-1px); border-color: #4a5366; background: var(--surface-2); }
+.btn.primary { background: var(--amber); border-color: var(--amber); color: #1a1204; }
+.btn.primary:hover { background: var(--amber-hi); border-color: var(--amber-hi); }
+.nav .btn { padding: 8px 16px; font-size: 14px; }
+.nav .nav-links a.btn { color: var(--text); }
+.nav .nav-links a.btn.primary { color: #1a1204; }
+.btn svg { width: 18px; height: 18px; flex: none; }
+
+/* hero */
+.hero { position: relative; padding: 84px 0 40px; text-align: center; overflow: hidden; }
+.hero::before { content: ""; position: absolute; inset: -20% -10% auto; height: 80%;
+  background: radial-gradient(60% 60% at 50% 0%, rgba(224,160,48,.16), transparent 70%),
+              radial-gradient(40% 50% at 85% 20%, rgba(58,123,213,.14), transparent 70%); pointer-events: none; }
+.hero .wrap { position: relative; }
+.eyebrow { display: inline-block; font: 500 13px var(--mono); letter-spacing: .08em; text-transform: uppercase;
+  color: var(--amber-hi); border: 1px solid rgba(224,160,48,.35); background: var(--amber-soft); padding: 5px 12px; border-radius: 999px; }
+h1 { font: 700 clamp(38px, 6.4vw, 72px)/1.05 var(--display); letter-spacing: -.025em; margin: 22px 0 18px; }
+h1 .accent { color: var(--amber); }
+.lead { max-width: 680px; margin: 0 auto; font-size: clamp(17px, 2vw, 20px); color: var(--muted); }
+.cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 30px; }
+.cta .btn { padding: 13px 24px; font-size: 16px; }
+.fine { margin: 16px 0 0; font-size: 14px; color: var(--dim); }
+.shot { position: relative; margin: 52px auto 0; max-width: 1060px; border-radius: 14px; border: 1px solid var(--line);
+  box-shadow: 0 40px 90px -30px rgba(0,0,0,.8), 0 0 0 1px rgba(224,160,48,.06); overflow: hidden; background: var(--bg-2); }
+.shot img { width: 100%; }
+
+/* strip of facts under the hero */
+.facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; margin: 40px 0 0; padding: 0; list-style: none;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.facts li { padding: 20px 22px; text-align: left; border-left: 1px solid var(--line); }
+.facts li:first-child { border-left: 0; }
+.facts b { display: block; font: 600 17px var(--display); color: var(--text); letter-spacing: -.01em; }
+.facts span { display: block; font-size: 14px; color: var(--muted); line-height: 1.45; margin-top: 4px; }
+@media (max-width: 860px) { .facts { grid-template-columns: repeat(2, 1fr); }
+  .facts li:nth-child(3) { border-left: 0; } .facts li:nth-child(n+3) { border-top: 1px solid var(--line); } }
+@media (max-width: 460px) { .facts { grid-template-columns: 1fr; }
+  .facts li { border-left: 0; } .facts li + li { border-top: 1px solid var(--line); } }
+
+/* sections */
+section { padding: 96px 0; }
+@media (max-width: 600px) { section { padding: 68px 0; } }
+.alt { background: var(--bg-2); border-block: 1px solid var(--line); }
+.kicker { font: 500 13px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--amber); margin: 0 0 12px; }
+h2 { font: 700 clamp(28px, 4vw, 42px)/1.15 var(--display); letter-spacing: -.02em; margin: 0 0 18px; }
+h3 { font-family: var(--display); }
+.sub { max-width: 720px; color: var(--muted); margin: 0 0 44px; }
+.center { text-align: center; } .center .sub, .sub.center { margin-inline: auto; }
+
+.cards { display: grid; gap: 18px; grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 900px) { .cards { grid-template-columns: 1fr; } }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px; }
+.card h3 { font: 600 19px var(--display); margin: 0 0 8px; letter-spacing: -.01em; }
+.card p { margin: 0; color: var(--muted); font-size: 16px; }
+.icon { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; margin-bottom: 16px;
+  background: var(--amber-soft); color: var(--amber); }
+.icon.sea { background: var(--sea-soft); color: var(--sea-hi); }
+.icon svg { width: 22px; height: 22px; }
+
+.split { display: grid; grid-template-columns: 1fr 1.15fr; gap: 56px; align-items: center; }
+.split.flip { grid-template-columns: 1.15fr 1fr; }
+.split.flip .text { order: 2; }
+.split + .split { margin-top: 72px; }
+@media (max-width: 900px) { .split, .split.flip { grid-template-columns: 1fr; gap: 28px; } .split.flip .text { order: 0; } .split + .split { margin-top: 56px; } }
+.split > *, .dl > *, .cards > *, .grid > *, .docs > * { min-width: 0; }
+.pic { margin: 0; border-radius: 12px; border: 1px solid var(--line); overflow: hidden; background: var(--bg-2); box-shadow: 0 24px 60px -28px rgba(0,0,0,.8); }
+.pic figcaption { padding: 10px 16px; font-size: 13.5px; color: var(--dim); border-top: 1px solid var(--line); background: var(--surface); }
+.text h3 { font-size: 26px; letter-spacing: -.015em; margin: 0 0 6px; }
+.text .tagline { margin: 0 0 14px; color: var(--amber-hi); font: 500 14px var(--mono); }
+.text p { color: var(--muted); }
+.text ul { color: var(--muted); padding-left: 20px; }
+.text li { margin: 7px 0; }
+.text li strong { color: var(--text); font-weight: 600; }
+.text li::marker { color: var(--amber); }
+
+.grid { display: grid; gap: 14px 40px; grid-template-columns: repeat(2, 1fr); padding: 0; margin: 72px 0 0; }
+@media (max-width: 760px) { .grid { grid-template-columns: 1fr; margin-top: 56px; } }
+.grid li { list-style: none; position: relative; padding-left: 26px; color: var(--muted); }
+.grid li strong { color: var(--text); font-weight: 600; }
+.grid li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 9px; height: 9px; border-radius: 50%; background: var(--amber); }
+
+pre { background: #080a0d; border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; overflow-x: auto;
+  font-size: 14px; line-height: 1.65; color: #cdd3dd; margin: 0; }
+pre .c { color: #8f98a8; } pre .k { color: var(--amber-hi); }
+:not(pre) > code { background: var(--surface-2); border: 1px solid var(--line); padding: 1px 6px; border-radius: 6px; font-size: .88em; word-break: break-word; }
+
+/* honest status */
+.status { display: grid; gap: 18px; grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 800px) { .status { grid-template-columns: 1fr; } }
+.status .card ul { margin: 0; padding-left: 20px; color: var(--muted); font-size: 16px; }
+.status .card li { margin: 6px 0; }
+.status .card li::marker { color: var(--amber); }
+.status .card.todo li::marker { color: var(--sea-hi); }
+
+.name { text-align: center; }
+.name .helm { width: 84px; height: 84px; margin: 0 auto 22px; }
+.name p { max-width: 640px; margin: 0 auto 14px; color: var(--muted); }
+.name em { color: var(--amber-hi); font-style: normal; }
+
+.docs { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); text-align: left; }
+@media (max-width: 900px) { .docs { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 560px) { .docs { grid-template-columns: 1fr; } }
+.docs a { display: block; text-decoration: none; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 20px 22px; transition: border-color .15s, transform .15s, background .15s; }
+.docs a:hover { border-color: rgba(224,160,48,.55); transform: translateY(-2px); background: var(--surface-2); }
+.docs b { display: block; font: 600 17px var(--display); letter-spacing: -.01em; }
+.docs b::after { content: " →"; color: var(--amber); }
+.docs span { display: block; margin-top: 4px; font-size: 14.5px; color: var(--muted); line-height: 1.5; }
+
+.dl { display: grid; gap: 18px; grid-template-columns: repeat(2, 1fr); text-align: left; }
+@media (max-width: 800px) { .dl { grid-template-columns: 1fr; } }
+.dl .card { display: flex; flex-direction: column; }
+.dl .card h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.dl .card pre { margin-top: 16px; }
+.dl .card .btn { margin-top: 18px; align-self: flex-start; }
+.dl .card .spacer { flex: 1; }
+.tag { font: 500 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--amber-hi); border: 1px solid rgba(224,160,48,.4);
+  padding: 2px 8px; border-radius: 999px; }
+.note { margin: 22px auto 0; max-width: 860px; padding: 14px 18px; border-radius: 12px; border: 1px solid rgba(224,160,48,.3); background: var(--amber-soft);
+  color: #ecdcb8; font-size: 15px; text-align: left; }
+
+/* FAQ */
+.faq { max-width: 820px; margin: 0 auto; }
+.faq details { border: 1px solid var(--line); background: var(--surface); border-radius: 14px; margin: 0 0 12px; }
+.faq summary { cursor: pointer; list-style: none; padding: 18px 54px 18px 22px; font: 600 17px var(--display); letter-spacing: -.01em; position: relative; border-radius: 14px; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: "+"; position: absolute; right: 22px; top: 50%; transform: translateY(-50%); font: 500 24px var(--mono); color: var(--amber); }
+.faq details[open] summary::after { content: "–"; }
+.faq details[open] { border-color: #343b4a; }
+.faq .a { padding: 0 22px 20px; color: var(--muted); font-size: 16px; }
+.faq .a p { margin: 0 0 10px; } .faq .a p:last-child { margin-bottom: 0; }
+.faq a { color: var(--amber-hi); }
+
+footer { border-top: 1px solid var(--line); padding: 40px 0; color: var(--dim); font-size: 14px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 14px 28px; align-items: center; justify-content: space-between; }
+footer a { color: var(--muted); text-decoration: none; } footer a:hover { color: var(--text); text-decoration: underline; }
+footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
+
+.js .reveal { opacity: 0; transform: translateY(14px); transition: opacity .6s ease, transform .6s ease; }
+.js .reveal.in { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  .js .reveal { opacity: 1; transform: none; transition: none; }
+  html { scroll-behavior: auto; } .btn, .docs a { transition: none; } .btn:hover, .docs a:hover { transform: none; }
+}
+</style>
+<script>document.documentElement.classList.add("js")</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<nav class="nav" id="nav" aria-label="Main">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/favicon.svg" alt="" width="32" height="32">Baccan Studio</a>
+    <div class="nav-links">
+      <a class="opt" href="#why">Why</a>
+      <a class="opt" href="#tour">Tour</a>
+      <a class="opt" href="#plugins">Plugins</a>
+      <a class="opt" href="#ai">AI control</a>
+      <a class="opt" href="#docs">Docs</a>
+      <a class="opt" href="#faq">FAQ</a>
+      <a class="opt2" href="https://github.com/Baccan-Audio/baccan-studio">GitHub</a>
+      <a class="btn primary" href="#download">Download</a>
+    </div>
+  </div>
+</nav>
+
+<main id="main">
+<header class="hero" id="top">
+  <div class="wrap">
+    <span class="eyebrow">Free &amp; open source · Linux · Alpha</span>
+    <h1>Take the helm<br>of your <span class="accent">sound.</span></h1>
+    <p class="lead">Baccan Studio is a native digital audio workstation for Linux. Write, record, mix and master with a GPU-accelerated interface, a real-time safe audio engine and the plugins you already own.</p>
+    <div class="cta">
+      <a class="btn primary" href="#download">Download</a>
+      <a class="btn" href="https://github.com/Baccan-Audio/baccan-studio">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+        View on GitHub</a>
+    </div>
+    <p class="fine">GPL-3.0 · PipeWire / JACK / ALSA · Linux x86_64</p>
+    <div class="shot reveal">
+      <img src="assets/main.webp" width="1600" height="972" alt="Baccan Studio's main window showing the browser, timeline, piano roll, mixer and device rack open on the demo song">
+    </div>
+    <ul class="facts">
+      <li><b>Detachable windows</b><span>Every view and plugin editor can become its own window.</span></li>
+      <li><b>CLAP · VST3 · Windows</b><span>Windows plugins through Wine and yabridge.</span></li>
+      <li><b>One undo path</b><span>Mouse, scripts and AI assistants share the same undo stack.</span></li>
+      <li><b>FL Studio import</b><span>Open <code>.flp</code> projects and get a conversion report.</span></li>
+    </ul>
+  </div>
+</header>
+
+<section id="why">
+  <div class="wrap">
+    <p class="kicker">Why Baccan</p>
+    <h2>A DAW that feels at home on Linux.</h2>
+    <p class="sub">Most workstations are ported to Linux, or run through a compatibility layer. Baccan Studio is built for it, and borrows the best habits of the tools producers already love: flexible windows from FL Studio, a tidy mixer from Bitwig and Ableton.</p>
+    <div class="cards">
+      <div class="card reveal">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="13" height="12" rx="2"/><path d="M8 20h13V8"/></svg></div>
+        <h3>Windows that go where you do</h3>
+        <p>Every main view — Timeline, Mixer, Piano Roll, Browser — and every plugin window can be detached into its own native window, across as many monitors as you have.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon sea"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 4v16M12 4v16M19 4v16"/><circle cx="5" cy="14" r="2" fill="currentColor"/><circle cx="12" cy="8" r="2" fill="currentColor"/><circle cx="19" cy="16" r="2" fill="currentColor"/></svg></div>
+        <h3>A mixer that stays tidy</h3>
+        <p>Every track has exactly one channel strip. Reverbs and delays live on Aux returns fed by pre- or post-fader sends, and Group buses sum what belongs together.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12c2-6 4-6 6 0s4 6 6 0 4-6 6 0"/></svg></div>
+        <h3>Real-time safe by design</h3>
+        <p>The audio thread never allocates, locks or waits. The engine talks to the rest of the app only through lock-free queues, so a busy interface cannot make the music stutter.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="tour">
+  <div class="wrap">
+    <p class="kicker">A short tour</p>
+    <h2>From the first note to the final bounce.</h2>
+    <p class="sub">Baccan Studio is young, but it is already a complete workstation: you can write a track, record a vocal, mix it and export the master without leaving the window.</p>
+
+    <div class="split">
+      <div class="text reveal">
+        <h3>Arrange</h3>
+        <p class="tagline">Timeline</p>
+        <ul>
+          <li><strong>MIDI and audio clips</strong> with split, merge, trim and fades.</li>
+          <li><strong>Markers and a loop region</strong>, snap and zoom.</li>
+          <li><strong>Tempo map</strong> with tempo ramps and time-signature changes.</li>
+          <li><strong>Record</strong> several inputs at once, with count-in, punch and input monitoring.</li>
+        </ul>
+      </div>
+      <figure class="pic reveal"><img src="assets/timeline.webp" width="732" height="484" alt="The Timeline with two instrument tracks and two Aux returns" loading="lazy"><figcaption>The Timeline: instrument clips, Aux returns, loop region.</figcaption></figure>
+    </div>
+
+    <div class="split flip">
+      <div class="text reveal">
+        <h3>Write</h3>
+        <p class="tagline">Piano Roll</p>
+        <ul>
+          <li><strong>Velocity, glide notes and quantize</strong> for expressive melodies.</li>
+          <li><strong>Controller lanes</strong>: pitch bend, aftertouch, mod wheel and any CC.</li>
+          <li><strong>Automation</strong> you draw, or record by moving a knob, plus <strong>MIDI learn</strong>.</li>
+          <li><strong>Built-in instruments</strong>: a multi-wave synth and a 16-pad drum machine.</li>
+        </ul>
+      </div>
+      <figure class="pic reveal"><img src="assets/piano-roll.webp" width="575" height="484" alt="The Piano Roll with a lead melody and its velocity lane" loading="lazy"><figcaption>The Piano Roll with its velocity lane.</figcaption></figure>
+    </div>
+
+    <div class="split">
+      <div class="text reveal">
+        <h3>Mix</h3>
+        <p class="tagline">Mixer</p>
+        <ul>
+          <li><strong>Groups, Aux returns and sends</strong>; solo and mute follow the routing.</li>
+          <li><strong>Sidechain</strong> on any effect with a key input.</li>
+          <li><strong>Automatic plugin delay compensation</strong>, so look-ahead plugins stay in time.</li>
+          <li><strong>Loudness meter</strong> (LUFS, loudness range, true peak) and a Master spectrum.</li>
+          <li><strong>Freeze, bounce and stem export</strong>.</li>
+        </ul>
+      </div>
+      <figure class="pic reveal"><img src="assets/mixer.webp" width="732" height="376" alt="The Mixer with two instrument strips, two Aux returns and the Master" loading="lazy"><figcaption>The Mixer: strips, sends, Aux returns and the Master.</figcaption></figure>
+    </div>
+
+    <ul class="grid">
+      <li><strong>Built-in effects:</strong> EQ, compressor, reverb, delay and chorus.</li>
+      <li><strong>One-file projects:</strong> a <code>.baccan</code> file holds the song and its audio.</li>
+      <li><strong>Crash recovery:</strong> autosave and a recovery prompt after a crash.</li>
+      <li><strong>Deep undo:</strong> every edit goes through one undoable command path (256 steps).</li>
+      <li><strong>Import:</strong> FL Studio <code>.flp</code> projects, MIDI files, and WAV, MP3, FLAC, Ogg, AAC, ALAC, Opus and more.</li>
+      <li><strong>Export:</strong> WAV, FLAC, Ogg, Opus, MP3 and AAC, rendered offline at full speed.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="plugins">
+  <div class="wrap">
+    <div class="split">
+      <div class="text reveal">
+        <p class="kicker">Plugins</p>
+        <h2>Bring your own instruments and effects.</h2>
+        <p>Baccan hosts <strong>CLAP</strong> and <strong>VST3</strong> plugins natively, scanned in a separate process, so a plugin that crashes during the scan does not take Baccan down.</p>
+        <p>Windows VST3 plugins — Kontakt, Nexus and friends — run through <strong>Wine and yabridge</strong>. Baccan finds your Wine prefixes, registers the plugins with yabridge and opens their editors as ordinary windows. How well a given plugin behaves under Wine is up to the plugin.</p>
+        <ul>
+          <li>Sidechain inputs and plugin latency are supported.</li>
+          <li>Plugin state is saved inside the project.</li>
+          <li>User presets work for every plugin, third-party ones included.</li>
+        </ul>
+      </div>
+      <figure class="pic reveal"><img src="assets/device-rack.webp" width="575" height="376" alt="The Device Rack showing the parameters of the built-in multi-wave synth" loading="lazy"><figcaption>The Device Rack, here with the built-in multi-wave synth.</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="ai">
+  <div class="wrap">
+    <div class="split flip">
+      <div class="text reveal">
+        <p class="kicker">AI control</p>
+        <h2>Let an assistant turn the knobs.</h2>
+        <p>Baccan embeds an <strong>MCP server</strong>. An AI assistant such as Claude can look at the session, add tracks, write notes, set plugin parameters by name, record or render a mix. Every change goes through the same undo stack as the mouse, so you stay in control.</p>
+        <p>It is optional and local: the server listens on a Unix socket on your machine, and a local HTTP port only if you turn it on. The same interface is available from a terminal, for scripts and automation.</p>
+      </div>
+<pre class="reveal" tabindex="0" aria-label="Example terminal commands"><span class="c"># what is in the session?</span>
+<span class="k">python3 tools/baccan_ctl.py</span> status
+
+<span class="c"># set a plugin parameter by its name</span>
+<span class="k">python3 tools/baccan_ctl.py</span> set-param --instance 5 cutoff 0.7
+
+<span class="c"># draw a mod-wheel swell in a MIDI clip</span>
+<span class="k">python3 tools/baccan_ctl.py</span> controller 1 3 cc 1 0:0 4:1
+
+<span class="c"># changed your mind? every change is undoable</span>
+<span class="k">python3 tools/baccan_ctl.py</span> undo</pre>
+    </div>
+  </div>
+</section>
+
+<section id="status">
+  <div class="wrap">
+    <p class="kicker">Where it stands</p>
+    <h2>Honest about being alpha.</h2>
+    <p class="sub">Baccan Studio is used to make music, and it is also young. Here is what to expect.</p>
+    <div class="status">
+      <div class="card reveal">
+        <h3>Working today</h3>
+        <ul>
+          <li>Writing, recording, mixing and exporting a song end to end.</li>
+          <li>CLAP and VST3 hosting; Windows plugins through Wine and yabridge.</li>
+          <li>FL Studio import as a conversion with a report.</li>
+          <li>MCP server and command-line control.</li>
+        </ul>
+      </div>
+      <div class="card todo reveal">
+        <h3>Not there yet</h3>
+        <ul>
+          <li>LV2 plugin hosting.</li>
+          <li>Warp markers and comping.</li>
+          <li>Per-key (polyphonic) aftertouch.</li>
+          <li>Distribution packages beyond the AppImage; Flatpak is prepared but not built.</li>
+        </ul>
+      </div>
+    </div>
+    <p class="note">Expect rough edges and file-format changes between versions, and keep backups of projects you care about. The <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/ROADMAP.md" style="color:var(--amber-hi)">roadmap</a> and the <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/CHANGELOG.md" style="color:var(--amber-hi)">changelog</a> are kept up to date.</p>
+  </div>
+</section>
+
+<section class="alt" id="name">
+  <div class="wrap name">
+    <img class="helm" src="assets/favicon.svg" alt="" width="84" height="84">
+    <p class="kicker">The name</p>
+    <h2>O Baccàn is in command.</h2>
+    <p><em>Baccàn</em> is a Genoese word with two meanings. One is <em>baccano</em>: racket, noise, sonic energy. The other, in the Ligurian maritime tradition, is the <em>captain</em> — the one who holds the helm.</p>
+    <p>A music workstation needs both: the noise, and someone at the wheel steering it all to the Master bus.</p>
+  </div>
+</section>
+
+<section id="docs">
+  <div class="wrap center">
+    <p class="kicker">Documentation</p>
+    <h2>Read, then build on it.</h2>
+    <p class="sub">The documentation lives next to the code, in English, and is updated with every change.</p>
+    <div class="docs">
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/USER_GUIDE.md"><b>User guide</b><span>Projects, making music, plugins, recording, export, shortcuts, troubleshooting.</span></a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/AI_LAYER.md"><b>MCP &amp; CLI</b><span>The tools and resources an AI assistant or a script can use.</span></a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/PLUGIN_HOSTING.md"><b>Plugin hosting</b><span>CLAP, VST3, Wine and yabridge: how plugins are loaded.</span></a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/ARCHITECTURE.md"><b>Architecture</b><span>How the engine, the UI and the command path fit together.</span></a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/EXTENSION_SDK.md"><b>Extension SDK</b><span>A stable C ABI for extending Baccan without recompiling it.</span></a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/README.md"><b>All technical docs</b><span>Audio engine, project format, FL Studio import, settings and more.</span></a>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="download">
+  <div class="wrap center">
+    <p class="kicker">Download</p>
+    <h2>Get Baccan Studio.</h2>
+    <p class="sub">Free, with no account and no installer. Baccan Studio is alpha software for Linux x86_64.</p>
+    <div class="dl">
+      <div class="card">
+        <h3>AppImage <span class="tag">Linux x86_64</span></h3>
+        <p>One file, no installation. Download it from the releases page, make it executable and run it.</p>
+<pre tabindex="0">chmod +x Baccan-Studio-*.AppImage
+./Baccan-Studio-*.AppImage</pre>
+        <span class="spacer"></span>
+        <a class="btn primary" href="https://github.com/Baccan-Audio/baccan-studio/releases">Open the releases page</a>
+      </div>
+      <div class="card">
+        <h3>Build from source</h3>
+        <p>C++20, CMake and Ninja. Requirements and per-distribution packages are in the development guide.</p>
+<pre tabindex="0">git clone --recursive \
+  https://github.com/Baccan-Audio/baccan-studio
+cd baccan-studio
+cmake --preset release
+cmake --build --preset release
+./build/release/baccan-studio</pre>
+        <span class="spacer"></span>
+        <a class="btn" href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/DEVELOPMENT.md">Development guide</a>
+      </div>
+    </div>
+    <p class="note">You need PipeWire (with <code>pipewire-jack</code>), JACK or ALSA for sound, and a Vulkan or OpenGL 4.6 driver for the interface. Windows plugins also need Wine and yabridge.</p>
+  </div>
+</section>
+
+<section id="faq">
+  <div class="wrap">
+    <p class="kicker center">FAQ</p>
+    <h2 class="center">Questions, answered.</h2>
+    <p class="sub center" style="margin-bottom:36px">Not here? Ask on <a href="https://github.com/Baccan-Audio/baccan-studio/issues" style="color:var(--amber-hi)">GitHub</a>.</p>
+    <div class="faq">
+      <details>
+        <summary>Is it Linux only?</summary>
+        <div class="a"><p>Yes. Baccan Studio is built for Linux and tested on x86_64; there are no Windows or macOS builds. It talks to PipeWire, JACK or ALSA for sound, and to X11 or Wayland for the interface.</p></div>
+      </details>
+      <details>
+        <summary>Can I use my Windows plugins?</summary>
+        <div class="a"><p>Often, yes. Windows VST3 plugins such as Kontakt or Nexus run through Wine and <a href="https://github.com/robbert-vdh/yabridge">yabridge</a>; Baccan finds your Wine prefixes and registers the plugins for you. Results depend on the plugin and on your Wine and yabridge versions, and some combinations have known quirks (see the <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/USER_GUIDE.md#4-plugins-clap-vst3-windows-plugins">user guide</a>).</p><p>Native Linux CLAP and VST3 plugins need nothing extra. VST2 plugins are not supported.</p></div>
+      </details>
+      <details>
+        <summary>What does “alpha” mean here?</summary>
+        <div class="a"><p>It works and it is used to make music, but features are still arriving, rough edges are expected and the project file format may change between versions. Keep backups of projects you care about.</p></div>
+      </details>
+      <details>
+        <summary>What license is it under?</summary>
+        <div class="a"><p>The GNU General Public License v3.0. It is free software: you can use it, study it, change it and share it. It is free to download and will stay free.</p></div>
+      </details>
+      <details>
+        <summary>Do I need AI to use it? What does the MCP server do?</summary>
+        <div class="a"><p>No. The MCP server is an optional control interface: it lets an assistant (or a script) inspect and change the open session, through the same undoable command path as the mouse. It listens on a local Unix socket, and on a local HTTP port only if you enable it in Settings. What an assistant does with the connection is up to the assistant you choose to connect.</p></div>
+      </details>
+      <details>
+        <summary>Can I open my FL Studio projects?</summary>
+        <div class="a"><p>Yes, as a conversion. FL Studio plugins do not run on Linux, so each channel is mapped to the closest Baccan instrument, and a report lists everything that was approximated or skipped. The import has been tried on projects from FL Studio 12.3 to 26.1, and it is a single undo step.</p></div>
+      </details>
+      <details>
+        <summary>Does it run on Wayland?</summary>
+        <div class="a"><p>Yes, with a caveat. Baccan uses X11/XWayland by default, also on Wayland sessions, because plugin editors need X11. A native Wayland mode is available in Settings, with some limitations described in the <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/UI_WINDOWING.md#native-wayland-m19-opt-in">windowing notes</a>.</p></div>
+      </details>
+      <details>
+        <summary>How can I help?</summary>
+        <div class="a"><p>Report bugs, share ideas, send a pull request, or buy a coffee on <a href="https://ko-fi.com/daino_selvatico">Ko-fi</a>. The <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/CONTRIBUTING.md">contributing guide</a> explains the conventions.</p></div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="contribute">
+  <div class="wrap center">
+    <p class="kicker">Built in the open</p>
+    <h2>Help shape it.</h2>
+    <p class="sub">Baccan Studio is free and will stay free. Bug reports, ideas and pull requests are welcome, and so is a coffee if you want to help with the time it takes.</p>
+    <div class="cta" style="margin-top:0">
+      <a class="btn" href="https://github.com/Baccan-Audio/baccan-studio/issues">Report an issue</a>
+      <a class="btn" href="https://github.com/Baccan-Audio/baccan-studio/blob/main/CONTRIBUTING.md">Contribute</a>
+      <a class="btn primary" href="https://ko-fi.com/daino_selvatico">Support on Ko-fi</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Baccan Studio · GPL-3.0 · Made in Genoa (in spirit)</span>
+    <span class="links">
+      <a href="https://github.com/Baccan-Audio/baccan-studio">GitHub</a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/USER_GUIDE.md">User guide</a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/ROADMAP.md">Roadmap</a>
+      <a href="https://ko-fi.com/daino_selvatico">Ko-fi</a>
+    </span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var nav = document.getElementById("nav");
+  function onScroll() { nav.classList.toggle("scrolled", window.scrollY > 8); }
+  window.addEventListener("scroll", onScroll, { passive: true }); onScroll();
+  var els = document.querySelectorAll(".reveal");
+  if (!("IntersectionObserver" in window)) { els.forEach(function (e) { e.classList.add("in"); }); return; }
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (en) { if (en.isIntersecting) { en.target.classList.add("in"); io.unobserve(en.target); } });
+  }, { threshold: 0.12 });
+  els.forEach(function (e) { io.observe(e); });
+})();
+</script>
+</body>
+</html>

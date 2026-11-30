@@ -1,6 +1,7 @@
 #include "audio/recording_session.hpp"
 #include "core/asset_cache.hpp"
 
+#include "core/clip_channels.hpp"
 #include "core/wav_io.hpp"
 
 #include <algorithm>
@@ -33,8 +34,33 @@ std::size_t commit_midi_take(core::CommandBus& bus, const AudioEngine::RecordedM
         n.length_beats = std::max(0.0625, end - o.start);
         notes.push_back(n);
     };
+    // M26: controller streams (CC, pitch bend, channel pressure) become lanes of the clip
+    std::vector<core::ControllerLane> lanes;
+    const auto lane_for = [&](core::ControllerKind kind, std::uint8_t number) -> core::ControllerLane& {
+        for (core::ControllerLane& l : lanes) {
+            if (l.same_target(kind, number)) {
+                return l;
+            }
+        }
+        lanes.push_back({kind, kind == core::ControllerKind::CC ? number : std::uint8_t{0}, {}});
+        return lanes.back();
+    };
+    using Kind = AudioEngine::MidiCaptureEvent::Kind;
     for (const auto& ev : take.events) {
         last_beat = std::max(last_beat, ev.beat);
+        if (ev.kind != Kind::Note) {
+            const core::ControllerKind ck = ev.kind == Kind::PitchBend ? core::ControllerKind::PitchBend
+                                            : ev.kind == Kind::ChannelPressure ? core::ControllerKind::ChannelPressure
+                                                                               : core::ControllerKind::CC;
+            core::ControllerLane& lane = lane_for(ck, ev.key);
+            const double rel = ev.beat - clip_start;
+            if (!lane.points.empty() && rel - lane.points.back().beat < 1e-6) {
+                lane.points.back().value = ev.velocity; // same instant: the later value wins
+            } else {
+                lane.points.push_back({0, rel, ev.velocity});
+            }
+            continue;
+        }
         if (ev.on) {
             open.push_back({ev.key, Open{ev.beat, ev.velocity}});
         } else if (const auto it = std::ranges::find_if(open, [&](const auto& o) { return o.first == ev.key; });
@@ -52,6 +78,14 @@ std::size_t commit_midi_take(core::CommandBus& bus, const AudioEngine::RecordedM
             return abs_start < session.punch_start || abs_start >= session.punch_end;
         });
     }
+    if (session.punch) {
+        for (core::ControllerLane& l : lanes) {
+            std::erase_if(l.points, [&](const core::ControllerPoint& p) {
+                return clip_start + p.beat < session.punch_start || clip_start + p.beat >= session.punch_end;
+            });
+        }
+    }
+    std::erase_if(lanes, [](const core::ControllerLane& l) { return l.points.empty(); });
     if (notes.empty()) {
         return 0;
     }
@@ -62,9 +96,12 @@ std::size_t commit_midi_take(core::CommandBus& bus, const AudioEngine::RecordedM
     for (const auto& n : notes) {
         end = std::max(end, n.start_beat + n.length_beats);
     }
+    for (const auto& l : lanes) {
+        end = std::max(end, l.points.back().beat);
+    }
     end = std::max(end, last_beat - clip_start);
     const double length = std::max(1.0, std::ceil(end)); // whole beats
-    return bus.create_midi_clip(take.track_id, "MIDI take", clip_start, length, std::move(notes)) != 0U ? 1U : 0U;
+    return bus.create_midi_clip(take.track_id, "MIDI take", clip_start, length, std::move(notes), std::move(lanes)) != 0U ? 1U : 0U;
 }
 
 } // namespace
@@ -111,6 +148,7 @@ std::size_t start_recording(AudioEngine& engine, core::CommandBus& bus, Recordin
     const auto& tp = bus.model().transport;
     session = {};
     session.active = true;
+    session.tempo = tp.tempo_map();
     session.punch = options.punch && tp.loop_end_beats > tp.loop_start_beats;
     session.punch_start = tp.loop_start_beats;
     session.punch_end = tp.loop_end_beats;
@@ -150,6 +188,9 @@ std::size_t start_recording(AudioEngine& engine, core::CommandBus& bus, Recordin
 std::size_t stop_recording_and_commit(AudioEngine& engine, core::CommandBus& bus,
                                       RecordingSession& session,
                                       const std::filesystem::path& directory) {
+    if (!session.active) {
+        return 0; // a capture this session did not start (the sampler's) is not its to stop
+    }
     engine.submit_command(EngineCommand::make_recording(false));
     auto takes = engine.stop_recording();
     auto midi_take = engine.stop_midi_capture();
@@ -211,15 +252,25 @@ std::size_t stop_recording_and_commit(AudioEngine& engine, core::CommandBus& bus
         std::ranges::replace_if(base, [](char c) { return c == '/' || c == '\\'; }, '_');
         const std::filesystem::path wav = directory / (base + " " + std::to_string(stamp) + "-" +
                                                        std::to_string(take.track_id) + ".wav");
-        if (!core::write_wav_file(wav, buf.samples_l.data(), buf.samples_r.data(),
-                                  buf.frame_count(), buf.sample_rate)) {
+        // A mono input is on both channels: store one (loading restores both, nothing is lost).
+        const bool written =
+            core::is_dual_mono(buf)
+                ? core::write_mono_wav_file(wav, buf.samples_l.data(), buf.frame_count(), buf.sample_rate)
+                : core::write_wav_file(wav, buf.samples_l.data(), buf.samples_r.data(), buf.frame_count(),
+                                       buf.sample_rate);
+        if (!written) {
             continue;
         }
         const double length = std::max(
             0.25, tempo.beat_at_seconds(tempo.seconds_at(start) +
                                         static_cast<double>(buf.frame_count()) / sample_rate) - start);
+        // D-022: the take follows the tempo it was played to. A tempo edited during the take leaves
+        // no single description of it: it then keeps its own speed (the user can set the BPM).
+        const bool steady = s.tempo.base_bpm() == tempo.base_bpm() && s.tempo.tempo_points() == tempo.tempo_points();
+        core::SourceTempo made_at = core::source_tempo_from_project(
+            s.tempo, s.tempo.seconds_at(start), static_cast<double>(buf.frame_count()) / sample_rate);
         if (bus.create_audio_clip(take.track_id, wav.stem().string(), start, length, wav.string(),
-                                  std::move(take.buffer)) != 0U) {
+                                  std::move(take.buffer), 0.0, 1.0, true, std::move(made_at), steady) != 0U) {
             ++created;
         }
     }

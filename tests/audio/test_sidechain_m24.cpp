@@ -4,6 +4,7 @@
 #include "core/project_io.hpp"
 #include "core/project_session.hpp"
 #include "plugins/clap_host.hpp"
+#include "plugins/vst3_host.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -236,4 +237,41 @@ TEST_CASE("CLAP hosting: a plugin with a second input port gets the sidechain ke
     };
     CHECK(run(false) == Approx(0.4F));         // key port fed with silence: untouched
     CHECK(run(true) == Approx(0.04F));         // the key opens the duck
+}
+
+TEST_CASE("VST3 hosting: an auxiliary input bus is the sidechain and the latency is reported",
+          "[plugins][m24][sidechain][vst3]") {
+    const std::string path = std::string(BACCAN_TEST_SIDECHAIN_DIR) + "/test_vst3_sidechain.vst3";
+    auto host = baccan::plugins::Vst3Host::create(path);
+    REQUIRE(host != nullptr);
+    CHECK(host->kind() == baccan::audio::DeviceKind::AudioEffect);
+    REQUIRE(host->supports_sidechain());
+    host->activate(48000.0, 256);
+    CHECK(host->latency_samples() == 100U);
+
+    constexpr std::uint32_t n = 256;
+    std::array<float, n> in{};
+    std::array<float, n> key{};
+    in.fill(0.4F);
+    key.fill(0.8F);
+    std::array<float, n> out_l{};
+    std::array<float, n> out_r{};
+    const auto run = [&](bool with_key) {
+        baccan::audio::ProcessContext ctx{};
+        ctx.in_l = in.data();
+        ctx.in_r = in.data();
+        ctx.out_l = out_l.data();
+        ctx.out_r = out_r.data();
+        ctx.nframes = n;
+        ctx.sample_rate = 48000.0;
+        if (with_key) {
+            ctx.sidechain_l = key.data();
+            ctx.sidechain_r = key.data();
+        }
+        host->process(ctx);
+        return out_l[n - 1];
+    };
+    CHECK(run(false) == Approx(0.4F)); // the aux bus gets silence: untouched
+    CHECK(run(true) == Approx(0.04F)); // the key ducks it
+    CHECK(run(false) == Approx(0.4F)); // and the effect lets go again
 }

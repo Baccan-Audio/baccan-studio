@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,6 +34,15 @@ public:
     void draw() override;
 
     /// Sample folders from Settings → Library (empty = defaults). Triggers a rescan.
+    /// The sample save folder, always scanned in addition to the library roots.
+    void set_save_root(std::filesystem::path root) {
+        save_root_ = std::move(root);
+        samples_scanned_ = false;
+    }
+    /// Scan again on the next frame (after a sample was saved).
+    void rescan_samples() noexcept { samples_scanned_ = false; }
+    /// "Libraries..." button: opens the Library settings page.
+    void set_open_libraries_handler(std::function<void()> handler) { open_libraries_ = std::move(handler); }
     void set_sample_roots(std::vector<std::filesystem::path> roots) {
         custom_roots_ = std::move(roots);
         samples_scanned_ = false;
@@ -79,6 +89,8 @@ private:
     std::vector<SampleEntry> samples_;
     std::vector<PresetEntry> presets_;
     std::vector<std::filesystem::path> custom_roots_;
+    std::filesystem::path save_root_;
+    std::function<void()> open_libraries_;
 };
 
 } // namespace baccan::ui

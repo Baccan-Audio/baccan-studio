@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-20 · **Current milestone:** **M23 — Expressive editing** (`v0.4.0-alpha.4`); M22 done (`v0.4.0-alpha.2`), VST3 controllers on `main` (`v0.4.0-alpha.3`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
+**Last updated:** 2026-11-25 · **Current milestone:** **M23 — Expressive editing** (`v0.4.0-alpha.4`); M22 done (`v0.4.0-alpha.2`), VST3 controllers on `main` (`v0.4.0-alpha.3`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
 
 ## Legend
 
@@ -75,6 +75,10 @@ flowchart LR
 | M21 — Containers & codecs: `.baccan` archive with embedded audio, wide audio input, more export formats | `v0.4.0-alpha.1` | 🟢 done |
 | M22 — Everyday editing: clip split/copy/trim/fades, tracks, quantize, MIDI input & recording, user presets | `v0.4.0-alpha.2` | 🟢 done |
 | M23 — Expressive editing: glide (slide) notes, "Reset" and "Type value" on every control, merge clips | `v0.4.0-alpha.4` | 🟡 current (implemented, release checks pending) |
+| M27, M28 — Generative AI inside the app (ACE-Step) | — | 🔴 removed (2026-11-30, D-027) |
+| M30 — Baccan Sampler (one sampling engine, first face) | unreleased | 🟡 implemented; not tried by hand or heard |
+| M31 — Preset player (name TBD) and sound packs on the same engine | unreleased | 🟡 implemented; not heard |
+| M32 — Sound catalogue, first packs and authoring tools | unreleased | 🟡 catalogue done; packs and tools planned |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -98,14 +102,14 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 - [x] README with vision and *Baccàn* etymology
 - [x] Roadmap, changelog, contributing guide, AGENTS.md
 - [x] Initial technical docs in `docs/`
-- [x] License: **GPL-3.0** (see [DECISIONS.md](docs/DECISIONS.md#d-001))
+- [x] License: **GPL-3.0** (see [DECISIONS.md](docs/DECISIONS.md#d-001--license-gpl-30))
 - [x] `.gitignore`, `.editorconfig`
 - [x] Canonical `SPEC.md` in English (structured from `docs/reference/spec-v0.1-originale.txt`)
 - [x] GitHub milestones and issues mirroring this roadmap
 - [x] CI workflow skeleton (GitHub Actions)
 - [x] `.clang-format`, `.clang-tidy`, `CMakePresets.json`
-- [x] Choose the test framework: Catch2 v3 ([D-003](docs/DECISIONS.md#d-003))
-- [x] Choose the M1 rendering backend: OpenGL first ([D-002](docs/DECISIONS.md#d-002))
+- [x] Choose the test framework: Catch2 v3 ([D-003](docs/DECISIONS.md#d-003--test-framework))
+- [x] Choose the M1 rendering backend: OpenGL first ([D-002](docs/DECISIONS.md#d-002--rendering-backend-for-m1))
 
 ---
 
@@ -115,7 +119,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 - [x] `CMakeLists.txt` with `baccan-studio` target, C++20, Ninja, `-Wall -Wextra -Werror` on project targets only
 - [x] Dependencies via FetchContent: SDL3, Dear ImGui (*docking branch*), nlohmann/json, test framework
-- [x] Rendering backend: OpenGL 4.6 core with 3.3 fallback ([D-002](docs/DECISIONS.md#d-002))
+- [x] Rendering backend: OpenGL 4.6 core with 3.3 fallback ([D-002](docs/DECISIONS.md#d-002--rendering-backend-for-m1))
 - [x] `AppShell`: SDL3 + ImGui loop with `DockingEnable` + `ViewportsEnable`
 - [x] Optional X11 backend forcing under Wayland (`SDL_HINT_VIDEO_DRIVER="x11"`), configurable
 - [x] Custom dark high-contrast theme (`theme.cpp`), crisp fonts
@@ -175,7 +179,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 - [x] PianoRollView detachable to a separate window
 - [x] Insert, delete, resize notes; edit velocity; real-time playback
 - [x] Loop region on the Timeline
-- [x] Offline render / **export to WAV** ([D-008](docs/DECISIONS.md#d-008))
+- [x] Offline render / **export to WAV** ([D-008](docs/DECISIONS.md#d-008--first-playable-gate-built-in-devices-and-wav-export))
 
 ### Acceptance — M3 / First Playable
 
@@ -341,8 +345,8 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 **Goal:** `AiDspWorkerPool` for asynchronous audio analysis and music intelligence, plus LUFS/spectral telemetry exposed to AI agents via MCP for autonomous smart mixing.
 
 - [x] Real-time loudness (LUFS / True Peak) & 3-band spectral energy analyzer per strip exposed via `baccan://mixer/analysis`
-- [x] `AiDspWorkerPool` asynchronous background job queue with progress reporting
-- [x] Built-in DSP **Audio-to-MIDI** (pitch/onset detection) and **Stem Separation** (harmonic/percussive + mid/side/band separation + ONNX hook) callable from UI, MCP (`ai_audio_to_midi`, `ai_separate_stems`, `ai_auto_mix`), and CLI
+- [x] `AiDspWorkerPool`: synchronous, model-free DSP helpers (audio-to-MIDI, band split, auto-mix plan). *Correction (2026-11-24):* the in-process queue that used to live here had no progress value and no cancel, and was removed
+- [x] Built-in DSP **Audio-to-MIDI** (pitch/onset detection) and **Stem Separation** (a 3-band frequency split; *correction:* it is a filter, not instrument separation, and there is no ONNX hook — the MCP result is now labelled `method: "band_split"`) callable from UI, MCP (`ai_audio_to_midi`, `ai_separate_stems`, `ai_auto_mix`), and CLI
 
 ### Acceptance — M11
 
@@ -359,7 +363,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 - [x] **MIDI:** list of MIDI input ports with per-device enable (or "connect all"), persisted and re-applied on start/hot-plug restart
 - [x] **Plugins:** extra CLAP/VST3 search paths, out-of-process scan toggle, background rescan with progress, cache info and crashed/failed list
 - [x] **Plugins / Wine:** automatic detection of Windows plugins installed in Wine prefixes (`~/.wine`, `$WINEPREFIX`, `~/.local/share/wineprefixes/*`, Bottles, Lutris), status of the yabridge bridge (`yabridgectl` config) and one-click *Add to yabridge & sync*; bridged output folders are scanned automatically
-- [x] **MCP / AI:** enable/disable the server (SPEC AI-4), custom socket path, **local HTTP transport** on `127.0.0.1` (Streamable HTTP `POST /mcp` + legacy SSE `GET /sse`, SPEC AI-2), live status
+- [x] **MCP:** enable/disable the server (SPEC AI-4), custom socket path, **local HTTP transport** on `127.0.0.1` (Streamable HTTP `POST /mcp` + legacy SSE `GET /sse`, SPEC AI-2), live status
 - [x] **Interface & video:** video driver (X11/auto/Wayland), VSync, UI scale, reset layout; renderer selector placeholder for M13
 - [x] **Library:** Browser folders and FLP sample folders
 - [x] MCP resource `baccan://settings` + tool `settings_set`; CLI `baccan_ctl.py settings [get|set]`
@@ -376,7 +380,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ## M13 — Vulkan renderer (`v0.3.0-alpha.2`)
 
-**Goal:** Vulkan rendering backend with OpenGL fallback (SPEC ST-6, [D-010](docs/DECISIONS.md#d-010)), selectable in Settings.
+**Goal:** Vulkan rendering backend with OpenGL fallback (SPEC ST-6, [D-010](docs/DECISIONS.md#d-010--vulkan-renderer-with-opengl-fallback-m13)), selectable in Settings.
 
 - [x] `ui::Renderer` abstraction behind `AppShell` (OpenGL and Vulkan implementations)
 - [x] Vulkan instance/device/swapchain via SDL3, ImGui Vulkan backend with multi-viewport (detached panels)
@@ -541,7 +545,7 @@ Five stages, each its own commit (green release + asan builds, tests, MCP / CLI,
 ### Acceptance — M24
 
 - [x] Clean build on all presets (release, debug, asan, no-FFmpeg: 185 / 185 / 185 / 184 tests green) and from a fresh clone (local submodule commits), MCP / CLI for every feature, docs and CHANGELOG updated
-- [x] `baccan-fx` and `main` pushed, tag `v0.4.0-alpha.5`; still open: VST3 sidechain / latency untested with a real plugin, CI never run
+- [x] `baccan-fx` and `main` pushed, tag `v0.4.0-alpha.5`; open items since fixed: Vulkan crash on desktops, VST3 sidechain / latency test, CI reproduced locally (see PROGRESS)
 
 ## M25 — Musical structure (`v0.4.0-alpha.6`)
 
@@ -550,7 +554,7 @@ Five stages, each its own commit (green release + asan builds, tests, MCP / CLI,
 - [x] **Stage 1 — Tempo map and time-signature changes.** `core::TempoMap` (tempo points with optional linear ramps, exact beat <-> seconds <-> samples), time-signature changes on bar boundaries, `TransportModel` keeps `bpm` as the tempo at beat 0 so old projects are unchanged; the engine (transport, MIDI / audio scheduling, metronome, recording, offline export) uses the map; a tempo / signature lane in the Timeline ruler; MCP `tempo_set_point` / `tempo_delete_point` / `signature_set`, CLI
 - [x] **Stage 2 — MIDI import / export.** Standard MIDI File (SMF 0 / 1) writer and reader (tracks to Instrument tracks and clips, tempo and signature to the map, program / track names), File menu, MCP `midi_import` / `midi_export`
 - [x] **Stage 3 — Automation editor and recording.** Pick any parameter (strip, plugin, send, tempo) for a lane from a menu instead of the fixed cycle, curve editing (add, move, delete points), send-level lanes, automation recording (write / touch) from knob moves; curve shapes and latch are follow-ups
-- [x] **Stage 4 — CC and pitch-bend lanes** in MIDI clips (model, Piano Roll lanes, playback to every instrument, SMF round trip); aftertouch would need a new event type in every instrument and submodule, and recording controllers into lanes is a follow-up
+- [x] **Stage 4 — CC and pitch-bend lanes** in MIDI clips (model, Piano Roll lanes, playback to every instrument, SMF round trip); channel aftertouch followed in M26 (new event type; polyphonic pressure not done), and recording controllers into lanes is a follow-up
 - [x] **Stage 5 — MIDI learn.** Right-click a knob or fader, move a hardware control, and it is mapped (stored in the project); mapping list and removal; MCP `midi_learn_*`
 - Out of scope: swing / groove / humanize, scale tools, warp markers, per-track MIDI input routing. Known limits to document: audio clips pre-stretched at import do not follow later tempo changes.
 
@@ -559,12 +563,211 @@ Five stages, each its own commit (green release + asan builds, tests, MCP / CLI,
 - [x] Clean build on all presets (release, debug, asan: 218 / 218, no-FFmpeg 217 / 217) and from a fresh clone (218 / 218), MCP / CLI for every feature, docs and CHANGELOG updated; the demo + split / varispeed audio-clip render is still bit-identical to the one made before the tempo-map change
 - [x] `main` pushed, tag `v0.4.0-alpha.6`; no submodule changed in M25
 
+## M26 — Analysis and editing tools (`v0.4.0-alpha.7`)
+
+- [x] **Aftertouch** (channel pressure) end to end, controllers recorded into MIDI takes, Master strip first in the mixer, default layout from the maintainer's window
+- [x] **Editors drawn by the host for first-party devices** (D-018) and the first two: **Baccan Spectrum** (FFT analyzer) and **Baccan Scope** (waveform, Mid / Side, XY goniometer); presets, MCP / CLI parity, tests
+- [x] **More analyzers:** **Baccan Vectorscope** (goniometer / polar, correlation with history, balance, width), a scrolling **spectrogram** as a view of Baccan Spectrum (it shares FFT, channel, range and frequency axis), **Baccan Meter** (peak / RMS bars, hold, reset, sample and true peak, overs), **zoom and freeze** in Baccan Scope; MCP `plugin_open_editor`; tests on known signals, pass-through bit-exact, headless editor tests. Seen only in screenshots driven by the ALSA null device: not yet used by hand or listened to
+- [ ] **Baccan Tune (pitch and time editor, working name).** Clip editor (decided), design in [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md). Stages: (1) monophonic pitch tracking and note segmentation (YIN / pYIN), (2) the note-blob editor window (pitch, timing, vibrato and formant tools, undoable), (3) pitch shifting and time stretching with a chunked **live preview** (phase vocoder with transient and formant handling, PSOLA for voices), (4) clip integration with **playback from the timeline** in sync with the other tracks, cache, freeze / bounce, (5) **harmony tools** with a *Create harmony track* button, (6) polyphonic detection as a research stage
+  - [x] **Stage 1 — analysis library** (`src/tune/`, static library `baccan_tune`, no UI / engine dependency): pYIN pitch tracker with HMM / Viterbi smoothing, note segmentation (hysteresis, glides, level-dip splits, onset / release growth), vibrato rate / depth, drift, deviation; `analyze()` with cancel / progress hooks and stereo helpers; 31 tests on synthetic signals (`[tune]`, `ctest -L tune`) and the `baccan_tune_report` cents-error table — see [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#stage-1-the-analysis-library)
+  - [x] **Stage 2 — editor window and undoable note edits** (original audio only): edit model in `src/tune/edit.*` (notes in source time, scales, split / merge / correct, time map and render frames for stage 3), saved on the clip only when edited, CommandBus commands with coalesced drags, clip split / merge / duplicate consistent, background analysis with progress / cancel / disk cache, **Pitch Editor** panel (note blobs, pitch curves, ghosts, waveform and overview, smooth zoom, playhead, pitch / time / split tools, inspector, correct pitch, scales, shortcuts), MCP `tune_*` and CLI `tune ...`; tests `ctest -L tune` and `-L ui` — see [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#stage-2-the-editor-and-the-edit-model). Not yet tried on real recordings
+  - [x] **Stage 3 — renderer and live preview**: TD-PSOLA for voiced audio (formant shift), similarity-search overlap-add with locked onsets for moved unvoiced audio, silence for pulled-apart notes; only edited segments are processed (the rest is bit identical) and any chunking renders the same samples; a worker publishes versions into a per-clip slot (atomic swap, 12 ms crossfade, graveyard), preview window for long changes, latest-wins cancellation — measured quality and latency in [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#stage-3-the-renderer-and-the-live-preview) (D-020). **Not yet judged by ear, synthetic voices only**
+  - [x] **Stage 4 — clip integration**: timeline playback, editor Play / Solo, export / stems / freeze / bounce / Save as sample, split / trim / merge / duplicate / undo, rebuilt after load, "rendering" indicator, MCP render status and `tune wait`
+  - [x] **Stage 5 — harmony tools**: *Harmony...* in the editor with a *Create harmony track* button: voices by steps of the key, octaves or semitones, presets, level / pan / formant, seeded timing and tuning variation, optional group; key suggested from the project's MIDI, the clip's scale or the melody and editable, voices fitted to the project's chords; each voice a new audio track with an editable pitch-edited copy of the clip, all in one undo step; MCP `tune_suggest_harmony` / `tune_create_harmony`, CLI `tune harmony` — [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#stage-5-harmony-tools) (D-021). **Not yet judged by ear, synthetic voices only**
+  - [ ] Stage 6 (polyphonic research)
+- Out of scope for M26: ARA, third-party plugin editors drawn with ImGui
+
+---
+
+## M27 and M28 — generative AI inside the app: removed (2026-11-30)
+
+Built and then removed before any release: the results were not usable
+([D-027](docs/DECISIONS.md#d-027--no-generative-ai-inside-the-application-unreleased)). What stays is the
+**harmony analysis** (`src/core/harmony_analysis.*`, `src/core/project_harmony.*`): key with confidence and
+chords per bar, served by `baccan://analysis/harmony` and `baccan_ctl.py harmony`, and used by Baccan Tune's
+harmony voices.
+
+---
+
+## M29 — Drum pad samples (unreleased)
+
+The pad sample slot of the drum machine (listed in M9) had no caller, so any WAV (recorded or saved from a clip) could not become a drum sound.
+
+- [x] **Pad samples in the project:** assign / clear per pad through the `CommandBus` (one undo step), saved in the project and embedded in `.baccan` (D-014), a missing file keeps its reference and plays the synth voice
+- [x] **Real-time safe sample slots** in `baccan-drums` (atomic hand-over, lock-free retire queue) and per-pad Gain / Tune / Start / Decay parameters
+- [x] **Clean-up helpers** (`src/core/sample_processing.*`): DC removal, trim, normalise, fades; optional and non-destructive
+- [x] **UI:** pad editor in the Device Rack (load, Browser drag and drop, clear, audition, file name)
+- [x] **MCP / CLI:** `drums_set_pad_sample`, `drums_clear_pad_sample`, `baccan://drums/pads`, `baccan_ctl.py drums`
+- [ ] Root-key detection
+- [ ] Push the `baccan-drums` commit (branch `pad-samples`, local only) before the superproject pointer is pushed
+
+### Acceptance — M29
+
+- [x] A WAV can be assigned from MCP and the CLI, one undo step restores the synth voice, the assignment survives save / load with the source deleted, no real-time allocation; clean `-Werror` release build, full `ctest` green, the new tests under AddressSanitizer
+- [ ] Tried by hand: load by dialog and by drag and drop, audition, listen to the samples and parameters
+
+## Audio follows the project tempo (unreleased)
+
+D-022: a take recorded at 120 BPM stayed unchanged when the project went to 144.
+
+- [x] Audio made in the application remembers its tempo and follows the project's, tempo map included; imported files and existing projects unchanged
+- [x] Clip menu *Tempo*, `clip_set_tempo`, `baccan_ctl.py clip tempo`: follow or natural, keep pitch or not, source BPM (one undo step)
+- [x] Background stretching with an in-time stand-in; export equals playback; attacks kept whole
+- [ ] Tried by hand and judged by ear on real recordings
+- [ ] Warp markers for takes that drifted; a better stretch for chords and large ratios
+
+### Acceptance
+
+- [x] Clean `-Werror` release build, full `ctest` green
+- [ ] Tried by hand
+
+---
+
+## Voice processor and graphical equalizer (unreleased)
+
+Maintainer request (2026-11-25): reduce the noise of S, P and similar sounds in speech, and give the equalizer a professional graphical editor. See [docs/VOICE_AND_EQ.md](docs/VOICE_AND_EQ.md) and D-023.
+
+- [x] **Baccan Voice** (`baccan.voice`): dynamic de-esser and de-plosive, high-pass, gate, compressor, tone, *Listen*, meters, presets, editor
+- [x] **Baccan Equalizer:** response curve, draggable nodes, live spectrum; six parametric bands appended, old settings bit exact
+- [x] Tests with measured results (DSP, real-time safety, MCP, offline export, CLAP, editors driven headless)
+- [ ] Judged by ear on real voices; editors used with a real mouse
+- [ ] Push the `baccan-fx` commit (branch `voice-eq`, local only) before the superproject pointer is pushed
+
+---
+
+## Audio Editor (unreleased)
+
+Design: [docs/AUDIO_EDITOR.md](docs/AUDIO_EDITOR.md), D-024. Requested by the maintainer: an Edison-like editor outside the mixer.
+
+- [x] Editor window on one audio clip (*Edit audio...*, double-click): waveform down to single samples, sample-accurate selection, looped preview, measurements; compact layout with menus in small panels
+- [x] Trim, split, selection to new clip, cut / copy / paste / delete, silence, fades, gain, normalize (peak, LUFS), remove DC, reverse, mono, print pitch edits, save as sample; one undo step each, files never overwritten, background processing
+- [x] MCP / CLI parity; tests `[audio-edit]`
+- [x] Clips that follow the tempo (D-022): offset and length stay beats of the take, tempo changes of the source move with the audio
+- [ ] Tried by hand: real mouse, real recordings, listening to the preview and the loop
+- [ ] Release old audio from the undo history and clean up unused edit files (long takes cost about 230 MB per edit for ten minutes of stereo)
+
+---
+
+## M30 — Baccan Sampler: one sampling engine, first face (unreleased)
+
+Maintainer request (2026-11-25): two instruments (a drum machine and a basic synth) are too few. The agreed design is
+**one sampling engine with two faces**: the sampler first (M30), then a preset player with sound packs on the same
+engine (M31), then the first packs and the authoring tools (M32). Design: [docs/SAMPLER.md](docs/SAMPLER.md), D-025.
+
+- [x] **Engine** (host-free, `plugins/baccan-synth/include/baccan_sampler/`): zones (key and velocity range, root key,
+  tune, gain, pan, start / end, forward and until-release loops with crossfade, one-shot or gated, reverse), polyphony,
+  band-limited interpolation, amp and filter envelopes, multimode filter, choke groups, round robin, mono / legato and
+  glide, pitch bend, sustain pedal, glide notes; immutable sample programs swapped real-time safely
+- [x] **Instrument** `baccan.sampler`: self-describing parameters, factory presets, zones in the project through the
+  `CommandBus` (one undo step each), saved and embedded in `.baccan` (D-014)
+- [x] **Sound in:** file dialog, Browser drag and drop, *Send to Sampler* from an audio clip, recording on the fly
+  (audio input, live Master, offline resample of a track or the Master) with auto trim and root key detection
+- [x] **Editing:** waveform in the instrument for start / end / loop points; a zone's audio opens in the existing Audio
+  Editor (no second editor)
+- [x] **Modes:** Classic (one sample across the keyboard), Slice (transients, beats or equal parts mapped to keys,
+  optional MIDI clip), Zones (multisample mapping UI)
+- [x] **Credits (every plugin of ours credits the original authors):** author, source and licence on every sample
+  (sampler zones and drum pads), saved in the project, filled automatically for recordings, resamples and sent clips,
+  editable, readable over MCP / CLI and shown in the instrument (*About*)
+- [x] **Sound shaping:** filter types with their envelope, drive, two LFOs with shapes and fade-in, a four-slot
+  modulation matrix (velocity, key, envelopes, LFOs, wheel, pressure, random to pitch, filter, level, pan, sample
+  start, LFO rates, drive), the track's effects reachable from the instrument
+- [x] **Interface:** waveform-centred window with drawn envelopes, filter curve and LFO shapes, a wide and a narrow layout
+- [x] **MCP / CLI:** `sampler_*` tools, `baccan://sampler/zones`, `tools/baccan_ctl.py sampler`
+- [ ] Push the `baccan-synth` commit (branch `sampler`, local only) before the superproject pointer is pushed
+
+Left out of M30 on purpose (candidates): tempo-synced LFOs and delay times, real-time time stretching / granular
+playback, per-zone envelopes and filters, ping-pong loops, a third (modulation) envelope, more matrix slots,
+bit crushing, disk streaming, credits on audio clips (bounced audio does not carry them yet), loading, resampling and
+slicing on a worker thread, opening the sampler window floating at a larger size.
+
+### Acceptance — M30
+
+- [x] Engine tests with exact samples: unity pitch playback bit for bit, loop points, crossfade, reverse, envelopes,
+  velocity layers, round robin, choke groups; no real-time allocation while zones are swapped during playback
+- [x] Interpolation quality measured (transposition error and aliasing level) and written down
+- [x] A sampler project survives save / reopen with the source files deleted; undo restores every zone change in one step
+- [x] Credits survive save / reopen, slicing and audio edits, and are listed by MCP, the CLI and the window
+- [x] Each modulation destination has a test that measures its effect; with every new amount at zero the output is unchanged
+- [x] Load, send, record, slice and zone editing work from MCP and the CLI
+- [x] Clean `-Werror` release build, full `ctest` green, silent screenshot of the instrument checked
+- [ ] Tried by hand: real mouse, dialog, drag and drop, a real microphone, and listened to
+
+---
+
+## M31 — Preset player on the sampling engine, sound packs (unreleased; the player's name is TBD)
+
+The second face of the M30 engine: pick a sound, tweak a few controls, play. No zone editing. See [docs/PLAYER.md](docs/PLAYER.md), D-026.
+
+- [x] **WAV `smpl` chunk:** read loop points and root note when a sample is loaded (single-cycle waveform sets rely on
+  them); done on the M30 branch
+- [x] **Pack format:** a folder with a manifest (`pack.json`) listing instruments, their zones and, for **every sample**,
+  its source (URL or description, with the commit or version), author and licence, and any request of the authors; a
+  pack without that data is refused
+- [x] **SFZ subset import** (`sample`, key and velocity ranges, `pitch_keycenter`, `tune` / `transpose`, `volume`, `pan`,
+  `offset` / `end`, loop opcodes, `loop_mode`, `seq_length` / `seq_position`, `group` / `off_by`, amp envelope;
+  also `lorand` / `hirand`); unsupported opcodes are reported, never ignored silently
+- [x] **Player instrument** (name TBD): browse packs and instruments, a small set of self-describing macro parameters,
+  per-instrument defaults and presets; the project stores the pack reference and embeds the used samples in `.baccan`
+- [x] **Packs are never kept in git** (neither this repository nor the submodules); user packs live in the data folder
+- [x] MCP / CLI: list packs and instruments, load one, resource with the author, source and licence of every sample in use
+- [x] The player shows the credits of the loaded sound (*About this sound*); projects and presets that use pack samples
+  keep their credits
+
+Left out, candidates for later: release samples and legato, keyswitch switching, controller modulation, per-region
+filters and LFOs, sample streaming (memory is 2-4x the file size), shared audio for mono files, reading a saved
+project's audio off the main thread.
+
+### Acceptance — M31
+
+- [x] A test pack made of generated tones loads, plays the right zone for every key and velocity, and survives save /
+  reopen with the pack removed
+- [x] A manifest without author, source and licence for every sample is refused; the credits shown match the manifest
+- [x] An SFZ file using the supported subset plays like the equivalent manifest; unsupported opcodes are listed
+- [x] Memory use and load time of a 500 MB pack measured
+- [x] Clean `-Werror` release build, full `ctest` green
+- [ ] Tried by hand: real mouse, folder dialogs, a real audio device, and listened to
+
+---
+
+## M32 — Sound catalogue, first sound packs and authoring tools
+
+- [x] **Sound catalogue** for the local CC0 libraries (`assets/sound-catalog/`, `tools/sound_catalog.py`): readable
+  names, categories, presets per category, a level per instrument; broken and redundant programs left out and listed
+  ([docs/SOUND_CATALOG.md](docs/SOUND_CATALOG.md))
+- [x] **Browser by category** in the player, with preset buttons; MCP / CLI by category
+- [ ] Judged by ear: names, categories, presets and levels
+- [ ] **Authoring:** drop a folder, auto-map zones from file names (note names, velocity, round-robin suffixes) or from
+  the detected pitch, batch normalise and trim, loop finder, *Save as pack*
+- [ ] **First packs** from CC0 sources only for now, each sample's author, source and licence recorded in the manifest
+  and shown in the application (credited although CC0 does not require it)
+- [ ] Distribution outside git (release assets or a download manager with consent and checksums)
+
+### Acceptance — M32
+
+- [x] Every catalogued instrument loads, and every preset renders offline without clipping or silence
+- [ ] A folder of named samples becomes a playable pack without editing any file by hand
+- [ ] Every shipped sample has a named author, a verifiable source and its licence in the manifest; a script checks all three
+
 ---
 
 ## Post-0.2 backlog
 
 - [x] **FL Studio project import** (`.flp`, FL 12 → 26): File → Import, `--import-flp`, MCP `project_import_flp`, CLI `import-flp` — see [docs/FLP_IMPORT.md](docs/FLP_IMPORT.md)
 - [x] Own project file type **`.baccan`** (JSON text with a `"format": "baccan-project"` marker; legacy `.baccan.json` still opens, Save migrates through Save As) — D-013
+- [ ] **Windows plugin setup assistant** (Settings → Plugins → Windows plugins): turn the manual Native Instruments recipe in [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md#native-instruments-native-access-2-kontakt-under-wine) into guided steps, so users never need a terminal. Found on 2026-11-23/24 while installing Native Access 2 + Kontakt 8 by hand:
+  - [ ] Create a dedicated prefix per vendor (`~/.wine-ni`, Windows 10)
+  - [ ] Run the vendor installer, then extract the app by hand when the electron-builder NSIS installer loops on "close the app" popups (Native Access: `$PLUGINSDIR/app-64.7z`)
+  - [ ] Offer a newer Wine for apps that crash on the distro Wine (Native Access 2 needs WineHQ wine-staging ≥ 11.22; extract the official `.deb` without root into `~/.local/opt`); back up the prefix before it is upgraded
+  - [ ] Install and auto-start vendor services (NI `NTKDaemonService`, `Start` = 2)
+  - [ ] Register URL handlers for vendor login callbacks (`native-access://`) with a launcher that redirects stdio (see `packaging/wine/native-access/`)
+  - [ ] Apply known DLL overrides (`msvcp140`, `msvcp140_1/_2`, `vcruntime140`, `vcruntime140_1`, `concrt140` → `native,builtin`; Kontakt aborts in the builtin `msvcp140`)
+  - [ ] Install DXVK into the prefix when a Vulkan driver is present (Kontakt 7/8 editors are extremely slow on wined3d); keep a backup of the wined3d DLLs to undo; let the user pick the GPU (`DXVK_FILTER_DEVICE_NAME` in the prefix's `HKCU\Environment`), default = the GPU driving the display, not an eGPU used for compute
+  - [ ] `yabridgectl add` + `sync` the prefix's plugin folders (exists: *Add to yabridge & sync*)
+  - [ ] Decide which Wine runs the plugins when the vendor app needs a newer one (two Wine versions on one prefix cause slow "prefix update" starts)
+- [x] **Plugin scan:** a successful rescan now replaces a binary's stale *Crashed* entry (it used to stay listed next to the good one)
+- [ ] **Plugin scan:** a yabridge plugin killed by the 45 s scan timeout is shown as *Crashed*. Tell the two apart (timeout vs real crash), retry timed-out ones once the prefix is warm, and say "Wine is starting" in the UI
+- [ ] **Assistant or generation inside the app** (later, if at all): the first attempt was removed (D-027); anything new starts from a fresh design, with models made for the task
 - [ ] AUR package, distro packaging
 - [ ] Flatpak (manifest in `packaging/flatpak/`, untested) and Flathub submission
 

@@ -243,3 +243,50 @@ TEST_CASE("Opening an old text project with relative audio and saving it embeds 
     REQUIRE(t->clips[0].audio_buffer != nullptr);
     CHECK(t->clips[0].audio_buffer->frame_count() == buf->frame_count());
 }
+
+TEST_CASE("Container: a frozen track keeps its rendered audio across reopen and save", "[m21]") {
+    const auto dir = fresh_dir("baccan_container_frozen_test");
+    use_private_cache(dir / "cache");
+    const auto original = tone(440.0, 48000, 0.25);
+    const auto rendered = tone(220.0, 48000, 0.25);
+    REQUIRE(write_wav_file(dir / "take.wav", original->samples_l.data(), original->samples_r.data(),
+                           original->frame_count(), original->sample_rate, WavBitDepth::Float32));
+
+    CommandBus bus{make_empty_project()};
+    const auto track = bus.create_track(TrackCategory::Audio, "Audio 1");
+    REQUIRE(bus.create_audio_clip(track, "take", 0.0, 0.5, (dir / "take.wav").string(),
+                                  load_audio_file(dir / "take.wav")) != 0);
+    ClipModel render;
+    render.kind = ClipKind::Audio;
+    render.name = "frozen render";
+    render.length_beats = 0.5;
+    render.audio_buffer = rendered;
+    REQUIRE(bus.freeze_track(track, {render}));
+
+    std::string err;
+    REQUIRE(save_project_file(bus.model(), dir / "frozen.baccan", &err));
+    fs::remove(dir / "take.wav");
+    // Reopen, save to another file, forget every extracted file, and open that one.
+    auto loaded = load_project_file(dir / "frozen.baccan", &err);
+    REQUIRE(loaded.has_value());
+    REQUIRE(save_project_file(*loaded, dir / "second.baccan", &err));
+    fs::remove_all(dir / "cache");
+    auto again = load_project_file(dir / "second.baccan", &err);
+    REQUIRE(again.has_value());
+
+    const TrackModel* t = nullptr;
+    for (const auto& trk : again->tracks) {
+        if (trk.frozen) {
+            t = &trk;
+        }
+    }
+    REQUIRE(t != nullptr);
+    REQUIRE(t->frozen_clips.size() == 1);
+    const ClipModel& kept = t->frozen_clips.front();
+    REQUIRE(kept.audio_buffer != nullptr);
+    CHECK(kept.audio_buffer->frame_count() == rendered->frame_count());
+    CHECK(std::fabs(kept.audio_buffer->samples_l[500] - rendered->samples_l[500]) < 1e-6F);
+    REQUIRE(t->clips.size() == 1); // the original clip is still there for Unfreeze
+    REQUIRE(t->clips.front().audio_buffer != nullptr);
+    CHECK(std::fabs(t->clips.front().audio_buffer->samples_l[500] - original->samples_l[500]) < 1e-6F);
+}

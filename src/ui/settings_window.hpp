@@ -1,5 +1,8 @@
 #pragma once
 
+#include "audio/port_labels.hpp"
+#include "ui/input_picker.hpp"
+
 #include "ai/mcp_server.hpp"
 #include "audio/audio_engine.hpp"
 #include "core/app_settings.hpp"
@@ -37,7 +40,7 @@ struct SettingsHost {
 };
 
 /// Settings window (Edit → Settings…, Ctrl+,): Audio, MIDI, Plugins (+ Wine/yabridge),
-/// MCP / AI, Interface, Library. See docs/SETTINGS.md.
+/// MCP, Interface, Library. See docs/SETTINGS.md.
 class SettingsWindow {
 public:
     explicit SettingsWindow(SettingsHost host);
@@ -56,14 +59,26 @@ public:
     /// Starts a background plugin rescan (Settings button, after yabridge sync, MCP).
     void start_plugin_scan();
     [[nodiscard]] bool is_scanning() const noexcept { return scan_running_.load(); }
+    /// What the last scan that ended found; empty before the first one.
+    [[nodiscard]] std::string scan_summary() {
+        const std::scoped_lock lock(scan_mutex_);
+        return scan_summary_;
+    }
 
 private:
     enum class Section : int { Audio, Midi, Plugins, Mcp, Interface, Library, Count };
-    enum class FolderTarget : int { None, PluginPath, WinePrefix, BrowserDir, FlpSampleDir };
+    enum class FolderTarget : int {
+        None, PluginPath, WinePrefix, BrowserDir, FlpSampleDir, SampleSave
+    };
 
     void draw_audio();
     void draw_midi();
     void draw_plugins();
+    /// One folder setting: label, effective path with free space, Choose... / Use default.
+    void draw_folder_row(const char* label, const std::string& value,
+                         const std::filesystem::path& effective, const char* default_text,
+                         FolderTarget target);
+    void set_folder(FolderTarget target, const std::string& path);
     void draw_wine();
     /// Shell command that runs packaging/yabridge/install_yabridge.sh (D-011).
     static std::string yabridge_installer_command();
@@ -92,9 +107,12 @@ private:
     std::vector<audio::AudioEngine::PortInfo> playback_ports_;
     std::vector<audio::AudioEngine::PortInfo> capture_ports_;
     std::vector<audio::AudioEngine::PortInfo> midi_ports_;
-    std::vector<std::pair<std::string, std::string>> alsa_play_;
-    std::vector<std::pair<std::string, std::string>> alsa_cap_;
+    std::vector<audio::AlsaChoice> alsa_play_;
+    std::vector<audio::AlsaChoice> alsa_cap_;
     bool ports_loaded_ = false;
+    PortPickerState capture_pick_;  ///< M26 grouped pickers
+    PortPickerState playback_pick_;
+    bool alsa_show_advanced_ = false;
 
     // Folder dialog (SDL callbacks may run on another thread)
     std::mutex folder_mutex_;
