@@ -45,6 +45,11 @@ struct CapturedTrack {
                                                                double tail_beats = 4.0,
                                                                const std::vector<std::uint32_t>& clip_ids = {});
 
+/// True when every device of `project` is one of Baccan's own, so an offline render of it may run
+/// off the main thread. CLAP plugins must be created on the main thread, and VST3 / Wine plugins are
+/// kept there as their hosts expect: a project holding any of them is rendered on the UI thread.
+[[nodiscard]] bool renders_off_main_thread(const core::ProjectModel& project);
+
 /// Freeze: renders the track and locks it to the rendered audio (one undo step); see
 /// `CommandBus::freeze_track`.
 bool freeze_track(core::CommandBus& bus, std::uint32_t track_id,

@@ -79,6 +79,7 @@ flowchart LR
 | M30 — Baccan Sampler (one sampling engine, first face) | unreleased | 🟡 implemented; not tried by hand or heard |
 | M31 — Preset player (name TBD) and sound packs on the same engine | unreleased | 🟡 implemented; not heard |
 | M32 — Sound catalogue, first packs and authoring tools | unreleased | 🟡 catalogue done; packs and tools planned |
+| Third-party instruments: preset library and instrument definitions (D-028) | unreleased | 🟡 implemented and tested; a Kontakt capture not yet tried by hand |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -755,6 +756,10 @@ project's audio off the main thread.
 
 - [x] **FL Studio project import** (`.flp`, FL 12 → 26): File → Import, `--import-flp`, MCP `project_import_flp`, CLI `import-flp` — see [docs/FLP_IMPORT.md](docs/FLP_IMPORT.md)
 - [x] Own project file type **`.baccan`** (JSON text with a `"format": "baccan-project"` marker; legacy `.baccan.json` still opens, Save migrates through Save As) — D-013
+- [x] **Third-party instruments and a preset library** (D-028): presets of every plugin listed and applied in one step, instrument catalogue from declarative definitions ([docs/INSTRUMENT_DEFINITIONS.md](docs/INSTRUMENT_DEFINITIONS.md)), capture flow, MCP and CLI. Open:
+  - [ ] Try by hand: load a Nucleus patch in Kontakt, *Capture*, then load it on a new track of a new project and play it
+  - [ ] More definitions from the community (other samplers, other vendors); a definition per platform layout if Native Access differs
+  - [ ] The setup assistant below should offer `WINEDLLOVERRIDES` for Kontakt without a real display (headless runs, CI)
 - [ ] **Windows plugin setup assistant** (Settings → Plugins → Windows plugins): turn the manual Native Instruments recipe in [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md#native-instruments-native-access-2-kontakt-under-wine) into guided steps, so users never need a terminal. Found on 2026-11-23/24 while installing Native Access 2 + Kontakt 8 by hand:
   - [ ] Create a dedicated prefix per vendor (`~/.wine-ni`, Windows 10)
   - [ ] Run the vendor installer, then extract the app by hand when the electron-builder NSIS installer loops on "close the app" popups (Native Access: `$PLUGINSDIR/app-64.7z`)

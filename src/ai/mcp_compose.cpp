@@ -547,6 +547,21 @@ ComposeReply change_project(const std::string& name, const json& args, ComposeCo
         }
         std::error_code ec;
         const std::filesystem::path file = std::filesystem::absolute(path->get<std::string>(), ec);
+        if (ctx.host.open_async && ctx.defer) { // read in the background, answered once it is open
+            if (ToolFinisher finish = ctx.defer()) {
+                ctx.host.open_async(file, [finish, file, &bus = ctx.bus, &rev = ctx.saved_revision,
+                                           &saved = ctx.saved_file](bool ok, const std::string& why) {
+                    if (!ok) {
+                        finish(json{{"ok", false}, {"error", why.empty() ? "the project cannot be opened" : why}}, true);
+                        return;
+                    }
+                    saved = file;
+                    rev = bus.revision();
+                    finish(project_summary(bus.model()), false);
+                });
+                return {json::object(), false, true};
+            }
+        }
         if (ctx.host.open) {
             if (!ctx.host.open(file, error)) {
                 return fail(error.empty() ? "the project cannot be opened" : error);
@@ -570,6 +585,21 @@ ComposeReply change_project(const std::string& name, const json& args, ComposeCo
         }
         if (!known) {
             return fail("unknown demo \"" + demo + "\". Demos: " + ids);
+        }
+        if (ctx.host.create_async && ctx.defer) {
+            if (ToolFinisher finish = ctx.defer()) {
+                ctx.host.create_async(demo, [finish, &bus = ctx.bus, &rev = ctx.saved_revision,
+                                             &saved = ctx.saved_file](bool ok, const std::string& why) {
+                    if (!ok) {
+                        finish(json{{"ok", false}, {"error", why.empty() ? "the project cannot be started" : why}}, true);
+                        return;
+                    }
+                    saved.clear();
+                    rev = bus.revision();
+                    finish(project_summary(bus.model()), false);
+                });
+                return {json::object(), false, true};
+            }
         }
         if (ctx.host.create) {
             if (!ctx.host.create(demo, error)) {

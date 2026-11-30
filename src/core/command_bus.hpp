@@ -171,6 +171,14 @@ public:
     /// instrument is not a player, the track is frozen or there are no or too many zones.
     bool set_player_instrument(std::uint32_t track_id, std::vector<SampleSlotModel> zones, SoundReference sound,
                                const std::vector<std::pair<std::uint32_t, float>>& params);
+    /// A preset put in a slot in one undo step: a new device (fresh instance id) of `plugin_id` with
+    /// `params` and the opaque `state_b64`, which the engine loads when it creates the plugin. `track_id` 0
+    /// with a `new_track_name` (instrument slot only) creates an Instrument track for it; `track_id` 0
+    /// otherwise means the Master's inserts. Returns the track id (0: the Master), nothing on failure:
+    /// no such track or slot, a frozen track, an instrument slot on a track without one.
+    std::optional<std::uint32_t> install_device(std::uint32_t track_id, int slot_index, const std::string& plugin_id,
+                                 std::vector<std::pair<std::uint32_t, float>> params, std::string state_b64,
+                                 const std::string& description, const std::string& new_track_name = {});
     /// A new instrument track with a player holding that instrument. Returns its id, 0 on failure.
     std::uint32_t create_player_track(std::string name, std::vector<SampleSlotModel> zones, SoundReference sound,
                                       const std::vector<std::pair<std::uint32_t, float>>& params);

@@ -64,10 +64,12 @@ Actions that still had no tool in round 2:
 - **Pictures:** the traces of Scope, Spectrum and Vectorscope have no tool. `audio_analyze` gives
   the spectrum, levels and stereo correlation offline.
 - **Hearing:** a client cannot listen. `audio_preview` and `transport_audition` play for the person.
-- `audio_analyze`, `export_mix` and `export_stems` run on the interface thread and answer when done
-  (about 6 s for a 65 s song).
+- `audio_analyze`, `export_mix` and `export_stems` answer when the render is done (about 6 s for a
+  65 s song). With third-party plugins in the project the render holds the interface thread
+  ([ACTIVITY.md](ACTIVITY.md)).
 - `plugin_scan` and extension actions need the application window.
-- Third-party plugin editors are not driven; their parameters are.
+- Third-party plugin editors are opened (`plugin_open_editor`) but not driven; their parameters are. Loading a
+  file inside such a plugin needs a person once; the instrument catalogue then captures it (D-028).
 - `resources/list` also lists addresses with an id; tools declare no `outputSchema` or annotations.
 - The new tools of round 2 were checked by tests and a silent instance, not by a third audit, and
   nothing here was judged by ear.

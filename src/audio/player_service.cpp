@@ -1,6 +1,7 @@
 #include "audio/player_service.hpp"
 
 #include "core/audio_codecs.hpp"
+#include "core/job_registry.hpp"
 #include "core/param_text.hpp"
 #include "core/sample_processing.hpp"
 #include "core/sampler_zones.hpp"
@@ -356,7 +357,21 @@ void PlayerService::launch() {
     waiting_ = false;
     job_ = std::make_shared<Job>();
     Job* job = job_.get(); // the thread is joined before the job goes away
-    job->thread = std::thread([job, source = status_.source, wake = wake_, catalog = catalog_] {
+    const std::weak_ptr<Job> weak = job_;
+    auto activity = std::make_shared<core::JobRegistry::Job>(core::JobRegistry::global().start(
+        "player_load", "Loading instrument",
+        status_.source.instrument_id.empty() ? status_.source.path.filename().string() : status_.source.instrument_id,
+        [weak] {
+            if (const auto j = weak.lock()) {
+                j->progress.cancel.store(true);
+            }
+        }));
+    activity->set_progress_source([weak] {
+        const auto j = weak.lock();
+        const std::size_t total = j != nullptr ? j->progress.total.load() : 0U;
+        return total == 0 ? -1.0F : static_cast<float>(j->progress.done.load()) / static_cast<float>(total);
+    });
+    job->thread = std::thread([job, source = status_.source, wake = wake_, catalog = catalog_, activity] {
         Prepared prepared;
         std::string error;
         bool ok = false;
@@ -364,6 +379,13 @@ void PlayerService::launch() {
             ok = prepare(source, prepared, error, &job->progress, *catalog);
         } catch (const std::exception& e) {
             error = std::string("The instrument cannot be loaded: ") + e.what();
+        }
+        if (ok) {
+            activity->finish();
+        } else if (job->progress.cancel.load()) {
+            activity->cancelled();
+        } else {
+            activity->fail(error);
         }
         {
             const std::scoped_lock lock(job->mutex);

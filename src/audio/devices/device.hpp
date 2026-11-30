@@ -28,6 +28,11 @@ struct ParamInfo {
     float default_normalized = 0.0F;
     const char* group = "General";
     int sample_slot = -1; ///< sample slot this parameter shapes (drum pads), -1 for the others
+    /// The parameter stands for a MIDI controller (a VST3 IMidiMapping target such as "MIDI CC 0|7"):
+    /// it carries what a keyboard plays, not a setting. Its reported value is not the controller's
+    /// real position (reFX Nexus reports 0 for channel volume), so it is never saved in a preset nor
+    /// written back after a state load: doing so silenced the plugin.
+    bool midi_controller = false;
 };
 
 /// Real-time note event passed to instruments during `process()` (SPEC §7).

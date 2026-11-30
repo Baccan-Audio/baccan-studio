@@ -5,6 +5,7 @@
 #include "core/audio_codecs.hpp"
 #include "core/audio_edit.hpp"
 #include "core/clip_channels.hpp"
+#include "core/job_registry.hpp"
 #include "core/loudness.hpp"
 #include "core/sampler_zones.hpp"
 
@@ -14,6 +15,7 @@
 #include <complex>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <vector>
@@ -173,14 +175,62 @@ std::optional<Range> render_range(const json& args, const core::ProjectModel& pr
     return out;
 }
 
-/// The signal of a track (0: the Master) over a range, rendered offline.
-std::shared_ptr<core::AudioClipBuffer> render(ListenContext& ctx, std::uint32_t track_id, Range range,
-                                              std::uint32_t rate) {
+/// The project as it sounds now: the model with the live state of its plugins (UI thread).
+core::ProjectModel snapshot_of(ListenContext& ctx) {
     core::ProjectModel snapshot = ctx.bus.model();
     ctx.engine.graph().capture_plugin_states(snapshot);
+    return snapshot;
+}
+
+/// The signal of a track (0: the Master) over a range, rendered offline.
+std::shared_ptr<core::AudioClipBuffer> render(const core::ProjectModel& snapshot, std::uint32_t track_id, Range range,
+                                              std::uint32_t rate) {
     auto captured = audio::capture_tracks(snapshot, {track_id}, audio::TapPoint::PostFader, range.start, range.end, rate);
     return captured.size() == 1 ? captured.front().buffer : nullptr;
 }
+
+/// Runs a render where it does not hold the UI thread when it can (docs/ACTIVITY.md): on a worker
+/// when the project has only Baccan's own devices, else on the UI thread once the window shows the
+/// job. The reply then comes later. Without runners (stdio, tests) it runs at once.
+ListenReply run_render(ListenContext& ctx, const char* kind, std::string label, std::string detail,
+                       std::function<ListenReply(const core::ProjectModel&)> work) {
+    const bool off_ui = audio::renders_off_main_thread(ctx.bus.model());
+    const BackgroundRunner& runner = off_ui ? ctx.background : ctx.after_frame;
+    if (runner && ctx.defer) {
+        if (ToolFinisher finish = ctx.defer()) {
+            auto job = std::make_shared<core::JobRegistry::Job>(
+                core::JobRegistry::global().start(kind, std::move(label), std::move(detail)));
+            job->set_on_ui_thread(!off_ui);
+            // Baccan's own devices: the project is taken now and rendered on a worker. Third-party
+            // plugins: their state is read and the render runs on the UI thread, after the window
+            // has shown the job.
+            std::shared_ptr<const core::ProjectModel> now;
+            if (off_ui) {
+                now = std::make_shared<const core::ProjectModel>(snapshot_of(ctx));
+            }
+            runner([finish, job, now, work = std::move(work), &bus = ctx.bus, &engine = ctx.engine]() {
+                core::ProjectModel later;
+                if (now == nullptr) {
+                    later = bus.model();
+                    engine.graph().capture_plugin_states(later);
+                }
+                const ListenReply reply = work(now != nullptr ? *now : later);
+                if (reply.is_error) {
+                    job->fail(reply.content.value("error", std::string("failed")));
+                } else {
+                    job->finish();
+                }
+                finish(reply.content, reply.is_error);
+            });
+            return {json::object(), false, true};
+        }
+    }
+    return work(snapshot_of(ctx));
+}
+
+ListenReply measure(const core::ProjectModel& project, std::uint32_t id, Range range);
+ListenReply write_mix(const core::ProjectModel& project, const std::filesystem::path& file,
+                      core::AudioExportFormat format, Range range, std::uint32_t sample_rate, int lossy_kbps);
 
 ListenReply analyze(const json& args, ListenContext& ctx) {
     const auto track = args.find("track_id");
@@ -199,7 +249,16 @@ ListenReply analyze(const json& args, ListenContext& ctx) {
     if (!range) {
         return fail(why);
     }
-    const auto audio = render(ctx, id, *range, kAnalysisRate);
+    const core::TrackModel* named = ctx.bus.model().find_track(id);
+    return run_render(ctx, "audio_analyze", "Measuring the audio",
+                      named != nullptr ? named->name : std::string("Master"),
+                      [id, range = *range](const core::ProjectModel& project) { return measure(project, id, range); });
+}
+
+/// audio_analyze, once its arguments are checked: renders and measures (any thread).
+ListenReply measure(const core::ProjectModel& project, std::uint32_t id, Range range_value) {
+    const Range* range = &range_value;
+    const auto audio = render(project, id, *range, kAnalysisRate);
     if (audio == nullptr || audio->frame_count() == 0) {
         return fail("the range could not be rendered");
     }
@@ -279,12 +338,22 @@ ListenReply export_mix(const json& args, ListenContext& ctx) {
     if (std::ranges::find(kRates, sample_rate) == kRates.end()) {
         return fail("sample_rate is 22050, 32000, 44100, 48000, 88200, 96000, 176400 or 192000 Hz");
     }
-    const auto audio = render(ctx, 0, *range, sample_rate);
+    const int lossy_kbps = static_cast<int>(kbps.value_or(0.0));
+    return run_render(ctx, "export_mix", "Exporting the mix", file.filename().string(),
+                      [file, format = *format, range = *range, sample_rate, lossy_kbps](const core::ProjectModel& project) {
+                          return write_mix(project, file, format, range, sample_rate, lossy_kbps);
+                      });
+}
+
+/// export_mix, once its arguments are checked: renders and writes the file (any thread).
+ListenReply write_mix(const core::ProjectModel& project, const std::filesystem::path& file,
+                      core::AudioExportFormat format, Range range, std::uint32_t sample_rate, int lossy_kbps) {
+    const auto audio = render(project, 0, range, sample_rate);
     if (audio == nullptr || audio->frame_count() == 0) {
         return fail("the mix could not be rendered");
     }
     if (!core::write_audio_file(file, audio->samples_l.data(), audio->samples_r.data(), audio->frame_count(),
-                                audio->sample_rate, *format, static_cast<int>(kbps.value_or(0.0)))) {
+                                audio->sample_rate, format, lossy_kbps)) {
         return fail("the file could not be written: " + file.string());
     }
     const core::AudioStats stats = core::measure_audio(*audio, {0, audio->frame_count()});

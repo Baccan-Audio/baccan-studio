@@ -860,6 +860,12 @@ audio::ParamInfo Vst3Host::param_info(std::uint32_t index) const noexcept {
         info.name = params_[index].name.data();
         info.unit = params_[index].unit.data();
         info.default_normalized = params_[index].default_norm;
+        for (std::size_t cc = 0; cc < midi_param_.size(); ++cc) {
+            if (midi_param_valid_[cc] && midi_param_[cc] == params_[index].vst_id) {
+                info.midi_controller = true;
+                break;
+            }
+        }
         return info;
     }
     return {};

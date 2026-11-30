@@ -5,6 +5,9 @@
 #include "ai/mcp_tune.hpp"
 #include "ai/mcp_drums.hpp"
 #include "ai/mcp_sampler.hpp"
+#include "ai/mcp_activity.hpp"
+#include "core/frame_profiler.hpp"
+#include "core/job_registry.hpp"
 #include "audio/device_presets.hpp"
 #include "core/app_settings.hpp"
 #include "core/param_text.hpp"
@@ -1179,6 +1182,9 @@ std::optional<json> build_resource_plugin_parameters(
         if (info.sample_slot >= 0) {
             params_arr.back()["pad"] = info.sample_slot;
         }
+        if (info.midi_controller) { // what a keyboard plays; its value is not a setting
+            params_arr.back()["midi_controller"] = true;
+        }
         const std::string_view device_id = dev.id();
         if (device_id.starts_with("baccan.") || device_id.starts_with("builtin.")) {
             if (json choices = parameter_choices(dev, info.id); !choices.empty()) {
@@ -1636,16 +1642,24 @@ void append_edit_tools(json& tools) {
         {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}}, json::array()));
     tools.push_back(edit_tool("plugin_save_preset",
         "Saves the current settings of a plugin (parameters, plus the plugin state for third-party "
-        "plugins) as a user preset named `name`; saving over an existing name replaces it.",
-        {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}, {"name", {{"type", "string"}}}},
+        "plugins) as a user preset named `name`; saving over an existing name replaces it. `info` describes it "
+        "for the preset library (preset_library, preset_apply). Refused while the plugin is still loading. The "
+        "reply's preset_id names it in the preset_* tools.",
+        {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}, {"name", {{"type", "string"}}},
+         {"info", {{"type", "object"},
+                   {"description", "What helps composing: description, category, tags (list), instrument, "
+                                   "articulation, family, library, range_low / range_high (MIDI notes), keyswitches "
+                                   "([{note, name}]), controllers ([{cc, name}])"}}}},
         json::array({"name"})));
     tools.push_back(edit_tool("plugin_delete_preset", "Deletes a user preset of the plugin in a slot.",
         {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}, {"name", {{"type", "string"}}}},
         json::array({"name"})));
     tools.push_back(edit_tool("plugin_open_editor",
-        "Shows (open: true, default) or hides the editor window of a first-party device that draws its "
-        "own (Baccan Spectrum, Scope, Vectorscope, Meter, Equalizer, Voice), selected by track_id + slot_index or "
-        "instance_id. Only changes what is on screen; needs the application window.",
+        "Shows (open: true, default) or hides the editor window of a plugin, selected by track_id + slot_index or "
+        "instance_id: the window Baccan draws for first-party devices (Spectrum, Scope, Vectorscope, Meter, "
+        "Equalizer, Voice) or the plugin's own window (CLAP, VST3, Windows plugins through yabridge), as the "
+        "Device Rack's editor button does. `window` in the reply says which. Only changes what is on screen; "
+        "needs the application window. A client cannot see or click inside a plugin's own window.",
         {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer},
          {"open", {{"type", "boolean"}}}},
         json::array()));
@@ -2141,9 +2155,11 @@ json build_tools_list() {
     append_drum_tools(result["tools"]);
     append_sampler_tools(result["tools"]);
     append_player_tools(result["tools"]);
+    append_presets_tools(result["tools"]);
     append_compose_tools(result["tools"]);
     append_listen_tools(result["tools"]);
     append_app_tools(result["tools"]);
+    append_activity_tools(result["tools"]); // mcp_activity.cpp
     append_audio_edit_tools(result["tools"]);
     return result;
 }
@@ -2228,7 +2244,23 @@ std::string McpServer::handle_jsonrpc_message(std::string_view request_json, boo
 
 std::string McpServer::process_message(std::string_view request_json, bool over_http) {
     const std::scoped_lock lock(dispatch_mutex_);
+    struct Depth { // nested calls (an extension sending commands back) cannot answer later
+        int& depth;
+        explicit Depth(int& d) : depth(d) { ++depth; }
+        ~Depth() { --depth; }
+        Depth(const Depth&) = delete;
+        Depth& operator=(const Depth&) = delete;
+    } const depth(dispatch_depth_);
     return with_reason(request_json, dispatch_message(request_json, over_http));
+}
+
+ToolFinisher McpServer::defer_reply(const json& id) {
+    if (current_request_ == nullptr || dispatch_depth_ != 1) {
+        return {};
+    }
+    current_request_->deferred = true;
+    std::shared_ptr<PendingRequest> req = current_request_;
+    return make_tool_finisher(id, [req](std::string reply) { req->response.set_value(std::move(reply)); });
 }
 
 std::string McpServer::with_reason(std::string_view request_json, std::string reply) const {
@@ -2357,6 +2389,16 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                     {"mimeType", "application/json"},
                 },
                 {
+                    {"uri", kPresetLibraryUri},
+                    {"name", "Every saved preset of every plugin (no plugin loaded): name, plugin, info, available or why not"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", kInstrumentCatalogUri},
+                    {"name", "Installed instrument libraries of third-party plugins: definitions, libraries, counts by status"},
+                    {"mimeType", "application/json"},
+                },
+                {
                     {"uri", "baccan://mixer/routing"},
                     {"name", "Mixer Routing & Meters"},
                     {"mimeType", "application/json"},
@@ -2407,6 +2449,7 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                     {"mimeType", "application/json"},
                 },
                 tune_resource_entry(),
+                {{"uri", "baccan://activity"}, {"name", "What the application is doing in the background, and recent slow UI frames"}, {"mimeType", "application/json"}},
             })},
         }).dump();
     }
@@ -2478,6 +2521,8 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                     payload = std::move(parsed);
                 }
             }
+        } else if (uri == "baccan://activity") { // mcp_activity.cpp
+            payload = build_resource_activity();
         } else if (uri == "baccan://autosaves") {
             payload = build_resource_autosaves(app_host_);
         } else if (uri == "baccan://extensions") {
@@ -2495,6 +2540,10 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             payload = read_tune_resource(uri, tc);
         } else if (uri == kPlayerCreditsUri) {
             payload = build_resource_player_credits(bus_.model());
+        } else if (uri == kPresetLibraryUri) {
+            payload = build_resource_preset_library();
+        } else if (uri == kInstrumentCatalogUri) {
+            payload = build_resource_instrument_catalog(*catalog_);
         } else if (uri == kSamplerZonesUri) {
             payload = build_resource_sampler_zones(bus_.model());
         } else if (uri == kDrumPadsUri) {
@@ -2550,7 +2599,11 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
 
         if (is_compose_tool(tool_name)) { // notes, clips and projects (mcp_compose.cpp)
             ComposeContext cc{bus_, project_host_, saved_revision_, saved_file_};
+            cc.defer = [this, &id]() { return defer_reply(id); };
             const ComposeReply reply = call_compose_tool(tool_name, args, cc);
+            if (reply.deferred) {
+                return {}; // answered through a ToolFinisher
+            }
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
 
@@ -2563,8 +2616,12 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                            },
                            project_host_.modified ? project_host_.modified() : bus_.revision() != saved_revision_,
                            over_http};
+            app.defer = [this, &id]() { return defer_reply(id); };
             const std::uint64_t before = bus_.revision();
             const AppReply reply = call_app_tool(tool_name, args, app);
+            if (reply.deferred) {
+                return {}; // answered through a ToolFinisher
+            }
             if (tool_name == "autosave_recover" && !reply.is_error && !project_host_.modified &&
                 bus_.revision() != before) {
                 saved_file_.clear(); // recovered work is not saved anywhere yet
@@ -2572,9 +2629,20 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
 
+        if (is_activity_tool(tool_name)) { // background jobs (mcp_activity.cpp)
+            const ActivityReply reply = call_activity_tool(tool_name, args);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
         if (is_listen_tool(tool_name)) { // measuring, waveforms, mixdown (mcp_listen.cpp)
             ListenContext lc{bus_, engine_};
+            lc.defer = [this, &id]() { return defer_reply(id); };
+            lc.background = background_;
+            lc.after_frame = after_frame_;
             const ListenReply reply = call_listen_tool(tool_name, args, lc);
+            if (reply.deferred) {
+                return {}; // answered through a ToolFinisher
+            }
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
 
@@ -2641,6 +2709,11 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
         if (is_player_tool(tool_name)) { // the preset player (mcp_player.cpp)
             PlayerContext pc{bus_, player_service(), sound_folders_, player_editor_opener_};
             const PlayerToolResult reply = call_player_tool(tool_name, args, pc);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+        if (is_presets_tool(tool_name)) { // the preset library and the instrument catalogue (mcp_presets.cpp)
+            PresetsContext pc{bus_, engine_, *catalog_, native_editor_opener_, pending_captures_};
+            const PresetsToolResult reply = call_presets_tool(tool_name, args, pc);
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
         if (auto drum = handle_drum_tool(tool_name, args, bus_); drum.has_value()) {
@@ -3535,13 +3608,27 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             const std::filesystem::path dir = args.contains("directory") && args["directory"].is_string()
                 ? std::filesystem::path(args["directory"].get<std::string>())
                 : (recordings_dir_ ? recordings_dir_() : core::config_dir() / "recordings") / "Stems";
-            const auto files = audio::export_stems(bus_.model(), dir, opt);
-            json names = json::array();
-            for (const auto& f : files) {
-                names.push_back(f.string());
+            auto project = std::make_shared<const core::ProjectModel>(bus_.model());
+            auto write_stems = [project, dir, opt]() {
+                const auto files = audio::export_stems(*project, dir, opt);
+                json names = json::array();
+                for (const auto& f : files) {
+                    names.push_back(f.string());
+                }
+                json reply{{"ok", !files.empty()}, {"directory", dir.string()}, {"files", std::move(names)}};
+                if (files.empty()) {
+                    reply["error"] = "the folder cannot be created or written, or the format is not available";
+                }
+                return std::pair{reply, files.empty()};
+            };
+            // Off the UI thread when only Baccan's own devices play (docs/ACTIVITY.md).
+            if (hand_off_tool_work([this, &id]() { return defer_reply(id); }, background_, after_frame_,
+                                   audio::renders_off_main_thread(*project),
+                                   {"export_stems", "Exporting stems", dir.filename().string()}, write_stems)) {
+                return {}; // answered through a ToolFinisher
             }
-            return make_jsonrpc_result(id, make_tool_response({{"ok", !files.empty()}, {"directory", dir.string()},
-                                                               {"files", std::move(names)}}, files.empty())).dump();
+            const auto [reply, failed] = write_stems();
+            return make_jsonrpc_result(id, make_tool_response(reply, failed)).dump();
         }
         if (tool_name == "track_set_output") {
             const std::uint32_t tid = args.value("track_id", 0U);
@@ -3637,6 +3724,19 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             std::filesystem::path requested;
             if (args.contains("path") && args["path"].is_string()) {
                 requested = args["path"].get<std::string>();
+            }
+            if (async_project_saver_) { // the application writes the file in the background
+                if (ToolFinisher finish = defer_reply(id)) {
+                    async_project_saver_(requested, [this, finish](bool done, const std::filesystem::path& file,
+                                                                   const std::string& why) {
+                        if (!done) {
+                            finish({{"ok", false}, {"error", why}}, true);
+                            return;
+                        }
+                        finish({{"ok", true}, {"path", file.string()}, {"title", bus_.model().title}}, false);
+                    });
+                    return {}; // answered through `finish`
+                }
             }
             std::filesystem::path saved;
             std::string err;
@@ -3995,28 +4095,60 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             const std::string name = args.value("name", std::string{});
             if (tool_name == "plugin_list_presets") {
                 json factory = json::array();
-                if (auto proto = plugins::PluginScanner::global().create_device(slot_opt->plugin_id, false)) {
-                    for (std::uint32_t i = 0; i < proto->preset_count(); ++i) {
-                        factory.push_back({{"index", i}, {"name", proto->preset_name(i)}});
+                // The running device when there is one: a second instance of a Windows plugin costs seconds.
+                std::unique_ptr<audio::AudioDevice> proto;
+                const audio::AudioDevice* lister = slot_opt->device;
+                if (lister == nullptr) {
+                    proto = plugins::PluginScanner::global().create_device(slot_opt->plugin_id, false);
+                    lister = proto.get();
+                }
+                if (lister != nullptr) {
+                    for (std::uint32_t i = 0; i < lister->preset_count(); ++i) {
+                        factory.push_back({{"index", i}, {"name", lister->preset_name(i)}});
                     }
                 }
                 json user = json::array();
                 for (const auto& info : core::list_user_presets(slot_opt->plugin_id)) {
-                    user.push_back({{"name", info.name}});
+                    const core::PresetLibraryEntry header = core::read_preset_header(info.path);
+                    user.push_back({{"name", info.name}, {"preset_id", header.id},
+                                    {"info", core::preset_meta_to_json(header.meta)}});
                 }
                 return make_jsonrpc_result(id, make_tool_response({
                     {"ok", true}, {"plugin_id", slot_opt->plugin_id}, {"factory", factory}, {"user", user}})).dump();
             }
             if (tool_name == "plugin_save_preset") {
-                audio::AudioDevice* dev = ensure_slot_device(*slot_opt);
                 std::string err;
+                core::PresetMeta meta;
+                if (name.empty()) {
+                    err = "name is required: the preset's name";
+                } else if (!parse_preset_info(args, meta, err)) {
+                    // err says what is wrong with info
+                } else if (slot_opt->device == nullptr &&
+                           engine_.graph().is_slot_loading(slot_opt->track_id, slot_opt->slot_index)) {
+                    // A stand-in instance would save the plugin's defaults, not what the person hears.
+                    err = "the plugin is still loading; ask again in a moment";
+                }
+                audio::AudioDevice* dev = err.empty() ? ensure_slot_device(*slot_opt) : nullptr;
                 std::filesystem::path file;
-                if (dev != nullptr && !name.empty()) {
-                    file = core::save_user_preset(audio::capture_user_preset(*dev, slot_opt->plugin_id, name), &err);
+                if (dev != nullptr) {
+                    core::UserPresetData data = audio::capture_user_preset(*dev, slot_opt->plugin_id, name);
+                    if (meta.plugin_name.empty()) {
+                        if (const auto d = plugins::PluginScanner::global().find_descriptor(slot_opt->plugin_id)) {
+                            meta.plugin_name = d->name;
+                        }
+                    }
+                    data.meta = std::move(meta);
+                    file = core::save_user_preset(data, &err);
+                } else if (err.empty()) {
+                    err = "the plugin could not be created";
                 }
                 const bool ok = !file.empty();
-                return make_jsonrpc_result(id, make_tool_response({
-                    {"ok", ok}, {"name", name}, {"path", file.string()}, {"error", err}}, !ok)).dump();
+                json reply{{"ok", ok}, {"name", name}, {"path", file.string()}, {"error", err}};
+                if (ok) {
+                    reply["preset_id"] = core::read_preset_header(file).id;
+                    reply.erase("error");
+                }
+                return make_jsonrpc_result(id, make_tool_response(std::move(reply), !ok)).dump();
             }
             const auto file = core::find_user_preset(slot_opt->plugin_id, name);
             const bool ok = !file.empty() && core::delete_user_preset(file);
@@ -4028,21 +4160,35 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             const audio::AudioDevice* dev = slot_opt.has_value() ? ensure_slot_device(*slot_opt) : nullptr;
             const bool open = args.value("open", true);
             std::string error;
+            // A first-party device draws its editor in Baccan; a CLAP / VST3 plugin (Windows ones through
+            // yabridge included) opens its own window, as the Device Rack's editor button does.
+            const bool native = dev != nullptr && !dev->has_imgui_editor() && dev->has_gui();
+            const PluginEditorOpener& opener = native ? native_editor_opener_ : plugin_editor_opener_;
             if (!slot_opt.has_value()) {
                 error = "Plugin instance or track slot not found";
-            } else if (dev == nullptr || !dev->has_imgui_editor()) {
-                error = "This plugin has no editor drawn by Baccan Studio";
-            } else if (!plugin_editor_opener_) {
+            } else if (dev == nullptr && engine_.graph().is_slot_loading(slot_opt->track_id, slot_opt->slot_index)) {
+                error = "The plugin is still loading; ask again in a moment";
+            } else if (dev == nullptr || (!dev->has_imgui_editor() && !dev->has_gui())) {
+                error = "This plugin has no editor window";
+            } else if (!opener) {
                 error = "No application window in this session";
-            } else if (!plugin_editor_opener_(slot_opt->track_id, slot_opt->slot_index, open)) {
+            } else if (!opener(slot_opt->track_id, slot_opt->slot_index, open)) {
                 error = "The editor could not be opened (the plugin may still be loading)";
             }
             if (!error.empty()) {
                 return make_jsonrpc_result(id, make_tool_response({{"error", error}}, true)).dump();
             }
+            // instrument_load left this slot for a person to fill, but the plugin was still loading: what
+            // it holds when its window first opens is the state to compare a capture with.
+            if (const auto pending = pending_captures_.find({slot_opt->track_id, slot_opt->slot_index});
+                open && pending != pending_captures_.end() && pending->second == 0 && dev != nullptr &&
+                dev->has_state_stream()) {
+                pending->second = audio::save_device_state(*dev).size();
+            }
             return make_jsonrpc_result(id, make_tool_response({
                 {"ok", true}, {"track_id", slot_opt->track_id}, {"slot_index", slot_opt->slot_index},
-                {"plugin_id", slot_opt->plugin_id}, {"open", open}})).dump();
+                {"plugin_id", slot_opt->plugin_id}, {"open", open},
+                {"window", native ? "plugin" : "baccan"}})).dump();
         }
 
         if (tool_name == "plugin_set_sidechain") {
@@ -4744,19 +4890,50 @@ void McpServer::stop() {
 std::size_t McpServer::pump_main_thread_requests(std::size_t max_requests) {
     std::size_t processed = 0;
     while (processed < max_requests) {
+        // While a project is being opened, tool calls wait (they would change the project about to
+        // be replaced); resources stay readable so a client can follow baccan://activity.
+        const bool hold = hold_tool_calls_ && hold_tool_calls_();
         std::shared_ptr<PendingRequest> req;
         {
             const std::scoped_lock lock(pending_mutex_);
-            if (pending_.empty()) {
+            const auto it = std::ranges::find_if(pending_, [hold](const auto& r) { return !hold || r->method != "tools/call"; });
+            if (it == pending_.end()) {
                 break;
             }
-            req = std::move(pending_.front());
-            pending_.pop_front();
+            req = std::move(*it);
+            pending_.erase(it);
         }
-        req->response.set_value(handle_jsonrpc_message(req->request, req->over_http));
+        run_pending_request(req);
         ++processed;
     }
     return processed;
+}
+
+void McpServer::run_pending_request(const std::shared_ptr<PendingRequest>& req) {
+    const core::FrameProfiler::ScopedSection timed(describe_mcp_request(req->request)); // slow-frame logger
+    const auto run = [this, req]() {
+        current_request_ = req;
+        std::string reply = handle_jsonrpc_message(req->request, req->over_http);
+        current_request_.reset();
+        if (!req->deferred) {
+            req->response.set_value(std::move(reply));
+        }
+    };
+    // Slow work that must stay on the UI thread runs once the window shows that it is happening.
+    if (after_frame_) {
+        if (SlowRequest slow = slow_ui_request(req->request); !slow.kind.empty()) {
+            auto job = std::make_shared<core::JobRegistry::Job>(
+                core::JobRegistry::global().start(slow.kind, slow.label, slow.detail));
+            job->set_on_ui_thread(true);
+            after_frame_([run, job]() {
+                const core::FrameProfiler::ScopedSection timed_later(job->active() ? "mcp (after the frame)" : "mcp");
+                run();
+                job->finish();
+            });
+            return; // dropped unrun (quitting): the client gets an error, see dispatch_socket_request
+        }
+    }
+    run();
 }
 
 std::string McpServer::dispatch_socket_request(std::string request_json,
@@ -4766,12 +4943,16 @@ std::string McpServer::dispatch_socket_request(std::string request_json,
         return handle_jsonrpc_message(request_json, over_http);
     }
     auto req = std::make_shared<PendingRequest>();
+    req->method = mcp_request_method(request_json);
     req->request = std::move(request_json);
     req->over_http = over_http;
     std::future<std::string> fut = req->response.get_future();
+    // Only the queue and whoever runs the request own it: if the work is dropped unanswered, the
+    // promise breaks and this thread answers with an error instead of waiting forever.
+    const PendingRequest* const queued = req.get();
     {
         const std::scoped_lock lock(pending_mutex_);
-        pending_.push_back(req);
+        pending_.push_back(std::move(req));
     }
     if (wake_) {
         wake_();
@@ -4779,7 +4960,7 @@ std::string McpServer::dispatch_socket_request(std::string request_json,
     while (fut.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
         if (!transport_alive.load(std::memory_order_acquire)) {
             const std::scoped_lock lock(pending_mutex_);
-            const auto it = std::ranges::find(pending_, req);
+            const auto it = std::ranges::find_if(pending_, [queued](const auto& r) { return r.get() == queued; });
             if (it != pending_.end()) {
                 pending_.erase(it);
                 return make_jsonrpc_error(nullptr, -32000, "MCP server stopped").dump();
@@ -4787,7 +4968,11 @@ std::string McpServer::dispatch_socket_request(std::string request_json,
             // Already taken by the main thread: wait for its answer.
         }
     }
-    return fut.get();
+    try {
+        return fut.get();
+    } catch (const std::future_error&) { // the work was dropped unanswered (the application closes)
+        return make_jsonrpc_error(nullptr, -32000, "the request was abandoned: the application is closing").dump();
+    }
 }
 
 void McpServer::run_stdio_loop(std::istream& in, std::ostream& out) {

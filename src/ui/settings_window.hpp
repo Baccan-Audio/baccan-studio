@@ -93,6 +93,8 @@ private:
     static void SDLCALL on_folder_chosen(void* userdata, const char* const* files, int filter);
 
     void refresh_ports();
+    /// Looks for Wine prefixes and their plugins on a background thread (it walks folders that can
+    /// be large); the result replaces what is shown once it is ready.
     void refresh_wine();
     void join_finished_jobs();
 
@@ -131,6 +133,17 @@ private:
 
     // Wine / yabridge
     bool wine_loaded_ = false;
+    struct WineFindings {
+        plugins::wine::YabridgeInfo yabridge;
+        std::vector<std::filesystem::path> prefixes;
+        std::vector<plugins::wine::WinePluginDir> dirs;
+    };
+    std::thread wine_thread_;
+    std::atomic<bool> wine_running_{false};
+    std::atomic<bool> wine_ready_{false};
+    bool wine_again_ = false;     ///< asked again while a search ran
+    WineFindings wine_found_;     ///< guarded by wine_mutex_
+    std::mutex wine_mutex_;
     std::vector<std::filesystem::path> wine_prefixes_;
     std::vector<plugins::wine::WinePluginDir> wine_dirs_;
     plugins::wine::YabridgeInfo yabridge_;

@@ -63,6 +63,7 @@ add_library(baccan_core STATIC
     src/core/command_bus_samples.cpp
     src/core/command_bus_sampler.cpp
     src/core/command_bus_player.cpp
+    src/core/command_bus_presets.cpp
     src/core/sampler_zones.cpp
     src/core/wav_smpl.cpp
     src/core/zone_json.cpp
@@ -84,6 +85,9 @@ add_library(baccan_core STATIC
     src/core/midi_file.cpp
     src/core/user_presets.cpp
     src/core/zip_archive.cpp
+    src/core/job_registry.cpp
+    src/core/frame_profiler.cpp
+    src/core/background_tasks.cpp
     src/core/asset_cache.cpp
     src/core/audio_codecs.cpp
     src/core/base64.cpp
@@ -156,15 +160,18 @@ add_library(baccan_audio STATIC
     src/plugins/vst3_host.cpp
     src/plugins/plugin_scanner.cpp
     src/plugins/wine_plugins.cpp
+    src/plugins/instrument_catalog.cpp
     src/ai/mcp_server.cpp
     src/ai/mcp_refusals.cpp
     src/ai/mcp_schema.cpp
     src/ai/mcp_compose.cpp
     src/ai/mcp_listen.cpp
     src/ai/mcp_app.cpp
+    src/ai/mcp_activity.cpp
     src/ai/mcp_drums.cpp
     src/ai/mcp_sampler.cpp
     src/ai/mcp_player.cpp
+    src/ai/mcp_presets.cpp
     src/ai/mcp_audio_edit.cpp
     src/ai/mcp_http.cpp
     src/ai/mcp_tune.cpp
@@ -185,6 +192,8 @@ add_library(baccan_ui STATIC
     src/ui/app_shell.cpp
     src/ui/project_workflow.cpp
     src/ui/window_title.cpp
+    src/ui/activity_indicator.cpp
+    src/ui/background_work.cpp
     src/ui/theme.cpp
     src/ui/panel_host.cpp
     src/ui/instrument_windows.cpp
@@ -271,6 +280,7 @@ install(FILES README.md LICENSE CHANGELOG.md
         docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md docs/VOICE_AND_EQ.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
+install(DIRECTORY assets/instrument-definitions DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
 install(PROGRAMS packaging/yabridge/install_yabridge.sh
         DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio/yabridge)
 

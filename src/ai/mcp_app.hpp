@@ -3,6 +3,7 @@
 // the Meter (docs/AI_LAYER.md).
 #pragma once
 
+#include "ai/mcp_activity.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/tune_render.hpp"
 #include "core/command_bus.hpp"
@@ -36,6 +37,9 @@ struct AppHost {
     /// Opens an autosave as recovered work: unsaved, under the name it had. Without it the server
     /// loads the file itself.
     std::function<bool(const core::AutosaveInfo& info, std::string& error)> recover;
+    /// The same, reading the file in the background; `done` runs on the UI thread.
+    std::function<void(const core::AutosaveInfo& info, std::function<void(bool ok, const std::string& error)> done)>
+        recover_async;
     std::function<void()> autosaves_changed; ///< the list shown to the user is out of date
     std::function<std::vector<ExtensionActionInfo>()> extension_actions;
     std::function<bool(const std::string& id)> run_extension_action;
@@ -52,11 +56,13 @@ struct AppContext {
     std::function<const audio::AudioDevice*(std::uint32_t instance_id)> device;
     bool modified = false; ///< the open project has unsaved changes
     bool over_http = false;
+    ToolDeferrer defer{}; ///< answer later (empty: at once)
 };
 
 struct AppReply {
     nlohmann::json content;
     bool is_error = false;
+    bool deferred = false; ///< answered through a ToolFinisher
 };
 
 void append_app_tools(nlohmann::json& tools);

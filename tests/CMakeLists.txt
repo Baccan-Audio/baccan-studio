@@ -95,6 +95,7 @@ add_executable(baccan_tests
     core/test_audio_edit.cpp
     core/test_pitch_edit.cpp
     core/test_user_presets.cpp
+    core/test_job_registry.cpp
     core/test_param_text.cpp
     core/test_loudness.cpp
     core/test_tempo_map.cpp
@@ -148,6 +149,7 @@ add_executable(baccan_tests
     ai/test_mcp_edit_m22.cpp
     ai/test_mcp_strict.cpp
     ai/test_mcp_audit.cpp
+    ai/test_mcp_presets.cpp
     ai/test_mcp_tempo.cpp
     ai/test_mcp_tune.cpp
     ai/test_mcp_audio_edit.cpp
@@ -220,4 +222,5 @@ endif()
 target_sources(baccan_ui_tests PRIVATE ui/test_timeline_tempo_ui.cpp) # D-022
 target_sources(baccan_ui_tests PRIVATE ui/test_sampler_ui.cpp) # M30
 target_sources(baccan_ui_tests PRIVATE ui/test_player_ui.cpp) # M31
+target_sources(baccan_ui_tests PRIVATE ui/test_activity_indicator_ui.cpp ui/test_project_workflow_async.cpp) # docs/ACTIVITY.md
 catch_discover_tests(baccan_ui_tests PROPERTIES LABELS "ui")

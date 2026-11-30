@@ -2,6 +2,7 @@
 
 #include "audio/tune_render.hpp"
 #include "core/audio_stretch.hpp"
+#include "core/job_registry.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -421,7 +422,11 @@ void TempoStretchService::worker() {
         }
         const Target target = next->target;
         bool abandoned = false;
-        const auto keep_going = [this, &target, &abandoned](float progress) {
+        auto activity = std::make_shared<core::JobRegistry::Job>(
+            core::JobRegistry::global().start("tempo_stretch", "Stretching audio to the tempo"));
+        activity->set_quiet(); // shown only when it takes a while (docs/ACTIVITY.md)
+        const auto keep_going = [this, &target, &abandoned, activity](float progress) {
+            activity->set_progress(progress);
             std::function<void()> hook;
             {
                 const std::scoped_lock inner(mutex_);
@@ -448,6 +453,12 @@ void TempoStretchService::worker() {
         } catch (const std::exception&) { // out of memory
             audio = nullptr;
         }
+        if (abandoned) {
+            activity->cancelled("Superseded");
+        } else if (audio == nullptr) {
+            activity->fail("The audio could not be stretched");
+        }
+        activity.reset();
         lock.lock();
         if (audio != nullptr || !abandoned) {
             // Every clip that waits for this rendering (the pieces of a split share one).

@@ -3,7 +3,9 @@
 #include "audio/audio_engine.hpp"
 #include "audio/track_render.hpp"
 #include "core/app_settings.hpp"
+#include "core/background_tasks.hpp"
 #include "core/command_bus.hpp"
+#include "core/job_registry.hpp"
 #include "core/project_session.hpp"
 
 #include <SDL3/SDL.h>
@@ -25,6 +27,11 @@ namespace baccan::ui {
 /// prompt, the modified flag and window title, the Export WAV dialog and crash-recovery autosave.
 /// Lives on the UI thread; native file dialogs (SDL3, xdg-desktop-portal / zenity) deliver their
 /// result through a mutex-protected slot that `poll()` drains once per frame.
+///
+/// With `Deps::background` set (the window), project files are written and read on one background
+/// thread, in order (docs/ACTIVITY.md): a save captures the project on the UI thread and the worker
+/// writes it; an opened project replaces the current one in a single step on the UI thread. The
+/// results are applied by `poll()`. Without it (stdio, scripted runs) everything happens at once.
 class ProjectWorkflow {
 public:
     struct Deps {
@@ -35,9 +42,18 @@ public:
         std::string&           status;         ///< status banner text
         bool&                  settings_dirty; ///< set when recents / last dirs change
         SDL_Window*            window = nullptr;
+        /// Renders and exports off the UI thread; also turns on background project I/O (null: at once).
+        core::BackgroundTasks* background = nullptr;
+        /// UI-thread work run once the window has shown the activity indicator (null: at once).
+        core::AfterFrameQueue* after_frame = nullptr;
     };
+    using Done = std::function<void(bool ok, const std::string& error)>;
+    using SaveDone = std::function<void(bool ok, const std::filesystem::path& saved, const std::string& error)>;
 
     explicit ProjectWorkflow(Deps deps);
+    ~ProjectWorkflow();
+    ProjectWorkflow(const ProjectWorkflow&) = delete;
+    ProjectWorkflow& operator=(const ProjectWorkflow&) = delete;
 
     /// The window is created after the workflow; dialogs are parented to it.
     void set_window(SDL_Window* window) noexcept { d_.window = window; }
@@ -49,6 +65,10 @@ public:
     [[nodiscard]] std::string window_title(const char* app_name) const;
     /// True once the user confirmed quitting (saved, discarded or nothing to lose).
     [[nodiscard]] bool quit_confirmed() const noexcept { return quit_confirmed_; }
+    /// A project is being read: the window and MCP tool calls wait until it is in place.
+    [[nodiscard]] bool is_opening() const noexcept { return opening_ > 0; }
+    /// A save, autosave or opening is queued or running.
+    [[nodiscard]] bool io_busy() const { return io_.pending() > 0 || captures_pending_ > 0; }
 
     // ---- Actions (menu / shortcuts) --------------------------------------------------------
     void request_new();
@@ -74,6 +94,13 @@ public:
     bool new_for_mcp(const std::string& demo, std::string& error);
     /// Opens an autosave as recovered work: unsaved, under the name it had. The file stays.
     bool recover_autosave(const core::AutosaveInfo& info, std::string& error);
+
+    // ---- The same in the background (the window): `done` runs on the UI thread ---------------
+    void save_for_mcp_async(const std::filesystem::path& requested, SaveDone done);
+    void open_for_mcp_async(const std::filesystem::path& file, Done done);
+    void new_for_mcp_async(const std::string& demo, Done done);
+    void recover_autosave_async(const core::AutosaveInfo& info, Done done);
+
     /// Reads the list of left-over autosaves again (a client recovered or discarded one).
     void refresh_recovery();
     void request_export();
@@ -87,15 +114,17 @@ public:
     void check_recovery();
 
     // ---- Per-frame -------------------------------------------------------------------------
-    /// Drains dialog results and runs the autosave timer. `busy` = playing/recording (skip).
+    /// Drains dialog results, applies finished background I/O and runs the autosave timer.
+    /// `busy` = playing/recording (skip the autosave).
     void poll(bool busy);
     /// Draws the whole File menu (`on_import_flp` is invoked by "Import FL Studio Project…").
     void draw_file_menu(const std::function<void()>& on_import_flp);
     void draw_modals();
-    /// Removes this instance's autosave (clean shutdown).
+    /// Waits for the file being written, applies what finished and removes this instance's
+    /// autosave (clean shutdown).
     void shutdown();
 
-    /// Test hook: forces the autosave to run now.
+    /// Test hook: forces the autosave to run now (written before it returns).
     bool autosave_now();
 
 private:
@@ -106,18 +135,64 @@ private:
         std::string demo_id; ///< NewDemo: catalog id (empty = built-in First Playable)
     };
 
-    void perform(const Pending& action);
+    /// `done` (optional) learns whether a New / Open / demo succeeded, once it is in place.
+    void perform(const Pending& action, Done done = {});
     void ask_or_perform(Pending action);
     bool save_to(const std::filesystem::path& file, std::string* error_out = nullptr);
     bool load_from(const std::filesystem::path& file);
     bool load_demo(const core::DemoSong& song);
     void mark_saved();
     void note_recent(const std::filesystem::path& file);
+
+    /// What a save writes, taken on the UI thread.
+    struct SaveTicket {
+        std::filesystem::path file;
+        core::ProjectModel snapshot;
+        std::uint64_t revision = 0;
+        std::uint64_t generation = 0;
+    };
+    [[nodiscard]] SaveTicket capture_save(const std::filesystem::path& file);
+    /// Writes it (any thread); on success the instance's autosave is stale and is removed.
+    [[nodiscard]] bool write_save(const SaveTicket& ticket, std::string& error) const;
+    /// UI thread: the result of a save.
+    void apply_save(const SaveTicket& ticket, bool ok, const std::string& error);
+    /// Saves `file` in the background; `done` runs on the UI thread once it is written.
+    void save_async(const std::filesystem::path& file, Done done = {});
+
+    enum class LoadKind { Open, Demo, Recover };
+    struct LoadRequest {
+        LoadKind kind = LoadKind::Open;
+        std::filesystem::path file;  ///< what is read
+        std::string title;           ///< Demo: the song's title
+        core::AutosaveInfo autosave; ///< Recover
+    };
+    /// UI thread: replaces the project with what was read, or reports the error.
+    bool apply_load(const LoadRequest& request, std::optional<core::ProjectModel> loaded, const std::string& error);
+    /// Reads in the background and applies on the UI thread (at once without a worker).
+    void load_async(LoadRequest request, Done done);
+    [[nodiscard]] std::optional<std::filesystem::path> demo_file(const core::DemoSong& song);
+    /// Replaces the project with one held in memory (New, the built-in loop).
+    void replace_project(core::ProjectModel project);
+    /// Removes this instance's autosave after the I/O already queued (so no older autosave lands
+    /// after it).
+    void remove_own_autosave();
+    void post_done(std::function<void()> work);
+    /// Captures the project now and writes the autosave on the I/O worker.
+    void write_autosave_async(std::shared_ptr<core::JobRegistry::Job> job);
+    void run_done();
+    [[nodiscard]] bool background() const noexcept { return d_.background != nullptr; }
+    /// Runs a render of the project as it is now: on a worker when it holds only Baccan's own
+    /// devices, else on the UI thread once the window has shown the job. `work` returns the text
+    /// for the status line and whether it succeeded.
+    void run_render(const char* kind, std::string label, std::string detail,
+                    std::function<std::pair<bool, std::string>(const core::ProjectModel&)> work);
+
     void show_save_dialog(bool for_export);
     void show_open_dialog();
     void do_export(const std::filesystem::path& file);
     [[nodiscard]] std::string dialog_start_dir(bool for_export) const;
     void draw_unsaved_modal();
+    void draw_opening_modal();
     void draw_export_modal();
     void draw_stems_modal();
     void do_export_stems(const std::filesystem::path& directory);
@@ -163,6 +238,16 @@ private:
     std::optional<std::filesystem::path> dialog_save_;
     std::optional<std::filesystem::path> dialog_export_;
     bool dialog_save_cancelled_ = false;
+
+    // ---- Background I/O (docs/ACTIVITY.md) ----------------------------------------------------
+    core::SerialWorker io_;             ///< saves, autosaves, opening: in order, never two at once
+    std::mutex done_mutex_;
+    std::vector<std::function<void()>> done_; ///< results waiting for the UI thread
+    std::uint64_t generation_ = 0;      ///< bumped whenever the project is replaced
+    int opening_ = 0;                   ///< projects being read
+    int captures_pending_ = 0;          ///< saves waiting for a frame to read plugin states
+    std::string opening_name_;          ///< shown by the "Opening" dialog
+    bool quit_waiting_for_io_ = false;  ///< Quit asked while a file was being written
 };
 
 } // namespace baccan::ui

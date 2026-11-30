@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/job_registry.hpp"
 #include "core/project_model.hpp"
 #include "tune/analysis.hpp"
 #include "tune/edit.hpp"
@@ -113,7 +114,7 @@ private:
     [[nodiscard]] static Outcome compute(const core::AudioClipBuffer& buffer, double scale, const Options& options,
                                          bool force, const tune::AnalysisHooks& hooks);
     void worker();
-    void run(Job& job);
+    void run(Job& job, core::JobRegistry::Job& activity);
 
     Options options_;
     mutable std::mutex mutex_;

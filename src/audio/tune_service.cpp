@@ -360,7 +360,18 @@ void TuneService::worker() {
             job->state = TuneState::Running;
             running_ = job;
         }
-        run(*job);
+        {
+            // The activity indicator (docs/ACTIVITY.md): shown when it takes a while.
+            core::JobRegistry::Job activity = core::JobRegistry::global().start(
+                "tune_analysis", "Analysing pitch", {}, [job] { job->cancel.store(true); });
+            activity.set_quiet();
+            run(*job, activity);
+            if (job->state == TuneState::Failed) {
+                activity.fail(job->error.empty() ? std::string("The analysis failed") : job->error);
+            } else if (job->state == TuneState::Cancelled) {
+                activity.cancelled();
+            }
+        }
         std::function<void()> wake;
         {
             const std::scoped_lock lock(mutex_);
@@ -424,9 +435,10 @@ std::shared_ptr<const PitchAnalysis> TuneService::analyze_now(const core::AudioC
     return compute(buffer, buffer_scale, options, false, hooks).result;
 }
 
-void TuneService::run(Job& job) {
+void TuneService::run(Job& job, core::JobRegistry::Job& activity) {
     tune::AnalysisHooks hooks;
     hooks.cancel = &job.cancel;
+    activity.set_progress_source([&job] { return job.progress.load(); });
     hooks.on_progress = [&job](float p) { job.progress.store(p); };
     Outcome outcome = compute(*job.buffer, job.scale, options_, job.force, hooks);
     const std::scoped_lock lock(mutex_);

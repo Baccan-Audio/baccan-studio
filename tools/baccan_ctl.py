@@ -885,6 +885,182 @@ def run_player(client: "McpClient", args: Any) -> int:
     return 0 if res.get("ok") else 1
 
 
+def add_preset_info_arguments(q: Any) -> None:
+    """What a preset says about itself (`info`): each flag one field."""
+    q.add_argument("--description", default=None)
+    q.add_argument("--category", default=None)
+    q.add_argument("--tags", default=None, help="Comma-separated words")
+    q.add_argument("--instrument", default=None)
+    q.add_argument("--articulation", default=None)
+    q.add_argument("--family", default=None)
+    q.add_argument("--library", default=None)
+    q.add_argument("--range", default=None, metavar="LOW-HIGH", help="Playable MIDI notes, e.g. 55-103")
+    q.add_argument("--keyswitch", action="append", default=[], metavar="NOTE=NAME",
+                   help="A key that switches articulation (repeatable), e.g. 24=Legato")
+    q.add_argument("--cc", action="append", default=[], metavar="CC=NAME",
+                   help="A controller the sound follows (repeatable), e.g. 1=Dynamics")
+    q.add_argument("--info-json", default=None, help="The info object as JSON (other flags are added to it)")
+
+
+def preset_info(args: Any) -> dict[str, Any] | None:
+    info: dict[str, Any] = json.loads(args.info_json) if args.info_json else {}
+    for key in ("description", "category", "instrument", "articulation", "family", "library"):
+        if getattr(args, key) is not None:
+            info[key] = getattr(args, key)
+    if args.tags is not None:
+        info["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+    if args.range:
+        low, _, high = args.range.partition("-")
+        info["range_low"], info["range_high"] = int(low), int(high)
+    if args.keyswitch:
+        info["keyswitches"] = [{"note": int(n), "name": name} for n, _, name in (k.partition("=") for k in args.keyswitch)]
+    if args.cc:
+        info["controllers"] = [{"cc": int(n), "name": name} for n, _, name in (c.partition("=") for c in args.cc)]
+    return info or None
+
+
+def add_preset_parser(sub: Any) -> None:
+    p = sub.add_parser("presets", help="Preset library: saved presets of every plugin, put one on a track")
+    p.add_argument("--json", action="store_true", help="Print the raw reply")
+    s = p.add_subparsers(dest="presets_cmd", required=True)
+    q = s.add_parser("list", help="Saved presets of every plugin: list [WORDS]")
+    q.add_argument("query", nargs="?", default="")
+    q.add_argument("--plugin", default=None, help="Only this plugin id")
+    q.add_argument("--category", default=None)
+    q.add_argument("--tag", default=None)
+    q.add_argument("--library", default=None)
+    q.add_argument("--available", action="store_true", help="Only presets usable here")
+    q.add_argument("--limit", type=int, default=200)
+    q = s.add_parser("apply", help="Put a preset on a track in one step: apply PRESET_ID [--track T]")
+    q.add_argument("preset_id")
+    q.add_argument("--track", type=int, default=None, help="Target track (default: a new instrument track)")
+    q.add_argument("--slot", type=int, default=None, help="-1 instrument, 0..3 insert")
+    q.add_argument("--replace", action="store_true", help="Swap another plugin out of that insert slot")
+    q.add_argument("--track-name", default=None)
+    q = s.add_parser("save", help="Save a slot's sound as a preset: save NAME --track T [--slot S] [info flags]")
+    q.add_argument("name")
+    q.add_argument("--track", type=int, required=True)
+    q.add_argument("--slot", type=int, default=-1, help="-1 instrument (default), 0..3 insert")
+    add_preset_info_arguments(q)
+    q = s.add_parser("info", help="Change what a preset says about itself: info PRESET_ID [flags]")
+    q.add_argument("preset_id")
+    q.add_argument("--replace-all", action="store_true", help="Drop the fields not given")
+    add_preset_info_arguments(q)
+    q = s.add_parser("delete", help="Delete a saved preset: delete PRESET_ID")
+    q.add_argument("preset_id")
+
+
+def run_preset(client: "McpClient", args: Any) -> int:
+    cmd = args.presets_cmd
+    if cmd == "list":
+        payload: dict[str, Any] = {"limit": args.limit, "available_only": args.available}
+        for key, value in (("query", args.query), ("plugin_id", args.plugin), ("category", args.category),
+                           ("tag", args.tag), ("library", args.library)):
+            if value:
+                payload[key] = value
+        res = client.call_tool("preset_library", payload)
+        if args.json or not res.get("ok"):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        for item in res["presets"]:
+            info = item.get("info", {})
+            what = " / ".join(x for x in (info.get("library"), info.get("instrument"), info.get("articulation"),
+                                          info.get("category")) if x)
+            flag = "" if item["available"] else f"  UNAVAILABLE: {item.get('reason')}"
+            print(f"{item['name']}  [{item['plugin_name']}]{'  ' + what if what else ''}{flag}\n    {item['preset_id']}")
+        print(f"{res['count']} preset(s) of {res['total']}")
+        for bad in res["unreadable"]:
+            print(f"Unreadable: {bad['path']}: {bad['reason']}")
+        return 0
+    if cmd == "apply":
+        payload = {"preset_id": args.preset_id, "replace": args.replace}
+        for key, value in (("track_id", args.track), ("slot_index", args.slot), ("track_name", args.track_name)):
+            if value is not None:
+                payload[key] = value
+        res = client.call_tool("preset_apply", payload)
+    elif cmd == "save":
+        payload = {"track_id": args.track, "slot_index": args.slot, "name": args.name}
+        if (info := preset_info(args)) is not None:
+            payload["info"] = info
+        res = client.call_tool("plugin_save_preset", payload)
+    elif cmd == "info":
+        res = client.call_tool("preset_set_info", {"preset_id": args.preset_id, "info": preset_info(args) or {},
+                                                   "merge": not args.replace_all})
+    else:
+        res = client.call_tool("preset_delete", {"preset_id": args.preset_id})
+    print(json.dumps(res, indent=2 if args.json else None))
+    return 0 if res.get("ok") else 1
+
+
+def add_instrument_parser(sub: Any) -> None:
+    p = sub.add_parser("instrument", help="Installed instruments of third-party plugins (instrument definitions)")
+    p.add_argument("--json", action="store_true", help="Print the raw reply")
+    s = p.add_subparsers(dest="instrument_cmd", required=True)
+    q = s.add_parser("list", help="Catalogue entries: list [WORDS], e.g. list violins nucleus")
+    q.add_argument("query", nargs="*", default=[])
+    q.add_argument("--library", default=None)
+    q.add_argument("--kind", default=None, help="instrument, snapshot, ...")
+    q.add_argument("--status", default=None, choices=["ready", "needs_capture", "unavailable"])
+    q.add_argument("--rescan", action="store_true", help="Read the definitions and the libraries again")
+    q.add_argument("--limit", type=int, default=100)
+    q = s.add_parser("load", help="Put an instrument on a track: load ENTRY_ID [--track T]")
+    q.add_argument("entry_id")
+    q.add_argument("--track", type=int, default=None, help="An instrument track (default: a new one)")
+    q.add_argument("--no-editor", action="store_true", help="Do not open the plugin's window")
+    q = s.add_parser("capture", help="Save what the plugin holds as the entry's preset: capture ENTRY_ID --track T")
+    q.add_argument("entry_id")
+    q.add_argument("--track", type=int, required=True)
+    q.add_argument("--name", default=None)
+    q.add_argument("--force", action="store_true", help="Capture even if nothing seems loaded")
+    s.add_parser("definitions", help="Definitions in use, their libraries and errors")
+
+
+def run_instrument(client: "McpClient", args: Any) -> int:
+    cmd = args.instrument_cmd
+    if cmd == "definitions":
+        print(json.dumps(client.read_resource("baccan://instruments/catalog"), indent=2))
+        return 0
+    if cmd == "list":
+        payload: dict[str, Any] = {"limit": args.limit, "rescan": args.rescan}
+        for key, value in (("query", " ".join(args.query)), ("library", args.library), ("kind", args.kind),
+                           ("status", args.status)):
+            if value:
+                payload[key] = value
+        res = client.call_tool("instrument_catalog", payload)
+        if args.json or not res.get("ok"):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        for e in res["entries"]:
+            what = " / ".join(e[k] for k in ("instrument", "articulation", "family", "category") if e.get(k))
+            why = f"  ({e['reason']})" if e.get("reason") else ""
+            print(f"{e['name']}  [{e['library']}, {e['kind']}]  {e['status']}{why}\n    {what}\n    {e['entry_id']}")
+        print(f"{res['count']} of {res['total']} entries; " +
+              ", ".join(f"{k}: {v}" for k, v in res["by_status"].items()))
+        if res.get("note"):
+            print(res["note"])
+        for bad in res["definition_errors"]:
+            print(f"Definition not used: {bad['file']}: {bad['error']}")
+        return 0
+    if cmd == "load":
+        payload = {"entry_id": args.entry_id, "open_editor": not args.no_editor}
+        if args.track is not None:
+            payload["track_id"] = args.track
+        res = client.call_tool("instrument_load", payload)
+        if not args.json and res.get("ok") and res.get("status") == "needs_capture":
+            print(f"{res['plugin_name']} is on track {res['track_id']} (window: {res['editor']}).")
+            for i, step in enumerate(res["steps"], 1):
+                print(f"  {i}. {step}")
+            print(f"Then: baccan_ctl.py instrument capture '{res['entry_id']}' --track {res['track_id']}")
+            return 0
+    else:
+        payload = {"entry_id": args.entry_id, "track_id": args.track, "force": args.force}
+        if args.name:
+            payload["name"] = args.name
+        res = client.call_tool("instrument_capture", payload)
+    print(json.dumps(res, indent=2 if args.json else None))
+    return 0 if res.get("ok") else 1
+
+
 def parameter_value(text: str, as_text: bool) -> tuple[str, Any]:
     """The argument that carries a typed parameter value: a number is normalized, the rest is read as shown."""
     if not as_text:
@@ -1165,9 +1341,54 @@ def add_generic_parsers(sub: Any) -> None:
     p = sub.add_parser("batch", help="Many calls in one session, from a file of JSON lines (- for stdin)")
     p.add_argument("file")
     p.add_argument("--keep-going", action="store_true", help="Run the remaining lines after a failure")
+    p = sub.add_parser("activity", help="What the application is doing in the background (baccan://activity)")
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Print the resource as it is")
+    p.add_argument("--watch", type=float, default=0.0, metavar="SECONDS",
+                   help="Print it again every second until nothing runs (at most SECONDS)")
+    p.add_argument("--cancel", type=int, default=None, metavar="ID", help="Ask a running job to stop")
+
+
+def _print_activity(data: dict[str, Any]) -> None:
+    print(("Busy: " if data.get("busy") else "Idle") + (data["summary"] if data.get("busy") else ""))
+    for job in data.get("jobs", []):
+        text = job["label"] + (f": {job['detail']}" if job.get("detail") else "")
+        if job["state"] == "running":
+            progress = "" if job.get("progress") is None else f" {round(job['progress'] * 100)}%"
+            extra = " - the window waits for it" if job.get("on_ui_thread") else ""
+            extra += " - cancelling" if job.get("cancel_requested") else (" - can be cancelled" if job.get("cancellable") else "")
+            print(f"  #{job['id']} {text}  [running{progress}, {job['elapsed_s']:.1f} s{extra}]")
+        else:
+            outcome = f": {job['message']}" if job.get("message") else ""
+            print(f"  #{job['id']} {text}  [{job['state']}{outcome}, took {job['elapsed_s']:.1f} s, "
+                  f"{job.get('finished_ago_s', 0):.1f} s ago]")
+    slow = data.get("slow_frames", [])
+    if slow:
+        print("Slow UI frames (latest last):")
+        for frame in slow[-5:]:
+            print(f"  {frame['total_ms']:.0f} ms, {frame['ago_s']:.0f} s ago: {frame['parts']}")
+
+
+def run_activity(client: "McpClient", args: Any) -> int:
+    if args.cancel is not None:
+        result, bad = invoke(client, "activity_cancel", {"id": args.cancel})
+        print(result.get("error") if bad else f"Asked job #{args.cancel} to stop")
+        return 1 if bad else 0
+    deadline = time.monotonic() + max(0.0, args.watch)
+    while True:
+        data = client.read_resource("baccan://activity")
+        if getattr(args, "json", False):
+            print(json.dumps(data, indent=2))
+        else:
+            _print_activity(data)
+        if not data.get("busy") or time.monotonic() >= deadline:
+            return 0
+        time.sleep(1.0)
+        print()
 
 
 def run_generic(client: "McpClient", args: Any) -> int | None:
+    if args.cmd == "activity":
+        return run_activity(client, args)
     if args.cmd == "tools":
         return run_tools(client, args)
     if args.cmd in ("do", "call"):
@@ -1527,6 +1748,8 @@ def main() -> int:
 
     add_sampler_parser(sub)
     add_player_parser(sub)
+    add_preset_parser(sub)
+    add_instrument_parser(sub)
 
     sub.add_parser("undo", help="Undo the last CommandBus action")
     sub.add_parser("redo", help="Redo the last undone CommandBus action")
@@ -2082,6 +2305,12 @@ def main() -> int:
 
         if args.cmd == "sampler":
             return run_sampler(client, args)
+
+        if args.cmd == "presets":
+            return run_preset(client, args)
+
+        if args.cmd == "instrument":
+            return run_instrument(client, args)
 
         if args.cmd == "player":
             return run_player(client, args)

@@ -5,6 +5,7 @@
 #include "ui/panel.hpp"
 
 #include <imgui.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <cstddef>
@@ -47,6 +48,10 @@ public:
         custom_roots_ = std::move(roots);
         samples_scanned_ = false;
     }
+    /// Runs an MCP tool in-process and returns its structured reply. The "My Presets" and
+    /// "Instruments" tabs use it, so that a person and an AI client go through the same code.
+    using ToolRunner = std::function<nlohmann::json(const std::string& tool, const nlohmann::json& args)>;
+    void set_tool_runner(ToolRunner run) { run_tool_ = std::move(run); }
 
 private:
     struct SampleEntry {
@@ -70,6 +75,9 @@ private:
     void draw_samples_tab();
     void draw_plugins_tab();
     void draw_presets_tab();
+    void draw_library_tab();
+    void draw_instruments_tab();
+    nlohmann::json run(const std::string& tool, const nlohmann::json& args);
 
     void add_sample_as_clip(const SampleEntry& entry) const;
     void load_plugin_on_target_track(const std::string& plugin_id, bool is_instrument,
@@ -91,6 +99,21 @@ private:
     std::vector<std::filesystem::path> custom_roots_;
     std::filesystem::path save_root_;
     std::function<void()> open_libraries_;
+
+    // "My Presets" and "Instruments" (docs/AI_LAYER.md, docs/INSTRUMENT_DEFINITIONS.md)
+    ToolRunner run_tool_;
+    nlohmann::json library_;     ///< preset_library reply
+    nlohmann::json instruments_; ///< instrument_catalog reply
+    std::string library_query_ = "\x01"; ///< the search text the lists were read with
+    std::string instruments_query_ = "\x01";
+    std::string selected_preset_id_;
+    std::string selected_entry_id_;
+    std::string status_;          ///< the last action's result, shown under the lists
+    nlohmann::json pending_load_; ///< instrument_load reply waiting for a capture
+    bool confirm_delete_ = false;
+    std::array<char, 256> info_description_{};
+    std::array<char, 64> info_category_{};
+    std::array<char, 128> info_tags_{};
 };
 
 } // namespace baccan::ui

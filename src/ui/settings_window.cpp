@@ -1,6 +1,7 @@
 #include "ui/settings_window.hpp"
 
 #include "core/asset_cache.hpp"
+#include "core/job_registry.hpp"
 #include "core/sample_library.hpp"
 #include "core/user_presets.hpp"
 
@@ -76,6 +77,9 @@ SettingsWindow::~SettingsWindow() {
     }
     if (yabridge_thread_.joinable()) {
         yabridge_thread_.join();
+    }
+    if (wine_thread_.joinable()) {
+        wine_thread_.join();
     }
 }
 
@@ -624,13 +628,22 @@ void SettingsWindow::start_plugin_scan() {
     scan_done_.store(0);
     scan_total_.store(0);
     scan_running_.store(true);
-    scan_thread_ = std::thread([this, extra = std::move(extra), oop, cache]() {
+    // The activity indicator and baccan://activity (docs/ACTIVITY.md); Cancel stops after the
+    // plugin being scanned.
+    auto activity = std::make_shared<core::JobRegistry::Job>(core::JobRegistry::global().start(
+        "plugin_scan", "Scanning plugins", {}, [this]() { scan_cancel_.store(true); }));
+    activity->set_progress_source([this]() {
+        const std::size_t total = scan_total_.load();
+        return total == 0 ? -1.0F : static_cast<float>(scan_done_.load()) / static_cast<float>(total);
+    });
+    scan_thread_ = std::thread([this, extra = std::move(extra), oop, cache, activity]() {
         auto& scanner = plugins::PluginScanner::global();
         const std::size_t n = scanner.scan_directories(
             plugins::PluginScanner::search_paths(extra), oop,
-            [this](std::size_t done, std::size_t total, const fs::path& current) {
+            [this, &activity](std::size_t done, std::size_t total, const fs::path& current) {
                 scan_done_.store(done);
                 scan_total_.store(total);
+                activity->set_detail(current.filename().string());
                 const std::scoped_lock lock(scan_mutex_);
                 scan_current_ = current.filename().string();
                 return !scan_cancel_.load();
@@ -641,6 +654,11 @@ void SettingsWindow::start_plugin_scan() {
             scan_summary_ = std::to_string(n) + " plugin(s) found" +
                             (scan_cancel_.load() ? " (cancelled)" : "");
             scan_current_.clear();
+        }
+        if (scan_cancel_.load()) {
+            activity->cancelled(std::to_string(n) + " plugin(s) found before it stopped");
+        } else {
+            activity->finish(std::to_string(n) + " plugin(s) found");
         }
         scan_running_.store(false);
     });
@@ -656,6 +674,22 @@ void SettingsWindow::join_finished_jobs() {
         }
         refresh_wine();
         start_plugin_scan(); // pick up the freshly bridged plugins
+    }
+    if (wine_ready_.exchange(false)) {
+        if (wine_thread_.joinable()) {
+            wine_thread_.join();
+        }
+        {
+            const std::scoped_lock lock(wine_mutex_);
+            yabridge_ = std::move(wine_found_.yabridge);
+            wine_prefixes_ = std::move(wine_found_.prefixes);
+            wine_dirs_ = std::move(wine_found_.dirs);
+        }
+        wine_loaded_ = true;
+        if (wine_again_) {
+            wine_again_ = false;
+            refresh_wine();
+        }
     }
 }
 
@@ -733,21 +767,41 @@ void SettingsWindow::draw_plugins() {
 }
 
 void SettingsWindow::refresh_wine() {
+    wine_loaded_ = true; // a search is on its way: the draw does not ask again
+    if (wine_running_.load()) {
+        wine_again_ = true; // the folders changed meanwhile: look once more when it ends
+        return;
+    }
+    if (wine_thread_.joinable()) {
+        wine_thread_.join();
+    }
     std::vector<fs::path> extra;
     for (const std::string& s : host_.settings.plugins.extra_wine_prefixes) {
         extra.emplace_back(s);
     }
-    const fs::path home = home_dir();
-    yabridge_ = plugins::wine::detect_yabridge(home);
-    // Prefixes already used by yabridge (any name/location) are always shown.
-    for (const fs::path& dir : yabridge_.plugin_dirs) {
-        if (fs::path prefix = plugins::wine::prefix_of(dir); !prefix.empty()) {
-            extra.push_back(std::move(prefix));
+    wine_running_.store(true);
+    auto activity = std::make_shared<core::JobRegistry::Job>(
+        core::JobRegistry::global().start("wine_plugins", "Looking for Windows plugins in Wine prefixes"));
+    activity->set_quiet();
+    wine_thread_ = std::thread([this, extra = std::move(extra), home = home_dir(), activity]() mutable {
+        WineFindings found;
+        found.yabridge = plugins::wine::detect_yabridge(home);
+        // Prefixes already used by yabridge (any name/location) are always shown.
+        for (const fs::path& dir : found.yabridge.plugin_dirs) {
+            if (fs::path prefix = plugins::wine::prefix_of(dir); !prefix.empty()) {
+                extra.push_back(std::move(prefix));
+            }
         }
-    }
-    wine_prefixes_ = plugins::wine::detect_wine_prefixes(home, extra);
-    wine_dirs_ = plugins::wine::find_wine_plugin_dirs(wine_prefixes_, yabridge_);
-    wine_loaded_ = true;
+        found.prefixes = plugins::wine::detect_wine_prefixes(home, extra);
+        found.dirs = plugins::wine::find_wine_plugin_dirs(found.prefixes, found.yabridge);
+        {
+            const std::scoped_lock lock(wine_mutex_);
+            wine_found_ = std::move(found);
+        }
+        activity->finish();
+        wine_running_.store(false);
+        wine_ready_.store(true);
+    });
 }
 
 void SettingsWindow::draw_wine() {
@@ -778,6 +832,9 @@ void SettingsWindow::draw_wine() {
         ImGui::PopTextWrapPos();
     }
 
+    if (wine_running_.load()) {
+        ImGui::TextDisabled("Looking for Windows plugins in the Wine prefixes...");
+    }
     ImGui::Text("Wine prefixes: %zu", wine_prefixes_.size());
     for (const fs::path& prefix : wine_prefixes_) {
         ImGui::BulletText("%s", prefix.c_str());
@@ -835,11 +892,19 @@ void SettingsWindow::draw_wine() {
                 yabridge_thread_.join();
             }
             yabridge_running_.store(true);
-            yabridge_thread_ = std::thread([this, info = yabridge_, dirs = to_bridge]() {
+            auto activity = std::make_shared<core::JobRegistry::Job>(core::JobRegistry::global().start(
+                "yabridge_sync", "Bridging Windows plugins (yabridgectl)",
+                std::to_string(to_bridge.size()) + " folder(s)"));
+            yabridge_thread_ = std::thread([this, info = yabridge_, dirs = to_bridge, activity]() {
                 const auto res = plugins::wine::yabridge_add_and_sync(info, dirs);
                 {
                     const std::scoped_lock lock(yabridge_mutex_);
                     yabridge_log_ = res.output + (res.exit_code == 0 ? "\nDone." : "\nFailed.");
+                }
+                if (res.exit_code == 0) {
+                    activity->finish();
+                } else {
+                    activity->fail("yabridgectl failed (Settings > Plugins shows its output)");
                 }
                 yabridge_running_.store(false);
                 yabridge_finished_.store(true);

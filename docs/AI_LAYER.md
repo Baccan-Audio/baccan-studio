@@ -115,6 +115,35 @@ Macros and factory presets are `baccan.player`'s parameters (`plugin_*` tools). 
 
 `player credits` prints who made the loaded sounds and what they ask.
 
+### Preset library and instrument catalogue
+
+Third-party instruments and their presets, for any plugin (CLAP, VST3, Windows plugins through yabridge,
+first-party ones). A saved preset holds the plugin's own state plus an optional description (`info`):
+`description`, `category`, `tags`, `instrument`, `articulation`, `family`, `library`, `range_low` /
+`range_high` (MIDI notes), `keyswitches` (`[{note, name}]`), `controllers` (`[{cc, name}]`). The catalogue lists
+the instrument files of installed libraries, found by declarative definitions
+([INSTRUMENT_DEFINITIONS.md](INSTRUMENT_DEFINITIONS.md)); nothing vendor-specific is in the code.
+
+| Tool | Does | CLI (`tools/baccan_ctl.py ...`) |
+|------|------|-----|
+| `preset_library` | every saved preset of every plugin without loading any: `available`, else `reason` (plugin not installed, scan failed, source file gone); filters `query`, `plugin_id`, `category`, `tag`, `library`, `available_only` | `presets list [WORDS]` |
+| `preset_apply` | a preset on a track in **one undo step**, loading its plugin when the slot does not hold it (no `track_id`: a new instrument track) | `presets apply ID [--track T]` |
+| `plugin_save_preset` | saves a slot's sound; `info` describes it; refused while the plugin loads; returns `preset_id` | `presets save NAME --track T [flags]` |
+| `preset_set_info`, `preset_delete` | change a preset's description (merge, `null` removes a field); delete its file | `presets info ID ...`, `presets delete ID` |
+| `instrument_catalog` | catalogue entries with `status` **ready** (a preset holds it), **needs_capture**, **unavailable** (+ `reason`), names and fields from paths; `rescan` | `instrument list [WORDS]` |
+| `instrument_load` | ready: the preset in one step; needs capture: the plugin on a track, its window opened, the file and the steps for the person, and the `next` call | `instrument load ID [--track T]` |
+| `instrument_capture` | saves what the plugin holds as the entry's preset with its names filled in; refused while loading or when the state size has not changed since `instrument_load` or, when the plugin was still starting then, since `plugin_open_editor` first opened it (`force`); otherwise a `warning` says nothing could be compared | `instrument capture ID --track T` |
+
+Resources: `baccan://presets/library` (every preset) and `baccan://instruments/catalog` (definitions,
+libraries, counts by status, definition errors). `plugin_open_editor` also opens a third-party plugin's own
+window. Parameters that stand for MIDI controllers (VST3 `IMidiMapping` targets such as Nexus's "MIDI CC 0|7")
+are marked `midi_controller: true` in `baccan://plugins/{instance_id}/parameters` and are never stored in
+presets ([D-028](DECISIONS.md#d-028--third-party-instruments-through-saved-plugin-states-and-declarative-definitions-unreleased)).
+
+"Add the violins of Nucleus": `instrument_catalog {query: "violins nucleus"}` → pick an entry → `instrument_load`.
+When it is ready that is all; otherwise ask the person to load the named file in the plugin, then
+`instrument_capture`. Baccan cannot see inside a third-party plugin: a capture holds whatever it had loaded.
+
 ### Sampler (M30)
 
 The sound (envelopes, filter, drive, LFOs, modulation matrix, voices) is `baccan.sampler`'s parameters: `plugin_set_param`, `plugin_set_params_batch`, `plugin_load_preset`. The samples are zones, with their own tools ([SAMPLER.md](SAMPLER.md)); each change is one undo step.
@@ -168,8 +197,8 @@ The sound (envelopes, filter, drive, LFOs, modulation matrix, voices) is `baccan
 | `track_move` | `track_id`, `to_index` | Reorders the track list (it does not pan): index within the source or aux group, a whole number from 0. Returns the `index` the track ended at; one past the last place is limited and listed in `clamped`. A move that would change nothing is an error saying where the track is |
 | `track_duplicate` | `track_id` | Source tracks; returns `new_track_id` |
 | `track_set_color` | `track_id`, `color_hex` or `color_rgba` | `color_hex` is `"#RRGGBB"` or `"#RRGGBBAA"`; `color_rgba` is the number 0xRRGGBBAA. A fully transparent colour (alpha 0: what 0xRRGGBB or 0 turn into) is refused |
-| `plugin_list_presets` | `track_id`, `slot_index` (or `instance_id`) | Factory and user presets of the slot's plugin |
-| `plugin_save_preset` | `track_id`, `slot_index`, `name` | User preset (parameters + plugin state); same name replaces |
+| `plugin_list_presets` | `track_id`, `slot_index` (or `instance_id`) | Factory and user presets of the slot's plugin (user ones with `preset_id` and `info`) |
+| `plugin_save_preset` | `track_id`, `slot_index`, `name`, `info` | User preset (parameters + plugin state); same name replaces. See [Preset library](#preset-library-and-instrument-catalogue) |
 | `plugin_delete_preset` | `track_id`, `slot_index`, `name` | |
 | `track_arm` | `track_id`, `armed` | Record arm (Audio tracks: record the input; Instrument tracks: record played MIDI) |
 | `track_set_input` | `track_id`, `first_input` (1–8), `stereo`, `monitor` | See [RECORDING.md](RECORDING.md) |
@@ -182,7 +211,7 @@ The sound (envelopes, filter, drive, LFOs, modulation matrix, voices) is `baccan
 | `project_import_flp` | `path`, `sample_dirs` | Imports an FL Studio `.flp` (one undo step), returns a conversion report — see [FLP_IMPORT.md](FLP_IMPORT.md) |
 | `plugin_load` | `track_id`, `slot_role`, `slot_index`, `plugin_id`, `replace` | `slot_role` ∈ `instrument`, `insert_fx`; `plugin_id` from `baccan://plugins/catalog` (the old `builtin.*` ids still work), an empty string empties the slot. An unknown or missing id is an error, which lists the built-in ids for that kind of slot (`valid_plugin_ids`); a slot that refuses (no such track, an effect-only track, a frozen one) says why. **Effects are never swapped unasked:** without `slot_index` (0–3) an effect goes into the first free slot, and a slot that holds one is refused, naming it and the free slots, unless `replace` is true; emptying a slot needs its `slot_index`. A track has one instrument, so loading one swaps it. `replaced` (`plugin_id`, `instance_id`) says what left the slot. CLI `load-plugin --track T --slot S [--replace]` |
 | `plugin_load_preset` | `track_id`, `slot_index`, `preset_name` or `preset_index` | User presets (by name) and factory presets |
-| `plugin_open_editor` | `track_id` + `slot_index`, or `instance_id`; `open` (default true) | Shows or hides the editor window of a first-party effect (Spectrum, Scope, Vectorscope, Meter, Equalizer, Voice). Needs the application window; changes nothing in the project. CLI `open-editor`. A Baccan Meter is reset by flipping its `reset` parameter (0 ↔ 1) with `plugin_set_param`. A Baccan Scope is frozen with `freeze` 1; set `position` 1 to view the newest signal |
+| `plugin_open_editor` | `track_id` + `slot_index`, or `instance_id`; `open` (default true) | Shows or hides the editor window of a first-party effect (Spectrum, Scope, Vectorscope, Meter, Equalizer, Voice) or a third-party plugin's own window (`window`: `baccan` or `plugin`). Needs the application window; changes nothing in the project. CLI `open-editor`. A Baccan Meter is reset by flipping its `reset` parameter (0 ↔ 1) with `plugin_set_param`. A Baccan Scope is frozen with `freeze` 1; set `position` 1 to view the newest signal |
 | `plugin_set_param` | `instance_id`, `param_id` or `param_name`, `normalized_value` or `value_text`, `merge` | `normalized_value` is 0–1, never Hz, dB or seconds; outside that range is an error. `value_text` is the value as the parameter shows it: a unit it does not use is refused, a number beyond its range is listed in `clamped`. In `plugin_set_params_batch` one bad value refuses the whole batch |
 | `mixer_set_strip` | `track_id`, `gain_db`, `pan`, `mute`, `solo` | `gain_db` -60 to 6, `pan` -1 to 1. A value outside is limited; the reply holds the applied values and lists it in `clamped` |
 | `send_set_routing` | `source_track_id`, `aux_track_id`, `enabled`, `gain_db`, `pre_fader` | `gain_db` -60 to 6, limited and listed in `clamped` like the strip |
@@ -200,6 +229,20 @@ The sound (envelopes, filter, drive, LFOs, modulation matrix, voices) is `baccan
 | `signature_set` / `signature_delete` | `beat`, `numerator`, `denominator` / `beat` | Time-signature change from the bar containing `beat` (snapped to the bar start); beat 0 = the initial signature. A bar is `numerator * 4 / denominator` quarter-note beats |
 
 Full JSON input/output schemas will be defined in M5 under `docs/mcp/`, generated from code where possible.
+
+### Background work (`baccan://activity`, `activity_cancel`)
+
+`baccan://activity` lists what the application does in the background (saves, opening, renders,
+the plugin scan, audio edits, pitch analysis, instrument loads...) with progress, whether a job can
+be cancelled and whether it holds the UI thread, plus the latest slow UI frames. `activity_cancel`
+`{id}` asks a job to stop; it is refused, with the reason, for an unknown id, a job that ended or one
+that cannot stop. CLI: `baccan_ctl.py activity [--watch SECONDS] [--json] [--cancel ID]`.
+
+In the window, `project_save`, `project_open`, `project_new` (demo songs), `autosave_recover`,
+`export_mix`, `audio_analyze` and `export_stems` answer once the work is done, but the work no longer
+holds the UI thread; tool calls queued while a project opens wait until it is in place. A request
+dropped because the application quits gets an error instead of no answer. Over `--mcp-stdio`
+nothing changed. See [ACTIVITY.md](ACTIVITY.md).
 
 ### Security
 

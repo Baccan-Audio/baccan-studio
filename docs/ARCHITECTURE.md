@@ -63,6 +63,23 @@ flowchart TB
 
 > The `CommandBus` is the **only** mutation point of the `ProjectModel`. UI, MCP and extensions produce commands; the bus applies them, records undo, and pushes a new execution plan or an `EngineCommand` to the audio engine.
 
+## Background work
+
+Slow work leaves the UI thread wherever the rules allow it ([ACTIVITY.md](ACTIVITY.md)). Every job,
+whichever thread runs it, is listed in `core::JobRegistry` (thread-safe, never used by the audio
+callback), which the activity indicator, `baccan://activity` and the slow-frame logger read.
+
+| Thread | Role |
+|--------|------|
+| **Project I/O worker** (`SerialWorker` in `ProjectWorkflow`) | Writes saves and autosaves, reads opened projects, one at a time and in order |
+| **Background tasks** (`core::BackgroundTasks`) | Offline renders of projects of Baccan's own devices (exports, `export_mix`, `audio_analyze`, stems) |
+| **Settings writer** | Writes `settings.json` serialised on the UI thread |
+| **Wine search** (Settings window) | Walks Wine prefixes for Windows plugins |
+
+Work that must stay on the UI thread (third-party plugins: creation, state, renders that create
+them) goes through `core::AfterFrameQueue`: it runs right after a frame that shows the job. MCP
+requests can answer later (`McpServer::defer_reply`): the client waits, the UI thread does not.
+
 ## Life of a change (example: create a track)
 
 ```mermaid

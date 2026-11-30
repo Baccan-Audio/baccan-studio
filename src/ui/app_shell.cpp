@@ -14,10 +14,13 @@
 #include "core/sound_library.hpp"
 #include "core/project_model.hpp"
 #include "core/asset_cache.hpp"
+#include "core/frame_profiler.hpp"
 #include "core/user_presets.hpp"
 #include "core/video_driver.hpp"
 #include "ui/project_workflow.hpp"
 #include "ui/window_title.hpp"
+#include "ui/activity_indicator.hpp"
+#include "ui/background_work.hpp"
 #include "extensions/extension_manager.hpp"
 #include "plugins/plugin_event_loop.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -57,6 +60,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+/// Slow-frame logger: times one part of a UI frame (see core::FrameProfiler).
+#define BACCAN_TIMED(name) const ::baccan::core::FrameProfiler::ScopedSection baccan_timed_part_(name)
 
 namespace baccan::ui {
 
@@ -222,6 +228,7 @@ struct AppShell::Impl {
     audio::TempoStretchService tempo_stretch; ///< D-022: stretches followed clips in the background
     audio::AudioEditService audio_edit{command_bus}; ///< Audio Editor jobs (panel and MCP)
     audio::sampler::Recorder sampler_recorder{audio_engine}; ///< Baccan Sampler (window and MCP)
+    plugins::catalog::Service instrument_catalog; ///< installed instruments (Browser and MCP)
     ai::McpServer mcp_server{command_bus, audio_engine};
     extensions::ExtensionManager extension_manager{mcp_server};
     PanelHost panels{settings};
@@ -245,6 +252,7 @@ struct AppShell::Impl {
     std::chrono::steady_clock::time_point last_midi_hotplug;
     std::chrono::steady_clock::time_point last_activity;   ///< M15 idle throttling
     std::chrono::steady_clock::time_point last_frame_start;
+    ActivityIndicator activity; ///< what runs in the background (top of the window)
     /// Milliseconds to wait before the next frame (0 = render now). See throttle_wait_ms().
     [[nodiscard]] int throttle_wait_ms();
 
@@ -309,6 +317,7 @@ struct AppShell::Impl {
 
     void handle_key_event(const SDL_KeyboardEvent& key_ev, bool pressed);
     void draw_frame();
+    void handle_shortcuts();
     void draw_main_menu();
     void draw_about_popup();
     void draw_shortcuts_popup();
@@ -722,17 +731,21 @@ void AppShell::Impl::install_mcp_settings_bridge() {
         [this](const std::filesystem::path& requested, std::filesystem::path& saved, std::string& error) {
             return workflow->save_for_mcp(requested, saved, error); // UI thread (main-thread dispatch)
         });
-    mcp_server.set_project_host(
-        {[this]() { return workflow->is_modified(); },
-         [this]() { return workflow->path(); },
-         [this](const std::filesystem::path& file, std::string& error) { return workflow->open_for_mcp(file, error); },
-         [this](const std::string& demo, std::string& error) { return workflow->new_for_mcp(demo, error); }});
+    ai::ProjectHost project_host{
+        [this]() { return workflow->is_modified(); },
+        [this]() { return workflow->path(); },
+        [this](const std::filesystem::path& file, std::string& error) { return workflow->open_for_mcp(file, error); },
+        [this](const std::string& demo, std::string& error) { return workflow->new_for_mcp(demo, error); }};
     ai::AppHost app_host;
     app_host.config_dir = [this]() { return config_dir; };
     app_host.recover = [this](const core::AutosaveInfo& info, std::string& error) {
         return workflow->recover_autosave(info, error);
     };
     app_host.autosaves_changed = [this]() { workflow->refresh_recovery(); };
+    if (!options.mcp_stdio) { // the window: slow work leaves the UI thread (docs/ACTIVITY.md)
+        connect_background_work(mcp_server, *workflow, project_host, app_host);
+    }
+    mcp_server.set_project_host(std::move(project_host));
     if (!options.mcp_stdio) { // the window loads the extensions and owns the plugin scan
         app_host.extension_actions = [this]() {
             std::vector<ai::ExtensionActionInfo> actions;
@@ -812,7 +825,10 @@ int AppShell::Impl::throttle_wait_ms() {
     }
     const bool focused = SDL_GetKeyboardFocus() != nullptr;
     // Playing: smooth playhead/meters; stopped: still responsive; background: minimal.
-    const int fps = focused ? (playing ? 60 : 30) : (playing ? 30 : 10);
+    int fps = focused ? (playing ? 60 : 30) : (playing ? 30 : 10);
+    if (activity_needs_redraw()) {
+        fps = std::max(fps, focused ? 30 : 15); // the activity indicator animates, gently
+    }
     const auto frame = milliseconds(1000 / fps);
     const auto elapsed = duration_cast<milliseconds>(now - last_frame_start);
     return elapsed >= frame ? 0 : static_cast<int>((frame - elapsed).count());
@@ -1163,7 +1179,9 @@ void AppShell::Impl::draw_main_menu() {
     std::snprintf(info, sizeof(info), "%s  |  %s  |  %s  ", command_bus.model().title.c_str(),
                   gpu.c_str(), SDL_GetCurrentVideoDriver());
     const float w = ImGui::CalcTextSize(info).x;
-    ImGui::SameLine(ImGui::GetWindowWidth() - w - ImGui::GetStyle().ItemSpacing.x);
+    activity.draw_in_menu_bar(ImGui::GetWindowWidth() - w - ImGui::GetStyle().ItemSpacing.x * 3.0F);
+    ImGui::SameLine(std::max(ImGui::GetWindowWidth() - w - ImGui::GetStyle().ItemSpacing.x,
+                             ImGui::GetCursorPosX() + ImGui::GetStyle().ItemSpacing.x));
     ImGui::TextDisabled("%s", info);
     ImGui::EndMainMenuBar();
 }
@@ -1281,7 +1299,10 @@ void AppShell::Impl::draw_about_popup() {
 
 void AppShell::Impl::draw_frame() {
     command_bus.drain_async_queue();
-    (void)audio_engine.poll_async_loads(command_bus.model()); // M15 async plugin loading
+    {
+        BACCAN_TIMED("install loaded plugins");
+        (void)audio_engine.poll_async_loads(command_bus.model()); // M15 async plugin loading
+    }
     (void)audio_engine.graph().poll_latency_changes();        // M24 plugin delay compensation
     audio_engine.pump_master_analysis();                      // M24 loudness / spectrum
     if (automation_recorder != nullptr) {
@@ -1290,11 +1311,55 @@ void AppShell::Impl::draw_frame() {
     if (midi_learn != nullptr) {
         midi_learn->pump();                                   // M25 MIDI learn
     }
-    (void)plugins::PluginEventLoop::instance().poll_once();
+    {
+        BACCAN_TIMED("plugin event loop");
+        (void)plugins::PluginEventLoop::instance().poll_once();
+    }
 
     if (ImGui::Shortcut(ImGuiKey_F1, ImGuiInputFlags_RouteGlobal)) {
         open_user_guide();
     }
+    if (!workflow->is_opening()) { // no shortcut may edit the project about to be replaced
+        handle_shortcuts();
+    }
+    {
+        BACCAN_TIMED("engine events");
+        poll_engine_events();
+    }
+
+    {
+        BACCAN_TIMED("menu and dialogs");
+        draw_main_menu();
+        workflow->draw_modals();
+        draw_shortcuts_popup();
+    }
+    const ImGuiID dockspace_id = draw_dockspace();
+    {
+        BACCAN_TIMED("panels");
+        panels.draw_all(dockspace_id);
+    }
+    {
+        BACCAN_TIMED("effect editors");
+        plugin_editors.draw();
+    }
+
+    if (piano_roll != nullptr && piano_roll->consume_focus_request()) {
+        ImGui::SetWindowFocus(PanelHost::window_name(*piano_roll).c_str());
+    }
+
+    draw_about_popup();
+    if (settings_window != nullptr) {
+        BACCAN_TIMED("settings window");
+        settings_window->draw();
+    }
+    poll_dialog_results();
+    draw_flp_report_popup();
+    if (show_imgui_demo) {
+        ImGui::ShowDemoWindow(&show_imgui_demo);
+    }
+}
+
+void AppShell::Impl::handle_shortcuts() {
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Q, ImGuiInputFlags_RouteGlobal)) {
         workflow->request_quit();
     }
@@ -1338,28 +1403,6 @@ void AppShell::Impl::draw_frame() {
         settings_window != nullptr) {
         settings_window->open();
     }
-    poll_engine_events();
-
-    draw_main_menu();
-    workflow->draw_modals();
-    draw_shortcuts_popup();
-    const ImGuiID dockspace_id = draw_dockspace();
-    panels.draw_all(dockspace_id);
-    plugin_editors.draw();
-
-    if (piano_roll != nullptr && piano_roll->consume_focus_request()) {
-        ImGui::SetWindowFocus(PanelHost::window_name(*piano_roll).c_str());
-    }
-
-    draw_about_popup();
-    if (settings_window != nullptr) {
-        settings_window->draw();
-    }
-    poll_dialog_results();
-    draw_flp_report_popup();
-    if (show_imgui_demo) {
-        ImGui::ShowDemoWindow(&show_imgui_demo);
-    }
 }
 
 void AppShell::Impl::render() {
@@ -1377,7 +1420,7 @@ void AppShell::Impl::maybe_save_settings(bool force) {
     if (!force && (!settings_dirty || now - last_settings_save < kSettingsSaveThrottle)) {
         return;
     }
-    if (!core::save_settings(settings, settings_path)) {
+    if (!save_settings_in_background(settings, settings_path, force)) { // written off the UI thread
         std::fprintf(stderr, "baccan: could not save settings to %s\n",
                      settings_path.string().c_str());
     }
@@ -1429,6 +1472,10 @@ int AppShell::run() {
     s.ini_path = (s.config_dir / "imgui.ini").string();
     s.settings = core::load_settings(s.settings_path);
     (void)plugins::PluginScanner::global().load_cache(s.config_dir / "plugins_cache.json");
+    // Instrument catalogue: shipped definitions plus the person's own; scanned on first use only.
+    s.instrument_catalog.configure(plugins::catalog::shipped_definition_dirs(),
+                                   {plugins::catalog::user_definition_dir()}, plugins::catalog::current_environment);
+    s.mcp_server.set_instrument_catalog(&s.instrument_catalog);
 
     // Pitch edits are rendered in the background (never while a project loads or a note drags).
     s.audio_engine.set_tune_renderer(&s.tune_renderer);
@@ -1437,7 +1484,9 @@ int AppShell::run() {
         [&s](const core::ProjectModel& proj) { s.audio_engine.sync_from_project(proj); });
     s.workflow = std::make_unique<ProjectWorkflow>(ProjectWorkflow::Deps{
         s.command_bus, s.audio_engine, s.settings, s.config_dir, s.status_banner,
-        s.settings_dirty, nullptr});
+        s.settings_dirty, nullptr,
+        s.options.mcp_stdio ? nullptr : &background_tasks(),     // the window: files and renders in the
+        s.options.mcp_stdio ? nullptr : &after_frame_queue()});  // background (docs/ACTIVITY.md)
 
     if (!s.options.project_path.empty()) {
         std::string err;
@@ -1635,6 +1684,20 @@ int AppShell::run() {
             s.settings_window->open_section("library");
         }
     });
+    // "My Presets" and "Instruments" run the MCP tools in-process: one code path for people and clients.
+    s.browser_panel->set_tool_runner([&s](const std::string& tool, const nlohmann::json& args) {
+        const nlohmann::json request{{"jsonrpc", "2.0"}, {"id", 0}, {"method", "tools/call"},
+                                     {"params", {{"name", tool}, {"arguments", args}}}};
+        const nlohmann::json reply =
+            nlohmann::json::parse(s.mcp_server.handle_jsonrpc_message(request.dump()), nullptr, false);
+        if (reply.is_object() && reply.contains("result")) {
+            return reply["result"].value("structuredContent", nlohmann::json::object());
+        }
+        const std::string why = reply.is_object() && reply.contains("error")
+                                    ? reply["error"].value("message", std::string("failed"))
+                                    : std::string("no reply");
+        return nlohmann::json{{"ok", false}, {"error", why}};
+    });
     auto pitch_panel = std::make_unique<PitchEditorView>(s.audio_engine, s.command_bus, s.tune_service,
                                                          &s.tune_renderer);
     pitch_panel->set_preview_mode(s.settings.pitch_preview == "off"    ? PitchEditorView::PreviewMode::Off
@@ -1771,6 +1834,19 @@ int AppShell::run() {
         s.plugin_editors.open(track, slot);
         return s.plugin_editors.is_open(track, slot);
     });
+    s.mcp_server.set_native_editor_opener([&s](std::uint32_t track, int slot, bool open) {
+        const audio::ChannelStrip* strip =
+            track == 0 ? s.audio_engine.graph().master_strip() : s.audio_engine.graph().find_strip(track);
+        audio::AudioDevice* dev = strip != nullptr ? strip->device_at_slot(slot) : nullptr;
+        if (dev == nullptr) {
+            return false;
+        }
+        if (!open) {
+            s.plugin_windows.close_window_for_device(dev);
+            return true;
+        }
+        return s.plugin_windows.open_window_for_device(dev);
+    });
     s.panels.add(std::move(timeline_panel));
     s.panels.add(std::move(pr_panel));
     s.panels.add(std::move(pitch_panel));
@@ -1804,6 +1880,7 @@ int AppShell::run() {
     s.init_imgui();
     s.apply_interface_settings();
     s.create_settings_window();
+    start_activity_preview_from_env(s.activity); // BACCAN_ACTIVITY_PREVIEW (screenshots only)
     s.device_panel->set_scan_handler([&s]() {
         s.settings_window->start_plugin_scan();
         s.settings_window->open_section("plugins");
@@ -1825,6 +1902,7 @@ int AppShell::run() {
 
     const auto start = std::chrono::steady_clock::now();
     int frames = 0;
+    core::FrameProfiler frame_profiler; // slow-frame logger (stderr and baccan://activity)
     s.last_activity = std::chrono::steady_clock::now();
     while (!s.quit_requested) {
         // M15: sleep until the next throttled frame, waking up immediately on any event
@@ -1835,8 +1913,10 @@ int AppShell::run() {
             }
         }
         s.last_frame_start = std::chrono::steady_clock::now();
+        frame_profiler.begin_frame();
         s.plugin_windows.poll_x11_events();
         if (s.plugin_windows.open_window_count() > 0) {
+            BACCAN_TIMED("close retired plugin windows");
             // Editors of devices that a project change (New/Open/Recover, track removal, plugin
             // swap) has retired must not outlive them.
             s.plugin_windows.close_orphans([&s](const audio::AudioDevice* dev) {
@@ -1863,6 +1943,7 @@ int AppShell::run() {
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            BACCAN_TIMED("events");
             if (event.type != SDL_EVENT_USER) {
                 s.last_activity = s.last_frame_start;
             }
@@ -1885,13 +1966,21 @@ int AppShell::run() {
                 s.handle_key_event(event.key, false);
             }
         }
-        (void)s.mcp_server.pump_main_thread_requests();
-        s.audio_edit.poll(); // apply a finished Audio Editor job
+        (void)s.mcp_server.pump_main_thread_requests(); // each request is timed inside
+        {
+            BACCAN_TIMED("apply audio edit");
+            s.audio_edit.poll(); // apply a finished Audio Editor job
+        }
         if (s.sampler_view != nullptr) {
+            BACCAN_TIMED("sampler update");
             s.sampler_view->update(); // file dialog answers, the recording's time limit
         }
-        s.player_service.poll(); // apply a loaded instrument
+        {
+            BACCAN_TIMED("install loaded instrument");
+            s.player_service.poll(); // apply a loaded instrument
+        }
         if (s.player_view != nullptr) {
+            BACCAN_TIMED("player update");
             s.player_view->update();
         }
         if (s.sampler_view != nullptr && s.player_view != nullptr) {
@@ -1905,14 +1994,18 @@ int AppShell::run() {
                               " GiB of replaced audio";
         }
         if (s.audio_editor != nullptr) {
+            BACCAN_TIMED("audio editor playback");
             const auto state = s.settings.panels.find(s.audio_editor->id());
             if (state != s.settings.panels.end() && !state->second.visible) {
                 s.audio_editor->stop(); // a closed editor plays nothing
             }
             s.audio_editor->update_playback();
         }
-        s.workflow->poll(s.audio_engine.transport().is_playing() ||
-                         s.audio_engine.is_capturing_audio() || s.audio_engine.is_capturing_midi());
+        {
+            BACCAN_TIMED("project workflow");
+            s.workflow->poll(s.audio_engine.transport().is_playing() ||
+                             s.audio_engine.is_capturing_audio() || s.audio_engine.is_capturing_midi());
+        }
         if (const std::string title = s.workflow->window_title(kAppName);
             title != s.last_window_title) {
             s.last_window_title = title;
@@ -1921,18 +2014,30 @@ int AppShell::run() {
         if (s.workflow->quit_confirmed()) {
             s.quit_requested = true;
         }
-        s.plugin_editors.pump_devices(); // M26: meters see every sample, minimised or not
+        {
+            BACCAN_TIMED("analyzer devices");
+            s.plugin_editors.pump_devices(); // M26: meters see every sample, minimised or not
+        }
         if ((SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) != 0) {
+            (void)after_frame_queue().run(); // nothing to show: no reason to wait
+            background_tasks().reap();
+            (void)frame_profiler.end_frame();
             SDL_Delay(10);
             continue;
         }
 
-        s.renderer->new_frame();
-        ImGui_ImplSDL3_NewFrame();
-        sanitize_monitors(s.window);
-        ImGui::NewFrame();
+        {
+            BACCAN_TIMED("new frame");
+            s.renderer->new_frame();
+            ImGui_ImplSDL3_NewFrame();
+            sanitize_monitors(s.window);
+            ImGui::NewFrame();
+        }
         s.draw_frame();
-        s.render();
+        {
+            BACCAN_TIMED("render");
+            s.render();
+        }
 
         ++frames;
         const bool last_frame = s.options.max_frames > 0 && frames >= s.options.max_frames;
@@ -1941,8 +2046,21 @@ int AppShell::run() {
                 std::fprintf(stderr, "baccan: screenshot failed: %s\n", SDL_GetError());
             }
         }
-        s.renderer->present();
-        s.maybe_save_settings(false);
+        {
+            BACCAN_TIMED("present");
+            s.renderer->present();
+        }
+        {
+            BACCAN_TIMED("save settings");
+            s.maybe_save_settings(false);
+        }
+        {
+            // Work that must hold this thread runs now that the window shows it is coming.
+            BACCAN_TIMED("work after the frame");
+            (void)after_frame_queue().run();
+            background_tasks().reap();
+        }
+        (void)frame_profiler.end_frame();
         if (last_frame) {
             s.quit_requested = true;
         }
@@ -1954,7 +2072,7 @@ int AppShell::run() {
         std::printf("frames=%d seconds=%.2f avg_fps=%.1f\n", frames, seconds,
                     static_cast<double>(frames) / seconds);
     }
-    s.workflow->shutdown(); // clean exit: no crash-recovery autosave to offer next time
+    finish_background_work(*s.workflow); // and a clean exit: no crash-recovery autosave next time
     s.shutdown();
     return 0;
 }

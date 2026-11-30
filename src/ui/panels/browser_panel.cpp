@@ -164,7 +164,278 @@ void BrowserPanel::draw() {
             draw_presets_tab();
             ImGui::EndTabItem();
         }
+        if (run_tool_ && ImGui::BeginTabItem("My Presets")) {
+            draw_library_tab();
+            ImGui::EndTabItem();
+        }
+        if (run_tool_ && ImGui::BeginTabItem("Instruments")) {
+            draw_instruments_tab();
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
+    }
+}
+
+nlohmann::json BrowserPanel::run(const std::string& tool, const nlohmann::json& args) {
+    nlohmann::json reply = run_tool_ ? run_tool_(tool, args) : nlohmann::json{{"ok", false}, {"error", "unavailable"}};
+    if (!reply.is_object()) {
+        reply = nlohmann::json{{"ok", false}, {"error", "no reply"}};
+    }
+    return reply;
+}
+
+namespace {
+
+std::string text_of(const nlohmann::json& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string{};
+}
+
+template <std::size_t N>
+void copy_text(std::array<char, N>& dst, const std::string& src) {
+    dst.fill('\0');
+    std::copy_n(src.begin(), std::min(src.size(), N - 1), dst.begin());
+}
+
+} // namespace
+
+void BrowserPanel::draw_library_tab() {
+    const std::string query(search_buf_.data());
+    if (query != library_query_) { // read again when the search changes (and the first time)
+        library_query_ = query;
+        library_ = run("preset_library", {{"query", query}, {"limit", 500}});
+    }
+    if (ImGui::SmallButton("Refresh")) {
+        library_ = run("preset_library", {{"query", query}, {"limit", 500}});
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%d of %d", library_.value("count", 0), library_.value("total", 0));
+
+    const nlohmann::json* selected = nullptr;
+    ImGui::BeginChild("##library_list", ImVec2(0.0F, ImGui::GetContentRegionAvail().y * 0.55F), ImGuiChildFlags_Borders);
+    for (const nlohmann::json& p : library_.value("presets", nlohmann::json::array())) {
+        const std::string id = text_of(p, "preset_id");
+        const bool available = p.value("available", false);
+        const std::string label = text_of(p, "name") + "  [" + text_of(p, "plugin_name") + "]##" + id;
+        if (!available) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        }
+        if (ImGui::Selectable(label.c_str(), id == selected_preset_id_)) {
+            selected_preset_id_ = id;
+            confirm_delete_ = false;
+            const nlohmann::json info = p.value("info", nlohmann::json::object());
+            copy_text(info_description_, text_of(info, "description"));
+            copy_text(info_category_, text_of(info, "category"));
+            std::string tags;
+            for (const auto& t : info.value("tags", nlohmann::json::array())) {
+                tags += (tags.empty() ? "" : ", ") + t.get<std::string>();
+            }
+            copy_text(info_tags_, tags);
+        }
+        if (!available) {
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::IsItemHovered()) {
+            const nlohmann::json info = p.value("info", nlohmann::json::object());
+            std::string tip = text_of(p, "name") + "\n" + text_of(p, "plugin_name");
+            for (const char* key : {"description", "library", "instrument", "articulation", "category"}) {
+                if (const std::string v = text_of(info, key); !v.empty()) {
+                    tip += "\n" + std::string(key) + ": " + v;
+                }
+            }
+            if (!available) {
+                tip += "\nNot usable here: " + text_of(p, "reason");
+            }
+            ImGui::SetTooltip("%s", tip.c_str());
+        }
+        if (id == selected_preset_id_) {
+            selected = &p;
+        }
+    }
+    if (library_.value("total", 0) == 0) {
+        ImGui::TextDisabled("No saved presets yet. Save one from the Device Rack (Presets...).");
+    }
+    ImGui::EndChild();
+
+    if (selected != nullptr) {
+        const bool available = selected->value("available", false);
+        ImGui::BeginDisabled(!available);
+        if (ImGui::SmallButton("New track")) {
+            const nlohmann::json r = run("preset_apply", {{"preset_id", selected_preset_id_}});
+            status_ = r.value("ok", false) ? "Loaded on track " + std::to_string(r.value("track_id", 0))
+                                           : text_of(r, "error");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("On selected track")) {
+            const nlohmann::json r = run("preset_apply", {{"preset_id", selected_preset_id_},
+                                                          {"track_id", engine_.active_midi_track_id()}});
+            status_ = r.value("ok", false) ? "Loaded on track " + std::to_string(r.value("track_id", 0))
+                                           : text_of(r, "error");
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::SmallButton(confirm_delete_ ? "Really delete?" : "Delete")) {
+            if (confirm_delete_) {
+                const nlohmann::json r = run("preset_delete", {{"preset_id", selected_preset_id_}});
+                status_ = r.value("ok", false) ? "Deleted" : text_of(r, "error");
+                library_query_ = "\x01";
+                selected_preset_id_.clear();
+            }
+            confirm_delete_ = !confirm_delete_;
+        }
+        ImGui::InputText("Description", info_description_.data(), info_description_.size());
+        ImGui::InputText("Category", info_category_.data(), info_category_.size());
+        ImGui::InputText("Tags", info_tags_.data(), info_tags_.size());
+        if (ImGui::SmallButton("Save info")) {
+            nlohmann::json tags = nlohmann::json::array();
+            std::string word;
+            for (const char c : std::string(info_tags_.data()) + ",") {
+                if (c == ',') {
+                    while (!word.empty() && word.front() == ' ') {
+                        word.erase(word.begin());
+                    }
+                    while (!word.empty() && word.back() == ' ') {
+                        word.pop_back();
+                    }
+                    if (!word.empty()) {
+                        tags.push_back(word);
+                    }
+                    word.clear();
+                } else {
+                    word.push_back(c);
+                }
+            }
+            const nlohmann::json r = run("preset_set_info",
+                                         {{"preset_id", selected_preset_id_},
+                                          {"info", {{"description", info_description_.data()},
+                                                    {"category", info_category_.data()},
+                                                    {"tags", tags}}}});
+            status_ = r.value("ok", false) ? "Info saved" : text_of(r, "error");
+            library_query_ = "\x01";
+        }
+        if (!available) {
+            ImGui::TextWrapped("Not usable here: %s", text_of(*selected, "reason").c_str());
+        }
+    }
+    if (!status_.empty()) {
+        ImGui::TextWrapped("%s", status_.c_str());
+    }
+}
+
+void BrowserPanel::draw_instruments_tab() {
+    const std::string query(search_buf_.data());
+    bool rescan = false;
+    if (ImGui::SmallButton("Rescan")) {
+        rescan = true;
+    }
+    if (query != instruments_query_ || rescan) {
+        instruments_query_ = query;
+        instruments_ = run("instrument_catalog", {{"query", query}, {"limit", 500}, {"rescan", rescan}});
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%d of %d", instruments_.value("count", 0), instruments_.value("total", 0));
+
+    const nlohmann::json* selected = nullptr;
+    ImGui::BeginChild("##instrument_list", ImVec2(0.0F, ImGui::GetContentRegionAvail().y * 0.6F), ImGuiChildFlags_Borders);
+    for (const nlohmann::json& e : instruments_.value("entries", nlohmann::json::array())) {
+        const std::string id = text_of(e, "entry_id");
+        const std::string status = text_of(e, "status");
+        const char* mark = status == "ready" ? "  (ready)" : status == "unavailable" ? "  (unavailable)" : "";
+        const std::string label = text_of(e, "name") + "  [" + text_of(e, "library") + "]" + mark + "##" + id;
+        if (status == "unavailable") {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        }
+        if (ImGui::Selectable(label.c_str(), id == selected_entry_id_)) {
+            selected_entry_id_ = id;
+        }
+        if (status == "unavailable") {
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::IsItemHovered()) {
+            std::string tip = text_of(e, "file");
+            for (const char* key : {"instrument", "articulation", "family", "category"}) {
+                if (const std::string v = text_of(e, key); !v.empty()) {
+                    tip += "\n" + std::string(key) + ": " + v;
+                }
+            }
+            if (status == "unavailable") {
+                tip += "\n" + text_of(e, "reason");
+            }
+            ImGui::SetTooltip("%s", tip.c_str());
+        }
+        if (id == selected_entry_id_) {
+            selected = &e;
+        }
+    }
+    if (instruments_.value("total", 0) == 0) {
+        ImGui::TextDisabled("No instrument libraries found.");
+        ImGui::TextDisabled("Instrument definitions tell Baccan where a plugin's libraries are (Help: user guide).");
+    }
+    ImGui::EndChild();
+
+    if (selected != nullptr && text_of(*selected, "status") != "unavailable") {
+        if (ImGui::SmallButton("Load on a new track")) {
+            const nlohmann::json r = run("instrument_load", {{"entry_id", selected_entry_id_}});
+            if (r.value("ok", false) && r.value("status", "") == "needs_capture") {
+                pending_load_ = r;
+                status_.clear();
+            } else {
+                pending_load_ = nullptr;
+                status_ = r.value("ok", false) ? "Loaded on track " + std::to_string(r.value("track_id", 0))
+                                               : text_of(r, "error");
+            }
+        }
+    } else if (selected != nullptr) {
+        ImGui::TextWrapped("%s", text_of(*selected, "reason").c_str());
+    }
+    if (pending_load_.is_object()) {
+        ImGui::Separator();
+        ImGui::TextWrapped("%s is on track %d. Load it once in the plugin, then capture:",
+                           text_of(pending_load_, "name").c_str(), pending_load_.value("track_id", 0));
+        int n = 1;
+        for (const auto& step : pending_load_.value("steps", nlohmann::json::array())) {
+            ImGui::TextWrapped("%d. %s", n++, step.get<std::string>().c_str());
+        }
+        if (ImGui::SmallButton("Open plugin window")) {
+            const nlohmann::json r = run("plugin_open_editor", {{"track_id", pending_load_["track_id"]},
+                                                                {"slot_index", -1}});
+            status_ = r.value("ok", false) ? std::string{} : text_of(r, "error");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Copy file path")) {
+            const std::string w = text_of(pending_load_, "windows_file");
+            ImGui::SetClipboardText((w.empty() ? text_of(pending_load_, "file") : w).c_str());
+        }
+        ImGui::SameLine();
+        const auto capture = [this](bool force) {
+            const nlohmann::json r = run("instrument_capture", {{"entry_id", pending_load_["entry_id"]},
+                                                                {"track_id", pending_load_["track_id"]},
+                                                                {"force", force}});
+            status_ = r.value("ok", false) ? "Saved as " + text_of(r, "name") + ": it now loads in one step"
+                                           : text_of(r, "error");
+            if (const std::string warning = text_of(r, "warning"); !warning.empty()) {
+                status_ += "\n" + warning;
+            }
+            if (r.value("ok", false)) {
+                pending_load_ = nullptr;
+                instruments_query_ = "\x01";
+                library_query_ = "\x01";
+            }
+        };
+        if (ImGui::SmallButton("Capture")) {
+            capture(false);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Capture anyway")) {
+            capture(true);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Cancel")) {
+            pending_load_ = nullptr;
+        }
+    }
+    if (!status_.empty()) {
+        ImGui::TextWrapped("%s", status_.c_str());
     }
 }
 

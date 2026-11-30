@@ -5,6 +5,7 @@
 #include "audio/tune_render.hpp"
 #include "core/audio_stretch.hpp"
 #include "core/base64.hpp"
+#include "core/job_registry.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "plugins/vst3_host.hpp"
@@ -1876,7 +1877,11 @@ void AudioGraph::sync_slot(ChannelStrip& s, int slot, const core::DeviceInstance
         loading_[key] = {model.plugin_id, ticket};
         const double sr = sample_rate_;
         const std::uint32_t mf = max_frames_;
-        loader_threads_.emplace_back([this, ticket, key, model, is_aux, sr, mf]() {
+        const auto desc = plugins::PluginScanner::global().find_descriptor(model.plugin_id);
+        auto activity = std::make_shared<core::JobRegistry::Job>(core::JobRegistry::global().start(
+            "plugin_load", "Loading " + (desc.has_value() ? desc->name : model.plugin_id),
+            desc.has_value() && desc->is_yabridge ? "Windows plugin (Wine)" : std::string{}));
+        loader_threads_.emplace_back([this, ticket, key, model, is_aux, sr, mf, activity]() {
             LoadResult r;
             r.ticket = ticket;
             r.track_id = key.first;
@@ -1889,6 +1894,11 @@ void AudioGraph::sync_slot(ChannelStrip& s, int slot, const core::DeviceInstance
                 r.device->activate(sr, mf);
             }
             r.worker = std::this_thread::get_id();
+            if (r.device == nullptr) {
+                activity->fail("The plugin could not be loaded");
+            } else {
+                activity->finish();
+            }
             const std::scoped_lock lock(load_mutex_);
             load_done_.push_back(std::move(r));
         });

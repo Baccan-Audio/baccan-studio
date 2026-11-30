@@ -1,0 +1,46 @@
+{
+  "format": "baccan-instrument-definition",
+  "format_version": 1,
+  "id": "kontakt-libraries",
+  "name": "Kontakt libraries",
+  "description": "Instruments (.nki) and snapshots (.nksn) of the libraries that Native Access installed for Kontakt or Kontakt Player in a Wine prefix. Library folders are read from Native Access's list of installed products (only the folder and version fields); names come from file and folder names.",
+  "plugin": {
+    "names": ["Kontakt 8", "Kontakt 7", "Kontakt"],
+    "vendor": "Native Instruments"
+  },
+  "libraries": [
+    {
+      "kind": "json_field",
+      "files": "${wine_prefix}/drive_c/users/Public/Documents/Native Instruments/installed_products/*.json",
+      "path_field": "ContentDir",
+      "version_field": "ContentVersion"
+    }
+  ],
+  "files": [
+    {
+      "kind": "instrument",
+      "include": ["Instruments/**/*.nki"],
+      "exclude": ["**/.previews/**"],
+      "base": "Instruments",
+      "strip": ["^{library} - ", "^[0-9]+\\s*-?\\s+"],
+      "split": { "separator": " - ", "fields": ["instrument", "articulation"] },
+      "folders": { "strip": ["^[0-9]+\\s*-?\\s*"], "fields": ["category", "family", "group"] }
+    },
+    {
+      "kind": "snapshot",
+      "include": ["Snapshots/**/*.nksn"],
+      "exclude": ["**/.previews/**"],
+      "base": "Snapshots",
+      "folders": { "strip": ["^[0-9]+\\s*-?\\s*"], "fields": ["instrument", "category"] }
+    }
+  ],
+  "load": {
+    "method": "manual",
+    "steps": [
+      "Open {plugin}'s window (instrument_load opens it when Baccan has a window; otherwise the Device Rack's editor button).",
+      "In {plugin}, load {name}: find it in the Library or Files browser and double-click it. Inside Wine the file is {windows_file}.",
+      "A snapshot (.nksn) belongs to an instrument: load the instrument first, then pick the snapshot in its snapshot menu.",
+      "Back in Baccan, press Capture in the Instruments browser (or call instrument_capture). From then on it loads in one step."
+    ]
+  }
+}

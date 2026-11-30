@@ -181,6 +181,29 @@ AppReply recover(const json& args, AppContext& ctx) {
         return fail("the open project has unsaved changes: save it first (project_save), or pass discard_changes: "
                     "true to lose them");
     }
+    const auto recovered = [](const core::AutosaveInfo& used) {
+        return json{{"ok", true},
+                    {"recovered", core::project_display_name(used.original_path)},
+                    {"file", used.original_path.empty() ? json(nullptr) : json(used.original_path)},
+                    {"next", "the recovered work is not saved yet: project_save writes it"}};
+    };
+    if (ctx.host.recover_async && ctx.defer) { // read in the background, answered once it is open
+        if (ToolFinisher finish = ctx.defer()) {
+            const AppHost* host = &ctx.host;
+            ctx.host.recover_async(*it, [finish, used = *it, host, recovered](bool ok, const std::string& why) {
+                if (!ok) {
+                    finish(json{{"ok", false}, {"error", "recovery failed: " + why}}, true);
+                    return;
+                }
+                core::remove_autosave(host->config_dir(), used.pid); // the others stay until discarded
+                if (host->autosaves_changed) {
+                    host->autosaves_changed();
+                }
+                finish(recovered(used), false);
+            });
+            return {json::object(), false, true};
+        }
+    }
     std::string error;
     if (ctx.host.recover) {
         if (!ctx.host.recover(*it, error)) {
@@ -198,11 +221,7 @@ AppReply recover(const json& args, AppContext& ctx) {
     if (ctx.host.autosaves_changed) {
         ctx.host.autosaves_changed();
     }
-    return {json{{"ok", true},
-                 {"recovered", core::project_display_name(used.original_path)},
-                 {"file", used.original_path.empty() ? json(nullptr) : json(used.original_path)},
-                 {"next", "the recovered work is not saved yet: project_save writes it"}},
-            false};
+    return {recovered(used), false};
 }
 
 AppReply discard(const json& args, AppContext& ctx) {

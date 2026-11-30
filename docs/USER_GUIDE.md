@@ -75,6 +75,22 @@ autosave switched off) with `autosave_interval_s` / `autosave_enabled` in `setti
 New recordings go to a working folder in the cache and are put into the project file when you save,
 so nothing is left behind next to it.
 
+### What Baccan is doing: the activity indicator
+
+Saving, opening, exporting, scanning plugins and the like run in the background: the window keeps
+responding. At the top of the window, left of the project name, an indicator says what is running:
+one job by name and progress ("Saving project: song.baccan 62%"), several by number ("2 background
+actions"). Hover it to see every job, its progress and how long it has taken; **Cancel** stops the
+ones that can stop (the plugin scan, instrument loads, pitch analysis). A tick or a cross shows for
+a moment when a job ends, with the reason if it failed.
+
+Some work has to hold the window because third-party plugins (CLAP, VST3, Windows plugins) need it:
+reading their state when saving, creating them when a project opens, rendering a project that uses
+them. For these the indicator gets a brass outline and says "The window waits for it", and it
+appears *before* the work starts. Not yet for a plugin chosen in the Device Rack or the Browser:
+the window still waits for it without saying so ([ACTIVITY.md](ACTIVITY.md) lists what is left). While a project opens a small window says so and edits wait.
+Quitting while a project is being written waits for it to finish. Details: [ACTIVITY.md](ACTIVITY.md).
+
 ## 3. Making music
 
 ### 3.1 Tracks and notes
@@ -578,6 +594,38 @@ Windows plugins run through **Wine + [yabridge](https://github.com/robbert-vdh/y
 
 More: [SETTINGS.md](SETTINGS.md#windows-plugins-wine--yabridge), [PLUGIN_HOSTING.md](PLUGIN_HOSTING.md).
 
+### Preset library and installed instruments
+
+Two tabs of the Browser work with the sounds of **any** plugin, Windows ones included.
+
+**My Presets** lists every preset you saved, of every plugin, without loading any. Hover one to see what it is;
+a greyed one cannot be used here and says why (its plugin is not installed, its scan failed, or the file it was
+made from is gone). **New track** puts the plugin with that preset on a new track in one step, **On selected
+track** on the track you are working on; one *Undo* takes it away again. *Description*, *Category* and *Tags*
+describe a preset for later searches (an assistant can add more: playable range, keyswitches, the controllers
+the sound follows). Save presets as before, from the Device Rack's *Presets…*.
+
+**Instruments** lists the instrument files of the libraries your plugins have installed, for example the Kontakt
+libraries Native Access put on your disk: *16 Violins - Spiccato* from *Nucleus*, with its family and category
+taken from the folders. Baccan finds them through small **instrument definition** files; one for Kontakt comes
+with Baccan, and you can write your own for other plugins ([INSTRUMENT_DEFINITIONS.md](INSTRUMENT_DEFINITIONS.md)).
+Nothing appears if you have none of these libraries.
+
+Baccan cannot load a file inside another company's plugin, so the first time takes one step from you:
+
+1. Select an instrument and press **Load on a new track**. The plugin goes on a new track and its window opens.
+2. In the plugin, load the file shown (for Kontakt: its *Library* or *Files* browser). *Copy file path* puts its
+   path on the clipboard.
+3. Press **Capture**. Baccan saves what the plugin now holds as a preset named after the instrument, with its
+   library, instrument and articulation filled in.
+
+From then on the instrument is *ready*: **Load on a new track** brings it back in one step, in any project, and an
+AI assistant can ask for it by name ("the violins of Nucleus"). *Capture* refuses when the plugin seems to hold
+nothing new since its window was opened (*Open plugin window* if it did not open by itself, a Windows plugin takes
+a few seconds to start); *Capture anyway* saves it all the same. When Baccan could not look before, the capture
+says so: play the preset to check it. *Rescan* looks through the libraries again after you install
+one. Presets hold the plugin's own data: keep them for yourself, do not share them.
+
 ## 5. Recording
 
 Every Audio track has its own input in the Mixer: **Mono / Stereo**, the source menu (microphone or
@@ -642,6 +690,8 @@ python3 tools/baccan_ctl.py set-param --instance 5 cutoff 0.7   # parameter by n
 python3 tools/baccan_ctl.py open-editor --track 0 --slot 0      # show a first-party effect's editor
 python3 tools/baccan_ctl.py record --help                # recording control
 python3 tools/baccan_ctl.py harmony                      # key and chords of the project's MIDI
+python3 tools/baccan_ctl.py presets list strings         # saved presets of every plugin
+python3 tools/baccan_ctl.py instrument list violins nucleus   # installed library instruments
 python3 tools/baccan_ctl.py tools midi                   # every tool, with what it takes
 python3 tools/baccan_ctl.py do export_mix --path song.wav   # any tool, from the terminal
 ```

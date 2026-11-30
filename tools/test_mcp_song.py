@@ -242,6 +242,10 @@ def compose(studio: Studio, folder: Path) -> Path:
     studio.refused("midi_delete_notes", track_id=tracks["Keys"], clip_id=clips["Keys"], all=True)
     do("track_unfreeze", track_id=tracks["Keys"])
     do("track_bounce", track_id=tracks["Keys"])
+    # What runs in the background (docs/ACTIVITY.md): readable at any time, refusals with a reason.
+    activity = studio.read("baccan://activity")
+    assert isinstance(activity["jobs"], list) and activity["summary"], activity
+    assert "no job has id" in studio.refused("activity_cancel", id=987654321)
     do("command_undo")
     do("command_redo")
     assert studio.read("baccan://history")["undo"]
@@ -257,6 +261,48 @@ def compose(studio: Studio, folder: Path) -> Path:
     again = do("audio_analyze", range="loop")
     assert abs(again["rms_db"] - mix["rms_db"]) < 3.0, f"reopened mix differs: {again['rms_db']} vs {mix['rms_db']}"
     return song
+
+
+def presets_and_instruments(studio: Studio, folder: Path) -> None:
+    """The preset library and an instrument catalogue made by a definition of the person's own, with a
+    first-party synth standing in for a third-party plugin (docs/INSTRUMENT_DEFINITIONS.md)."""
+    do = studio.do
+    library = folder / "home" / "Libraries" / "Strings Demo" / "Instruments" / "01 Ensembles"
+    library.mkdir(parents=True)
+    for name in ("Strings Demo - 01 Violins - Spiccato.inst", "Strings Demo - 02 Violins - Legato.inst"):
+        (library / name).write_text("")
+    definitions = folder / "data" / "baccan-studio" / "instrument-definitions"
+    definitions.mkdir(parents=True)
+    (definitions / "song-test.json").write_text(json.dumps({
+        "format": "baccan-instrument-definition", "format_version": 1, "id": "song-test",
+        "plugin": {"names": ["Baccan Multi-Wave Synth"]},
+        "libraries": [{"kind": "folders", "paths": ["${HOME}/Libraries/*"]}],
+        "files": [{"include": ["Instruments/**/*.inst"], "base": "Instruments",
+                   "strip": ["^{library} - ", "^[0-9]+\\s+"],
+                   "split": {"separator": " - ", "fields": ["instrument", "articulation"]},
+                   "folders": {"strip": ["^[0-9]+\\s+"], "fields": ["category"]}}]}))
+    found = do("instrument_catalog", query="violins spiccato", rescan=True)
+    assert found["count"] == 1, found
+    entry = found["entries"][0]
+    assert entry["status"] == "needs_capture" and entry["articulation"] == "Spiccato", entry
+    load = do("instrument_load", entry_id=entry["entry_id"])
+    assert load["status"] == "needs_capture" and load["steps"], load
+    captured = do("instrument_capture", entry_id=entry["entry_id"], track_id=load["track_id"],
+                  info={"range_low": 55, "range_high": 103, "keyswitches": [{"note": 24, "name": "Spiccato"}]})
+    assert do("instrument_catalog", query="violins spiccato")["entries"][0]["status"] == "ready"
+    loaded = do("instrument_load", entry_id=entry["entry_id"])
+    assert loaded["loaded"] and loaded["created_track"], loaded
+    presets = do("preset_library", query="violins")
+    assert presets["count"] == 1 and presets["presets"][0]["info"]["range_high"] == 103, presets
+    do("preset_set_info", preset_id=captured["preset_id"], info={"description": "short strings"})
+    do("preset_apply", preset_id=captured["preset_id"], track_id=load["track_id"])
+    saved = do("plugin_save_preset", track_id=load["track_id"], slot_index=-1, name="Song keys",
+               info={"category": "Keys", "tags": ["song"]})
+    assert do("preset_library", tag="song")["count"] == 1
+    do("preset_delete", preset_id=saved["preset_id"])
+    studio.refused("preset_apply", preset_id=saved["preset_id"])
+    assert studio.read("baccan://instruments/catalog")["by_status"]["ready"] == 1
+    assert studio.read("baccan://presets/library")["total"] == 1
 
 
 def wait_edit(studio: Studio) -> None:
@@ -318,6 +364,13 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("audio", "info", bounce, clip)
     command("sampler", "add", str(folder / "cli.wav"))
     command("sampler", "add", str(folder / "cli.wav"), str(folder / "missing.wav"), fails=True)
+    command("activity")
+    command("activity", "--json")
+    command("activity", "--cancel", "987654321", fails=True)
+    command("presets", "list", "violins")
+    command("presets", "apply", "nothing/there", fails=True)
+    command("instrument", "list", "violins", "legato")
+    command("instrument", "load", "nothing/there", fails=True)
     # Without a running application and without --headless nothing is silently thrown away.
     lost = subprocess.run([sys.executable, cli[1], "--socket", str(folder / "none.sock"), "status"],
                           capture_output=True, text=True, timeout=60, check=False)
@@ -334,13 +387,18 @@ def main() -> int:
         folder = Path(args.keep).resolve() if args.keep else Path(temp)
         folder.mkdir(parents=True, exist_ok=True)
         # Nothing of the user's is read or written, and no sound reaches a device.
+        # HOME too: the instrument catalogue looks for Wine prefixes and libraries there.
+        os.environ.pop("BACCAN_DATA_DIR", None)
         os.environ.update(XDG_CONFIG_HOME=str(folder / "config"), XDG_CACHE_HOME=str(folder / "cache"),
                           XDG_DATA_HOME=str(folder / "data"), BACCAN_CACHE_DIR=str(folder / "bcache"),
+                          HOME=str(folder / "home"),
                           PIPEWIRE_REMOTE="baccan-none", PULSE_SERVER="unix:/nonexistent", JACK_NO_START_SERVER="1")
+        (folder / "home").mkdir(exist_ok=True)
         client = ctl.McpClient(None, binary)
         studio = Studio(client)
         try:
             song = compose(studio, folder)
+            presets_and_instruments(studio, folder)
             offered = set(ctl.list_tools(client))
         finally:
             client.close()

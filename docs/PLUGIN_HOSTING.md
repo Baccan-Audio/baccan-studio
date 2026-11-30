@@ -175,6 +175,39 @@ Harmless log noise: `ntlm_auth was not found`, `cannot resolve resource: applica
 
 Kontakt 8 loads and runs on a track after step 6 (verified by the maintainer, slow before step 9). With DXVK on the Radeon 890M the Kontakt 8 editor is much faster but still slow (maintainer, 2026-11-24); further tuning is open. Also unverified: the other NI plugins loaded on tracks, and the long-term effect of using two Wine versions on one prefix.
 
+## Saving and restoring Windows plugin states (checked 2026-11-30)
+
+Checked headless (`--mcp-stdio`, private Xvfb display, no sound device) with Kontakt 8 and reFX Nexus through
+yabridge `7529c2d` on Wine 10.0:
+
+- **Kontakt 8** loads in about 7 s; an empty instance's state (about 3.7–3.9 KB) saves and loads, also into a new
+  process. Its bytes differ on every save (something like a time stamp), so states are compared by size, not by
+  hash. No instrument could be loaded without a person, so **whether a captured state brings back its instrument
+  and samples is not verified**.
+- **Nexus** loads in about 3 s; its state (1680 bytes) saves and loads without error, also into a new process. This
+  shows the mechanism, not that a sound comes back: every state taken was the same (only the default preset could
+  be selected without a person), and the "main filter" / "main cutoff" parameters changed nothing audible on it.
+  Parameters set by the host headless did not appear in the state saved afterwards (the transport did not advance
+  there, so probably no audio block delivered them): presets therefore also keep the parameters and apply them
+  after the state (format 2). Checked with a test plugin and with Nexus: a preset saved with "main cutoff" at 0.1
+  gives 0.1 again in a new process (before this change: 1.0, the state's value).
+- **Found and fixed:** Nexus lists 82 parameters "MIDI CC 0|n" (its `IMidiMapping` targets). They report 0, so a
+  preset that wrote every parameter back after loading the state set channel volume (CC 7) to 0 and **silenced the
+  plugin** in renders, project reloads and the next preset load. They are now marked `midi_controller` and never
+  stored nor written back.
+- **Kontakt 8 with DXVK on Xvfb** crashed its yabridge host while starting (DXGI found no usable output) and left
+  Baccan waiting for it. On a private X server use Wine's own Direct3D for that process only:
+  `WINEDLLOVERRIDES="d3d11,dxgi,d3d10core,d3d9,d3d8=b"` (an environment variable; the prefix is not changed).
+- `baccan://plugins/catalog` creates every scanned plugin to list its parameters, which starts every Windows
+  plugin's Wine host: read it only when needed.
+
+**Loading a file into Kontakt by a simulated drop (prototype, not kept).** Baccan opened Kontakt's editor on Xvfb
+and a small XDnD source dropped a Nucleus `.nki` onto the yabridge window (`XdndAware` version 5). Wine fetched the
+`text/uri-list` and called Kontakt's OLE drop target (`IDropTargetHelper::DragEnter` in Wine's log), but Kontakt
+refused the drop (copy, move and link actions, several positions) in the view it opened with, its library browser.
+Switching views would need clicks inside the plugin, which Baccan does not automate. A person loads the file once
+instead ([INSTRUMENT_DEFINITIONS.md](INSTRUMENT_DEFINITIONS.md)).
+
 ## MIDI performance data and plugin state (M22)
 
 - Pitch bend and controllers (mod wheel, sustain pedal, …) played on a MIDI keyboard reach the

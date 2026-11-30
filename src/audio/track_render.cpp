@@ -2,6 +2,7 @@
 
 #include "audio/audio_engine.hpp"
 #include "core/wav_io.hpp"
+#include "plugins/plugin_scanner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +28,23 @@ std::string safe_file_stem(std::string name) {
 }
 
 } // namespace
+
+bool renders_off_main_thread(const core::ProjectModel& project) {
+    const auto own = [](const std::optional<core::DeviceInstanceModel>& slot) {
+        if (!slot.has_value() || slot->plugin_id.empty()) {
+            return true;
+        }
+        const auto desc = plugins::PluginScanner::global().find_descriptor(slot->plugin_id);
+        // Unknown ids are created as built-in devices (legacy ids) or not at all.
+        return !desc.has_value() || desc->format == plugins::PluginFormat::Builtin;
+    };
+    for (const core::TrackModel& t : project.tracks) {
+        if (!own(t.instrument) || !std::ranges::all_of(t.inserts, own)) {
+            return false;
+        }
+    }
+    return std::ranges::all_of(project.master.inserts, own);
+}
 
 std::vector<CapturedTrack> capture_tracks(const core::ProjectModel& project,
                                           const std::vector<std::uint32_t>& track_ids, TapPoint tap,

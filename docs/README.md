@@ -8,10 +8,12 @@
 | [UI_WINDOWING.md](UI_WINDOWING.md) | GPU app shell, docking, detached windows, X11 vs Wayland |
 | [PLUGIN_HOSTING.md](PLUGIN_HOSTING.md) | CLAP, VST3, yabridge, scanner, X11 GUIs, out-of-process sandbox |
 | [AI_LAYER.md](AI_LAYER.md) | The MCP server for AI assistants and scripts: resources and tools |
+| [INSTRUMENT_DEFINITIONS.md](INSTRUMENT_DEFINITIONS.md) | Contributors: definition files that tell Baccan where a plugin's instrument libraries are and how to name them; what may be shared |
 | [EXTENSION_SDK.md](EXTENSION_SDK.md) | C ABI for third-party extensions |
 | [PROJECT_FORMAT.md](PROJECT_FORMAT.md) | `.baccan` project file format (JSON text, `format` marker, legacy `.baccan.json`) |
 | [USER_GUIDE.md](USER_GUIDE.md) | **User guide**: projects, plugins, recording, export, MCP, shortcuts |
 | [FEATURE_AUDIT.md](FEATURE_AUDIT.md) | Verified gaps after M20 (MIDI, audio editing, mixer, plugins, workflow) and the suggested next milestones |
+| [ACTIVITY.md](ACTIVITY.md) | Background work and the activity indicator: what runs off the UI thread, what cannot and why, MCP / CLI |
 | [AUDIO_EDITOR.md](AUDIO_EDITOR.md) | The Audio Editor (waveform editing of a clip): operations, non-destructive model, threads, measured cost, MCP / CLI, limits |
 | [SAMPLER.md](SAMPLER.md) | Baccan Sampler and the sampling engine: zones, recording, slicing, measured quality, limits |
 | [PLAYER.md](PLAYER.md) | The preset player: sound packs, the SFZ subset, credits, MCP / CLI, measured loading |

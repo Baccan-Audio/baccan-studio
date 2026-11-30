@@ -1,5 +1,7 @@
 #include "ui/panel_host.hpp"
 
+#include "core/frame_profiler.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -118,6 +120,7 @@ bool PanelHost::consume_dirty() {
 
 void PanelHost::draw_all(ImGuiID dockspace_id) {
     for (Entry& entry : entries_) {
+        const core::FrameProfiler::ScopedSection timed(entry.panel->title()); // slow-frame logger
         draw_entry(entry, dockspace_id);
     }
 }

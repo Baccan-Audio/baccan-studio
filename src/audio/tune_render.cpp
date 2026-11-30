@@ -1,6 +1,7 @@
 #include "audio/tune_render.hpp"
 
 #include "audio/tempo_stretch.hpp"
+#include "core/job_registry.hpp"
 #include "core/pitch_edit.hpp"
 
 #include <algorithm>
@@ -351,9 +352,12 @@ void TuneRenderService::worker() {
             serial = clip->serial;
             clip->cancel.store(false);
         }
+        core::JobRegistry::Job activity = core::JobRegistry::global().start("tune_render", "Rendering pitch edits");
+        activity.set_quiet(); // shown only when it takes a while (docs/ACTIVITY.md)
         try {
             process(*clip, target, serial);
         } catch (const std::exception& e) { // out of memory on a huge clip
+            activity.fail(e.what());
             finish(*clip, serial, TuneRenderState::Failed, e.what());
         }
     }

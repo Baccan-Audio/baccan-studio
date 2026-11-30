@@ -6,6 +6,7 @@
 #include "core/app_settings.hpp"
 #include "core/audio_codecs.hpp"
 #include "core/command_bus.hpp"
+#include "core/job_registry.hpp"
 #include "core/project_session.hpp"
 #include "core/wav_io.hpp"
 
@@ -15,8 +16,19 @@
 
 #include <nlohmann/json.hpp>
 
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -35,6 +47,10 @@ struct Studio {
     std::uint32_t clip = 0;
 
     Studio() {
+        // The sweep calls every tool, the preset library ones too: never the person's own presets.
+        static const std::filesystem::path data =
+            std::filesystem::temp_directory_path() / ("baccan-audit-data-" + std::to_string(::getpid()));
+        ::setenv("BACCAN_DATA_DIR", data.c_str(), 1);
         bus.set_change_listener([this](const core::ProjectModel& p) { engine.sync_from_project(p); });
         keys = bus.create_track(core::TrackCategory::Instrument, "Keys");
         audio = bus.create_track(core::TrackCategory::Audio, "Take");
@@ -585,4 +601,201 @@ TEST_CASE("MCP: panic, preview, extensions, recovery and meter readings", "[mcp]
     const json reading = s.ok("analyzer_read", {{"instance_id", meter}});
     CHECK(reading.at("left").at("overs") == 0);
     CHECK(says(s.refused("analyzer_read", {{"instance_id", 987654}}), "audio_analyze"));
+}
+
+// ---- Background activity (docs/ACTIVITY.md) -------------------------------------------------------
+
+namespace {
+
+/// A client of the Unix socket that sends one line and waits for one reply on its own thread.
+class SocketCall {
+public:
+    SocketCall(const std::filesystem::path& socket, const json& request) {
+        thread_ = std::thread([this, socket, line = request.dump() + "\n"]() {
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::strncpy(addr.sun_path, socket.c_str(), sizeof(addr.sun_path) - 1);
+            if (fd < 0 || ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+                done_ = true;
+                return;
+            }
+            (void)::send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+            std::string got;
+            char c = 0;
+            while (::recv(fd, &c, 1, 0) == 1 && c != '\n') {
+                got.push_back(c);
+            }
+            ::close(fd);
+            {
+                const std::scoped_lock lock(mutex_);
+                reply_ = got;
+            }
+            done_ = true;
+        });
+    }
+    SocketCall(const SocketCall&) = delete;
+    SocketCall& operator=(const SocketCall&) = delete;
+    ~SocketCall() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+    [[nodiscard]] bool answered() const { return done_.load(); }
+    json reply() {
+        thread_.join();
+        const std::scoped_lock lock(mutex_);
+        return json::parse(reply_, nullptr, false);
+    }
+
+private:
+    std::thread thread_;
+    std::atomic<bool> done_{false};
+    std::mutex mutex_;
+    std::string reply_;
+};
+
+/// Pumps the main-thread queue until `n` requests ran (the UI loop's part), or gives up.
+std::size_t pump_until(baccan::ai::McpServer& mcp, std::size_t n) {
+    std::size_t ran = 0;
+    for (int i = 0; i < 400 && ran < n; ++i) {
+        ran += mcp.pump_main_thread_requests();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return ran;
+}
+
+const json* job_of_kind(const json& activity, const std::string& kind) {
+    for (const json& j : activity.at("jobs")) {
+        if (j.at("kind") == kind) {
+            return &j;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("MCP: what runs in the background is listed and can be cancelled", "[mcp][audit][activity]") {
+    core::JobRegistry::global().clear();
+    Studio s;
+    const json listed = s.request("resources/list", json::object())["result"]["resources"];
+    CHECK(std::ranges::any_of(listed, [](const json& r) { return r.at("uri") == "baccan://activity"; }));
+    json idle = s.resource("baccan://activity");
+    CHECK_FALSE(idle.at("busy").get<bool>());
+    CHECK(idle.at("summary") == "idle");
+    CHECK(idle.at("jobs").empty());
+
+    std::atomic<bool> stop{false};
+    auto scan = core::JobRegistry::global().start("plugin_scan", "Scanning plugins", "Vital.clap",
+                                                  [&stop] { stop = true; });
+    scan.set_progress(0.25F);
+    auto save = core::JobRegistry::global().start("project_save", "Saving project");
+    json busy = s.resource("baccan://activity");
+    CHECK(busy.at("busy").get<bool>());
+    CHECK(busy.at("running") == 2);
+    CHECK(busy.at("summary") == "2 background actions");
+    const json* listed_scan = job_of_kind(busy, "plugin_scan");
+    REQUIRE(listed_scan != nullptr);
+    CHECK(listed_scan->at("cancellable").get<bool>());
+    CHECK(listed_scan->at("detail") == "Vital.clap");
+    CHECK(listed_scan->at("progress").get<double>() == 0.25);
+    CHECK(job_of_kind(busy, "project_save")->at("progress").is_null());
+
+    CHECK(says(s.refused("activity_cancel", {{"id", 987654}}), "no job has id"));
+    CHECK(says(s.refused("activity_cancel", {{"id", save.id()}}), "cannot be cancelled"));
+    CHECK(says(s.refused("activity_cancel", json::object()), "id is required"));
+    const json cancelled = s.ok("activity_cancel", {{"id", scan.id()}});
+    CHECK(cancelled.at("id") == scan.id());
+    CHECK(stop.load());
+    CHECK(job_of_kind(s.resource("baccan://activity"), "plugin_scan")->at("cancel_requested").get<bool>());
+    scan.cancelled();
+    save.fail("disk full");
+    const json after = s.resource("baccan://activity");
+    CHECK_FALSE(after.at("busy").get<bool>());
+    CHECK(job_of_kind(after, "plugin_scan")->at("state") == "cancelled");
+    CHECK(job_of_kind(after, "project_save")->at("state") == "failed");
+    CHECK(job_of_kind(after, "project_save")->at("message") == "disk full");
+    CHECK(says(s.refused("activity_cancel", {{"id", scan.id()}}), "already ended"));
+    core::JobRegistry::global().clear();
+}
+
+TEST_CASE("MCP: a slow tool answers later without holding the UI thread", "[mcp][audit][activity]") {
+    core::JobRegistry::global().clear();
+    const baccan::test::TempDir dir{"mcp-activity"};
+    Studio s;
+    s.ok("clip_set_length", {{"track_id", s.keys}, {"clip_id", s.clip}, {"length_beats", 4}});
+    std::mutex m;
+    std::vector<std::function<void()>> background; // run when the test says so
+    std::vector<std::function<void()>> after_frame;
+    s.mcp.set_task_runners([&](std::function<void()> work) { const std::scoped_lock l(m); background.push_back(std::move(work)); },
+                           [&](std::function<void()> work) { const std::scoped_lock l(m); after_frame.push_back(std::move(work)); });
+    s.mcp.set_main_thread_dispatch(true);
+    const std::filesystem::path sock = dir.path / "m.sock";
+    REQUIRE(s.mcp.start_unix_socket_server(sock));
+
+    // export_mix renders a project of Baccan's own devices on a worker: the UI thread is free at once.
+    const std::string file = (dir.path / "later.wav").string();
+    {
+        SocketCall call(sock, {{"jsonrpc", "2.0"}, {"id", 7}, {"method", "tools/call"},
+                               {"params", {{"name", "export_mix"}, {"arguments", {{"path", file}}}}}});
+        REQUIRE(pump_until(s.mcp, 1) == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK_FALSE(call.answered()); // the reply waits for the render, the UI thread does not
+        const json now = s.resource("baccan://activity");
+        const json* job = job_of_kind(now, "export_mix");
+        REQUIRE(job != nullptr);
+        CHECK(job->at("state") == "running");
+        CHECK_FALSE(job->at("on_ui_thread").get<bool>());
+        REQUIRE(background.size() == 1);
+        std::thread worker(std::move(background.front()));
+        background.clear();
+        worker.join();
+        const json reply = call.reply();
+        CHECK(reply.at("id") == 7);
+        CHECK_FALSE(reply.at("result").at("isError").get<bool>());
+        CHECK(reply.at("result").at("structuredContent").at("path") == file);
+        CHECK(std::filesystem::file_size(file) > 1000);
+        CHECK(job_of_kind(s.resource("baccan://activity"), "export_mix")->at("state") == "done");
+    }
+
+    // While a project is being opened, tool calls wait; resources stay readable.
+    bool opening = true;
+    s.mcp.set_tool_call_hold([&opening] { return opening; });
+    {
+        SocketCall read(sock, {{"jsonrpc", "2.0"}, {"id", 8}, {"method", "resources/read"},
+                               {"params", {{"uri", "baccan://activity"}}}});
+        REQUIRE(pump_until(s.mcp, 1) == 1);
+        CHECK(read.reply().at("result").contains("contents"));
+    }
+    {
+        const std::uint32_t before = static_cast<std::uint32_t>(s.bus.model().tracks.size());
+        SocketCall edit(sock, {{"jsonrpc", "2.0"}, {"id", 9}, {"method", "tools/call"},
+                               {"params", {{"name", "track_create"}, {"arguments", {{"name", "Later"}, {"kind", "audio"}}}}}});
+        CHECK(pump_until(s.mcp, 1) == 0); // held
+        CHECK(s.bus.model().tracks.size() == before);
+        opening = false;
+        REQUIRE(pump_until(s.mcp, 1) == 1);
+        CHECK_FALSE(edit.reply().at("result").at("isError").get<bool>());
+        CHECK(s.bus.model().tracks.size() == before + 1U);
+    }
+
+    // Work that must stay on the UI thread waits for a frame; dropped unrun (quitting), the client
+    // is told instead of waiting forever.
+    {
+        SocketCall slow(sock, {{"jsonrpc", "2.0"}, {"id", 10}, {"method", "resources/read"},
+                               {"params", {{"uri", "baccan://plugins/catalog"}}}});
+        REQUIRE(pump_until(s.mcp, 1) == 1);
+        const json now = s.resource("baccan://activity");
+        const json* job = job_of_kind(now, "plugin_catalog");
+        REQUIRE(job != nullptr);
+        CHECK(job->at("on_ui_thread").get<bool>());
+        REQUIRE(after_frame.size() == 1);
+        after_frame.clear(); // never run
+        const json reply = slow.reply();
+        REQUIRE(reply.contains("error"));
+        CHECK(says(reply.at("error").at("message").get<std::string>(), "abandoned"));
+    }
+    s.mcp.stop();
+    core::JobRegistry::global().clear();
 }

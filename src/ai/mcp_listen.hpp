@@ -3,6 +3,7 @@
 // its zero crossings, and the mixdown to a file (docs/AI_LAYER.md). Read only for the project.
 #pragma once
 
+#include "ai/mcp_activity.hpp"
 #include "audio/audio_engine.hpp"
 #include "core/command_bus.hpp"
 
@@ -16,11 +17,15 @@ namespace baccan::ai {
 struct ListenContext {
     core::CommandBus& bus;
     audio::AudioEngine& engine; ///< for the live state of plugins
+    ToolDeferrer defer{}; ///< answer later (empty: at once)
+    BackgroundRunner background{}; ///< off the UI thread (empty: at once)
+    BackgroundRunner after_frame{}; ///< on the UI thread, once the window shows the job (empty: at once)
 };
 
 struct ListenReply {
     nlohmann::json content;
     bool is_error = false;
+    bool deferred = false; ///< answered through a ToolFinisher
 };
 
 void append_listen_tools(nlohmann::json& tools);

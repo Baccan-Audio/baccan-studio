@@ -7,6 +7,30 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+### The window keeps responding, and says what it is doing
+
+- **Background work:** saving, autosave, opening a project, crash recovery, demo songs, Export Audio /
+  Stems, the settings file and the Wine plugin search run off the UI thread. Changes made while a
+  file is written stay unsaved; quitting waits for a save in progress; nothing can edit a project
+  while another one is being opened. Work that third-party plugins need on the UI thread (their
+  state when saving, creating them on open, renders that use them) is announced before it starts;
+  a plugin chosen in the Device Rack is not yet ([docs/ACTIVITY.md](docs/ACTIVITY.md)).
+- **Activity indicator** at the top of the window: one job by name and progress, several by number;
+  hover for the list of every job with progress and Cancel; a tick or a cross when one ends.
+- **MCP / CLI:** `baccan://activity`, `activity_cancel`, `baccan_ctl.py activity`. In the window,
+  `project_save`, `project_open`, `export_mix`, `audio_analyze`, `export_stems` and recovery answer
+  once done without holding the UI thread; tool calls wait while a project opens.
+- **Slow-frame logger:** UI frames over 50 ms are written to stderr with the part that took the time
+  (`BACCAN_SLOW_FRAME_MS`).
+
+### Preset library and installed instruments of third-party plugins (D-028)
+
+- **New:** the presets saved for every plugin are listed without loading any (`preset_library`, Browser → *My Presets*, CLI `presets list`), with a description to compose with (category, tags, instrument, articulation, playable range, keyswitches, controllers) and, when one cannot be used here, the reason. `preset_apply` puts one on a track in **one undo step**, loading its plugin when needed; `preset_set_info`, `preset_delete`; `plugin_save_preset` takes `info`.
+- **New:** an instrument catalogue built from declarative **instrument definitions** (`assets/instrument-definitions/`, plus your own folder): library instruments such as Kontakt's, named from their paths (`instrument_catalog`, `instrument_load`, `instrument_capture`, Browser → *Instruments*, CLI `instrument`). The first time, a person loads the file in the plugin and Baccan captures it; afterwards it loads in one step. One definition ships, for Kontakt libraries installed by Native Access; how to write more: [docs/INSTRUMENT_DEFINITIONS.md](docs/INSTRUMENT_DEFINITIONS.md).
+- `plugin_open_editor` also opens a third-party plugin's own window.
+- **Fixed:** loading a user preset of reFX Nexus (and any VST3 plugin with MIDI controller parameters) wrote its "MIDI CC" parameters back as 0, which silenced it in renders and after reopening the project. Such parameters are no longer saved in presets and are marked `midi_controller` over MCP. `plugin_save_preset` no longer saves a plugin's defaults while it is still loading.
+- Preset files are now `format_version` 2 (parameters without controller stand-ins, optional `meta`); version 1 files still load.
+
 ### Complete control over MCP and the command line
 
 - **New:** edit the notes of an existing clip (`midi_add_notes`, `midi_update_notes`, `midi_delete_notes`), move clips in time and between tracks, set their length, delete several; start and open projects; `audio_analyze`, `export_mix`, `audio_waveform` with zero crossings; parameters by the text they show, with the choices of every switch; metronome, audition, undo history, player zone map, sampler spread / move slice, drum pad clean-up and credits.

@@ -3,6 +3,7 @@
 #include "audio/audio_edit_service.hpp"
 
 #include "audio/tune_render.hpp"
+#include "core/job_registry.hpp"
 #include "core/sample_library.hpp"
 
 #include <algorithm>
@@ -189,12 +190,19 @@ AudioEditStatus AudioEditService::start(std::uint32_t track_id, std::uint32_t cl
     }
     status.state = AudioEditState::Running;
     replace_status(status);
-    editor_.post([this, job = std::move(job)] {
+    auto activity = std::make_shared<core::JobRegistry::Job>(
+        core::JobRegistry::global().start("audio_edit", "Editing audio", core::audio_edit_op_label(op)));
+    editor_.post([this, job = std::move(job), activity] {
         core::AudioEditOutput output;
         try {
             output = core::render_audio_edit(job);
         } catch (const std::exception& e) { // out of memory on a huge file
             output.error = std::string("The edit failed: ") + e.what();
+        }
+        if (output.error.empty()) {
+            activity->finish();
+        } else {
+            activity->fail(output.error);
         }
         {
             const std::scoped_lock lock(mutex_);
@@ -247,7 +255,9 @@ AudioEditStatus AudioEditService::save_selection(std::uint32_t track_id, std::ui
     job.clip = *clip;
     job.transport = zone_id.has_value() ? core::zone_edit_transport() : bus_.model().transport;
     job.output_dir = sample_directory_();
-    editor_.post([this, job = std::move(job)] {
+    auto activity = std::make_shared<core::JobRegistry::Job>(
+        core::JobRegistry::global().start("audio_save_sample", "Saving the selection as a sample", job.clip.name));
+    editor_.post([this, job = std::move(job), activity] {
         core::AudioEditOutput output;
         try {
             const core::TempoMap tempo = job.transport.tempo_map();
@@ -267,6 +277,11 @@ AudioEditStatus AudioEditService::save_selection(std::uint32_t track_id, std::ui
             }
         } catch (const std::exception& e) {
             output.error = std::string("Saving failed: ") + e.what();
+        }
+        if (output.error.empty()) {
+            activity->finish(output.message);
+        } else {
+            activity->fail(output.error);
         }
         {
             const std::scoped_lock lock(mutex_);

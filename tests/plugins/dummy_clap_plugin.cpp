@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -170,6 +173,11 @@ constexpr clap_plugin_params_t kExtParams = {
 // ---- State extension --------------------------------------------------------
 
 bool state_save(const clap_plugin_t* plugin, const clap_ostream_t* stream) noexcept {
+    // Stall tests: BACCAN_TEST_PLUGIN_STATE_DELAY_MS makes reading the state slow, as a bridged
+    // Windows plugin answering over Wine is.
+    if (const char* ms = std::getenv("BACCAN_TEST_PLUGIN_STATE_DELAY_MS"); ms != nullptr && *ms != '\0') {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
+    }
     const auto* self = static_cast<const DummyClapInstance*>(plugin->plugin_data);
     if (self == nullptr || stream == nullptr || stream->write == nullptr) {
         return false;
@@ -511,6 +519,10 @@ const clap_plugin_t* factory_create_plugin(
         std::strcmp(plugin_id, kDescriptor.id) != 0) {
         return nullptr;
     }
+    // Stall tests: BACCAN_TEST_PLUGIN_CREATE_DELAY_MS makes every new instance slow to create.
+    if (const char* ms = std::getenv("BACCAN_TEST_PLUGIN_CREATE_DELAY_MS"); ms != nullptr && *ms != '\0') {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
+    }
     auto* inst = new (std::nothrow) DummyClapInstance{};
     if (inst == nullptr) {
         return nullptr;
@@ -537,7 +549,12 @@ constexpr clap_plugin_factory_t kFactory = {
     .create_plugin         = factory_create_plugin,
 };
 
+/// Stall tests: BACCAN_TEST_PLUGIN_DELAY_MS makes loading the binary (scan and instantiation) slow,
+/// as a Windows plugin starting under Wine is.
 bool entry_init(const char* /*plugin_path*/) noexcept {
+    if (const char* ms = std::getenv("BACCAN_TEST_PLUGIN_DELAY_MS"); ms != nullptr && *ms != '\0') {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
+    }
     return true;
 }
 

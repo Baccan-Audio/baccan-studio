@@ -1,7 +1,9 @@
 #include "ui/project_workflow.hpp"
 
 #include "baccan/version.hpp"
+#include "core/job_registry.hpp"
 #include "core/project_io.hpp"
+#include "ui/activity_indicator.hpp"
 
 #include <imgui.h>
 
@@ -14,6 +16,7 @@
 #include <iterator>
 #include <cctype>
 #include <ctime>
+#include <memory>
 
 namespace baccan::ui {
 
@@ -48,6 +51,10 @@ ProjectWorkflow::ProjectWorkflow(Deps deps)
     }
 }
 
+ProjectWorkflow::~ProjectWorkflow() {
+    io_.stop(); // runs what is queued: a save in progress is never cut short
+}
+
 bool ProjectWorkflow::is_modified() const noexcept {
     return d_.bus.revision() != saved_revision_;
 }
@@ -65,7 +72,236 @@ std::string ProjectWorkflow::window_title(const char* app_name) const {
 void ProjectWorkflow::mark_saved() {
     saved_revision_ = d_.bus.revision();
     autosaved_revision_ = saved_revision_;
-    core::remove_autosave(d_.config_dir, pid_);
+    remove_own_autosave();
+}
+
+void ProjectWorkflow::remove_own_autosave() {
+    if (!background()) {
+        core::remove_autosave(d_.config_dir, pid_);
+        return;
+    }
+    io_.post([dir = d_.config_dir, pid = pid_]() { core::remove_autosave(dir, pid); });
+}
+
+void ProjectWorkflow::post_done(std::function<void()> work) {
+    const std::scoped_lock lock(done_mutex_);
+    done_.push_back(std::move(work));
+}
+
+void ProjectWorkflow::run_done() {
+    std::vector<std::function<void()>> ready;
+    {
+        const std::scoped_lock lock(done_mutex_);
+        ready.swap(done_);
+    }
+    for (auto& work : ready) {
+        work();
+    }
+}
+
+// ---- Saving -------------------------------------------------------------------------------------
+
+ProjectWorkflow::SaveTicket ProjectWorkflow::capture_save(const std::filesystem::path& file) {
+    SaveTicket t;
+    t.file = file;
+    t.snapshot = d_.bus.model();
+    // Plugin states can only be read here (CLAP / VST3 main thread); a Wine plugin answers slowly.
+    d_.engine.graph().capture_plugin_states(t.snapshot);
+    t.revision = d_.bus.revision();
+    t.generation = generation_;
+    d_.bus.break_coalescing(); // a later change is its own undo step: undo comes back to what was saved
+    return t;
+}
+
+bool ProjectWorkflow::write_save(const SaveTicket& ticket, std::string& error) const {
+    if (!core::save_project_file(ticket.snapshot, ticket.file, &error)) {
+        return false;
+    }
+    core::remove_autosave(d_.config_dir, pid_); // older than the file just written
+    return true;
+}
+
+void ProjectWorkflow::apply_save(const SaveTicket& ticket, bool ok, const std::string& error) {
+    if (!ok) {
+        d_.status = "Save error: " + error;
+        return;
+    }
+    d_.status = "Saved: " + ticket.file.filename().string();
+    note_recent(ticket.file);
+    if (ticket.generation != generation_) {
+        return; // the project was replaced meanwhile: the file is written, the new project is not it
+    }
+    path_ = ticket.file;
+    // Changes made while the file was being written are not in it: they stay unsaved.
+    saved_revision_ = ticket.revision;
+    autosaved_revision_ = std::max(autosaved_revision_, ticket.revision);
+}
+
+bool ProjectWorkflow::save_to(const std::filesystem::path& file, std::string* error_out) {
+    const SaveTicket ticket = capture_save(file);
+    io_.wait_idle(); // after any write already queued
+    std::string err;
+    const bool ok = write_save(ticket, err);
+    apply_save(ticket, ok, err);
+    if (!ok && error_out != nullptr) {
+        *error_out = err;
+    }
+    return ok;
+}
+
+void ProjectWorkflow::save_async(const std::filesystem::path& file, Done done) {
+    if (!background()) {
+        std::string err;
+        const bool ok = save_to(file, &err);
+        if (done) {
+            done(ok, err);
+        }
+        return;
+    }
+    auto job = std::make_shared<core::JobRegistry::Job>(
+        core::JobRegistry::global().start("project_save", "Saving project", file.filename().string()));
+    d_.status = "Saving " + file.filename().string() + "...";
+    auto write = [this, job, done = std::move(done)](std::shared_ptr<SaveTicket> ticket) {
+        io_.post([this, ticket, job, done]() {
+            std::string err;
+            const bool ok = write_save(*ticket, err);
+            if (ok) {
+                job->finish("Saved");
+            } else {
+                job->fail(err);
+            }
+            post_done([this, ticket, ok, err, done]() {
+                apply_save(*ticket, ok, err);
+                if (done) {
+                    done(ok, err);
+                }
+            });
+            wake_ui();
+        });
+    };
+    if (audio::renders_off_main_thread(d_.bus.model()) || d_.after_frame == nullptr) {
+        write(std::make_shared<SaveTicket>(capture_save(file))); // Baccan's own devices: their state is at hand
+        return;
+    }
+    // Third-party plugins give their state on this thread only, and a bridged one can take seconds:
+    // say so first, read it once the window has shown that, then write in the background.
+    job->set_label("Saving project: reading the plugins' state");
+    job->set_on_ui_thread(true);
+    ++captures_pending_;
+    d_.after_frame->post([this, file, job, write = std::move(write)]() {
+        --captures_pending_;
+        auto ticket = std::make_shared<SaveTicket>(capture_save(file));
+        job->set_label("Saving project");
+        job->set_on_ui_thread(false);
+        write(std::move(ticket));
+    });
+}
+
+// ---- Opening ------------------------------------------------------------------------------------
+
+std::optional<std::filesystem::path> ProjectWorkflow::demo_file(const core::DemoSong& song) {
+    const char* base = SDL_GetBasePath();
+    return core::find_demo_file(
+        song, core::demo_search_dirs(base != nullptr ? std::filesystem::path(base) : std::filesystem::path()));
+}
+
+void ProjectWorkflow::replace_project(core::ProjectModel project) {
+    ++generation_;
+    d_.bus.reset_model(std::move(project));
+}
+
+bool ProjectWorkflow::apply_load(const LoadRequest& request, std::optional<core::ProjectModel> loaded,
+                                 const std::string& error) {
+    if (!loaded.has_value()) {
+        switch (request.kind) {
+        case LoadKind::Open:
+            d_.status = "Load error: " + error;
+            // A file that cannot be opened must not linger in the recent list.
+            std::erase(d_.settings.recent_projects, request.file.string());
+            d_.settings_dirty = true;
+            break;
+        case LoadKind::Demo:
+            d_.status = "Load error: " + error;
+            break;
+        case LoadKind::Recover:
+            d_.status = "Recovery failed: " + error;
+            break;
+        }
+        return false;
+    }
+    replace_project(std::move(*loaded)); // creates its plugins (CLAP / VST3 need this thread)
+    switch (request.kind) {
+    case LoadKind::Open:
+        path_ = request.file;
+        mark_saved();
+        note_recent(request.file);
+        d_.status = "Loaded: " + request.file.filename().string();
+        break;
+    case LoadKind::Demo:
+        // Untitled on purpose: Save asks for a new name instead of overwriting the installed demo.
+        path_.clear();
+        mark_saved();
+        d_.status = "Loaded demo song: " + request.title;
+        break;
+    case LoadKind::Recover:
+        path_ = request.autosave.original_path;
+        saved_revision_ = d_.bus.revision() - 1; // recovered work counts as modified
+        autosaved_revision_ = saved_revision_;
+        d_.status = "Recovered autosave from " + format_time(request.autosave.saved_at_unix);
+        break;
+    }
+    return true;
+}
+
+void ProjectWorkflow::load_async(LoadRequest request, Done done) {
+    if (!background()) {
+        io_.wait_idle();
+        std::string err;
+        auto loaded = core::load_project_file(request.file, &err);
+        const bool ok = apply_load(request, std::move(loaded), err);
+        if (done) {
+            done(ok, ok ? std::string{} : d_.status);
+        }
+        return;
+    }
+    const std::string name = request.kind == LoadKind::Demo ? request.title
+                                                            : core::project_display_name(request.kind == LoadKind::Recover
+                                                                                             ? std::filesystem::path(request.autosave.original_path)
+                                                                                             : request.file);
+    auto job = std::make_shared<core::JobRegistry::Job>(core::JobRegistry::global().start(
+        "project_open", request.kind == LoadKind::Recover ? "Recovering project" : "Opening project", name));
+    ++opening_;
+    opening_name_ = name;
+    io_.post([this, request = std::move(request), job, done = std::move(done)]() mutable {
+        std::string err;
+        auto loaded = std::make_shared<std::optional<core::ProjectModel>>(core::load_project_file(request.file, &err));
+        if (loaded->has_value()) {
+            // What is left must happen on the UI thread: creating the project's plugins.
+            job->set_label(request.kind == LoadKind::Recover ? "Recovering project: creating its plugins"
+                                                             : "Opening project: creating its plugins");
+            job->set_on_ui_thread(true);
+        } else {
+            job->fail(err);
+        }
+        std::function<void()> apply = [this, request, loaded, err, job, done]() {
+            --opening_;
+            const bool ok = apply_load(request, std::move(*loaded), err);
+            if (ok) {
+                job->finish("Opened");
+            }
+            if (done) {
+                done(ok, ok ? std::string{} : d_.status);
+            }
+        };
+        post_done([this, apply = std::move(apply), ready = loaded->has_value()]() {
+            if (ready && d_.after_frame != nullptr) {
+                d_.after_frame->post(apply); // once the window has said what it is about to do
+            } else {
+                apply();
+            }
+        });
+        wake_ui();
+    });
 }
 
 void ProjectWorkflow::note_recent(const std::filesystem::path& file) {
@@ -75,66 +311,26 @@ void ProjectWorkflow::note_recent(const std::filesystem::path& file) {
     d_.settings_dirty = true;
 }
 
-bool ProjectWorkflow::save_to(const std::filesystem::path& file, std::string* error_out) {
-    core::ProjectModel snapshot = d_.bus.model();
-    d_.engine.graph().capture_plugin_states(snapshot);
-    std::string err;
-    if (!core::save_project_file(snapshot, file, &err)) {
-        d_.status = "Save error: " + err;
-        if (error_out != nullptr) {
-            *error_out = err;
-        }
-        return false;
-    }
-    path_ = file;
-    d_.bus.break_coalescing(); // a later change is its own undo step: undo comes back to what was saved
-    mark_saved();
-    note_recent(file);
-    d_.status = "Saved: " + file.filename().string();
-    return true;
-}
-
 bool ProjectWorkflow::load_from(const std::filesystem::path& file) {
+    io_.wait_idle(); // after any write already queued
     std::string err;
     auto loaded = core::load_project_file(file, &err);
-    if (!loaded.has_value()) {
-        d_.status = "Load error: " + err;
-        // A file that cannot be opened must not linger in the recent list.
-        std::erase(d_.settings.recent_projects, file.string());
-        d_.settings_dirty = true;
-        return false;
-    }
-    d_.bus.reset_model(std::move(*loaded));
-    path_ = file;
-    mark_saved();
-    note_recent(file);
-    d_.status = "Loaded: " + file.filename().string();
-    return true;
+    return apply_load({LoadKind::Open, file, {}, {}}, std::move(loaded), err);
 }
 
 bool ProjectWorkflow::load_demo(const core::DemoSong& song) {
     if (song.file == nullptr || song.file[0] == '\0') {
         return false; // built-in loop
     }
-    const char* base = SDL_GetBasePath();
-    const auto file = core::find_demo_file(
-        song, core::demo_search_dirs(base != nullptr ? std::filesystem::path(base) : std::filesystem::path()));
+    const auto file = demo_file(song);
     if (!file.has_value()) {
         d_.status = std::string("Demo song not found: ") + song.title;
         return false;
     }
+    io_.wait_idle();
     std::string err;
     auto loaded = core::load_project_file(*file, &err);
-    if (!loaded.has_value()) {
-        d_.status = "Load error: " + err;
-        return false;
-    }
-    // Untitled on purpose: Save asks for a new name instead of overwriting the installed demo.
-    d_.bus.reset_model(std::move(*loaded));
-    path_.clear();
-    mark_saved();
-    d_.status = std::string("Loaded demo song: ") + song.title;
-    return true;
+    return apply_load({LoadKind::Demo, *file, song.title, {}}, std::move(loaded), err);
 }
 
 bool ProjectWorkflow::open_welcome_demo_if_due() {
@@ -158,6 +354,12 @@ void ProjectWorkflow::adopt_loaded_project(const std::filesystem::path& file) {
 // ---- Actions ----------------------------------------------------------------------------------
 
 void ProjectWorkflow::ask_or_perform(Pending action) {
+    if (action.kind == Kind::Quit && io_busy()) {
+        // A file is being written: wait for it, then ask again (it may have saved everything).
+        quit_waiting_for_io_ = true;
+        d_.status = "Waiting for the project to be written before quitting...";
+        return;
+    }
     if (!is_modified()) {
         perform(action);
         return;
@@ -198,13 +400,73 @@ bool ProjectWorkflow::new_for_mcp(const std::string& demo, std::string& error) {
     return false;
 }
 
-void ProjectWorkflow::perform(const Pending& action) {
+void ProjectWorkflow::save_for_mcp_async(const std::filesystem::path& requested, SaveDone done) {
+    std::filesystem::path saved;
+    if (requested.empty()) {
+        if (path_.empty()) {
+            done(false, {}, "the project has never been saved: pass `path`");
+            return;
+        }
+        if (core::is_legacy_project_file(path_)) {
+            done(false, {}, "the project was opened from a legacy .baccan.json file: pass `path` to save it as .baccan");
+            return;
+        }
+        saved = path_;
+    } else {
+        saved = std::filesystem::absolute(core::with_project_extension(requested));
+    }
+    save_async(saved, [done = std::move(done), saved](bool ok, const std::string& error) { done(ok, saved, error); });
+}
+
+void ProjectWorkflow::open_for_mcp_async(const std::filesystem::path& file, Done done) {
+    pending_ = {};
+    load_async({LoadKind::Open, file, {}, {}}, std::move(done));
+}
+
+void ProjectWorkflow::new_for_mcp_async(const std::string& demo, Done done) {
+    pending_ = {};
+    if (demo.empty()) {
+        perform({Kind::New, {}, {}});
+        done(true, {});
+        return;
+    }
+    for (const core::DemoSong& song : core::demo_catalog()) {
+        if (demo != song.id) {
+            continue;
+        }
+        if (song.file == nullptr || song.file[0] == '\0') {
+            perform({Kind::NewDemo, {}, demo}); // the built-in loop
+            done(true, {});
+            return;
+        }
+        const auto file = demo_file(song);
+        if (!file.has_value()) {
+            done(false, std::string("Demo song not found: ") + song.title);
+            return;
+        }
+        load_async({LoadKind::Demo, *file, song.title, {}}, std::move(done));
+        return;
+    }
+    done(false, "unknown demo: " + demo);
+}
+
+void ProjectWorkflow::recover_autosave_async(const core::AutosaveInfo& info, Done done) {
+    load_async({LoadKind::Recover, info.project_file, {}, info}, std::move(done));
+}
+
+void ProjectWorkflow::perform(const Pending& action, Done done) {
+    const auto report = [&done](bool ok, const std::string& error) {
+        if (done) {
+            done(ok, error);
+        }
+    };
     switch (action.kind) {
     case Kind::New:
-        d_.bus.reset_model(core::make_empty_project());
+        replace_project(core::make_empty_project());
         path_.clear();
         mark_saved();
         d_.status = "New project";
+        report(true, {});
         break;
     case Kind::NewDemo: {
         const core::DemoSong* song = nullptr;
@@ -213,19 +475,42 @@ void ProjectWorkflow::perform(const Pending& action) {
                 song = &d;
             }
         }
-        if (song == nullptr || !load_demo(*song)) {
-            d_.bus.reset_model(core::make_first_playable_demo_project());
+        const auto fallback = [this]() {
+            replace_project(core::make_first_playable_demo_project());
             path_.clear();
             mark_saved();
             d_.status = "Loaded First Playable Demo Song";
+        };
+        if (song != nullptr && song->file != nullptr && song->file[0] != '\0' && background()) {
+            if (const auto file = demo_file(*song); file.has_value()) {
+                load_async({LoadKind::Demo, *file, song->title, {}}, [fallback, done](bool ok, const std::string&) {
+                    if (!ok) {
+                        fallback();
+                    }
+                    if (done) {
+                        done(true, {});
+                    }
+                });
+                break;
+            }
         }
+        if (song == nullptr || !load_demo(*song)) {
+            fallback();
+        }
+        report(true, {});
         break;
     }
     case Kind::Open:
-        (void)load_from(action.file);
+        if (background()) {
+            load_async({LoadKind::Open, action.file, {}, {}}, done);
+        } else {
+            const bool ok = load_from(action.file);
+            report(ok, ok ? std::string{} : d_.status);
+        }
         break;
     case Kind::Quit:
         quit_confirmed_ = true;
+        report(true, {});
         break;
     case Kind::None:
         break;
@@ -253,7 +538,7 @@ void ProjectWorkflow::save() {
     if (path_.empty() || core::is_legacy_project_file(path_)) {
         save_as();
     } else {
-        (void)save_to(path_);
+        save_async(path_);
     }
 }
 
@@ -356,12 +641,46 @@ void SDLCALL ProjectWorkflow::on_stems_chosen(void* userdata, const char* const*
 void ProjectWorkflow::do_export_stems(const std::filesystem::path& directory) {
     d_.settings.last_export_dir = directory.string();
     d_.settings_dirty = true;
-    const auto files = audio::export_stems(d_.bus.model(), directory, stem_options_);
-    if (files.empty()) {
-        d_.status = "Stem export failed (" +
-                    std::string(core::audio_export_info(stem_options_.format).label) + ")";
+    run_render("export_stems", "Exporting stems", directory.filename().string(),
+               [directory, options = stem_options_](const core::ProjectModel& project) {
+                   const auto files = audio::export_stems(project, directory, options);
+                   if (files.empty()) {
+                       return std::pair{false, "Stem export failed (" +
+                                                   std::string(core::audio_export_info(options.format).label) + ")"};
+                   }
+                   return std::pair{true, "Exported " + std::to_string(files.size()) + " stems to " + directory.string()};
+               });
+}
+
+void ProjectWorkflow::run_render(const char* kind, std::string label, std::string detail,
+                                 std::function<std::pair<bool, std::string>(const core::ProjectModel&)> work) {
+    auto project = std::make_shared<const core::ProjectModel>(d_.bus.model());
+    const bool off_ui = audio::renders_off_main_thread(*project);
+    if (d_.background == nullptr || (!off_ui && d_.after_frame == nullptr)) {
+        d_.status = work(*project).second;
+        return;
+    }
+    auto job = std::make_shared<core::JobRegistry::Job>(
+        core::JobRegistry::global().start(kind, std::move(label), std::move(detail)));
+    job->set_on_ui_thread(!off_ui);
+    auto task = [this, project, job, work = std::move(work), off_ui]() {
+        const auto [ok, text] = work(*project);
+        if (ok) {
+            job->finish(text);
+        } else {
+            job->fail(text);
+        }
+        if (off_ui) {
+            post_done([this, text]() { d_.status = text; });
+            wake_ui();
+        } else {
+            d_.status = text;
+        }
+    };
+    if (off_ui) {
+        d_.background->run(std::move(task));
     } else {
-        d_.status = "Exported " + std::to_string(files.size()) + " stems to " + directory.string();
+        d_.after_frame->post(std::move(task)); // plugins: on this thread, once the window shows it
     }
 }
 
@@ -440,16 +759,19 @@ void ProjectWorkflow::do_export(const std::filesystem::path& file) {
     }
     d_.settings.last_export_dir = target.parent_path().string();
     d_.settings_dirty = true;
-    if (audio::AudioEngine::render_to_wav(d_.bus.model(), target, export_options_)) {
-        d_.status = "Exported: " + target.filename().string();
-    } else {
-        d_.status = "Export failed (" + std::string(core::audio_export_info(export_options_.format).label) + ")";
-    }
+    run_render("export_audio", "Exporting audio", target.filename().string(),
+               [target, options = export_options_](const core::ProjectModel& project) {
+                   if (audio::AudioEngine::render_to_wav(project, target, options)) {
+                       return std::pair{true, "Exported: " + target.filename().string()};
+                   }
+                   return std::pair{false, "Export failed (" + std::string(core::audio_export_info(options.format).label) + ")"};
+               });
 }
 
 // ---- Per frame --------------------------------------------------------------------------------
 
 void ProjectWorkflow::poll(bool busy) {
+    run_done(); // results of background I/O and renders
     std::optional<std::filesystem::path> open_file;
     std::optional<std::filesystem::path> save_file;
     std::optional<std::filesystem::path> export_file;
@@ -472,12 +794,15 @@ void ProjectWorkflow::poll(bool busy) {
         request_open(*open_file);
     }
     if (save_file.has_value()) {
-        const bool ok = save_to(core::with_project_extension(*save_file));
-        if (ok && save_then_perform_) {
-            perform(pending_);
-        }
+        // "Save" in the unsaved-changes prompt continues with what was asked once the file is written.
+        Pending next = save_then_perform_ ? pending_ : Pending{};
         save_then_perform_ = false;
         pending_ = {};
+        save_async(core::with_project_extension(*save_file), [this, next](bool ok, const std::string&) {
+            if (ok && next.kind != Kind::None) {
+                perform(next);
+            }
+        });
     } else if (save_cancelled) {
         // Save As cancelled while answering the unsaved prompt: stay in the application.
         save_then_perform_ = false;
@@ -495,22 +820,70 @@ void ProjectWorkflow::poll(bool busy) {
     if (midi_out.has_value()) {
         do_export_midi(*midi_out);
     }
+    run_done(); // a result the worker posted meanwhile counts before asking again or autosaving
+    if (quit_waiting_for_io_ && !io_busy()) {
+        quit_waiting_for_io_ = false;
+        request_quit(); // asks again now that the file is written
+    }
 
     // Autosave: only while modified, not while playing/recording (plugin state capture can
-    // round-trip to Wine hosts), and at most once per interval.
-    if (d_.settings.autosave_enabled && !busy && is_modified() &&
+    // round-trip to Wine hosts), not while another file is written, and at most once per interval.
+    if (d_.settings.autosave_enabled && !busy && is_modified() && !io_busy() && opening_ == 0 &&
         d_.bus.revision() != autosaved_revision_) {
         const auto interval = std::chrono::seconds(d_.settings.autosave_interval_s);
         if (std::chrono::steady_clock::now() - last_autosave_ >= interval) {
-            (void)autosave_now();
+            if (background()) {
+                last_autosave_ = std::chrono::steady_clock::now();
+                auto job = std::make_shared<core::JobRegistry::Job>(
+                    core::JobRegistry::global().start("autosave", "Autosaving", core::project_display_name(path_)));
+                const bool own = audio::renders_off_main_thread(d_.bus.model()) || d_.after_frame == nullptr;
+                if (!own) { // third-party plugins: read their state once the window has said so
+                    job->set_label("Autosaving: reading the plugins' state");
+                    job->set_on_ui_thread(true);
+                    ++captures_pending_;
+                    d_.after_frame->post([this, job]() {
+                        --captures_pending_;
+                        job->set_label("Autosaving");
+                        job->set_on_ui_thread(false);
+                        write_autosave_async(job);
+                    });
+                } else {
+                    write_autosave_async(job);
+                }
+            } else {
+                (void)autosave_now();
+            }
         }
     }
+}
+
+void ProjectWorkflow::write_autosave_async(std::shared_ptr<core::JobRegistry::Job> job) {
+    auto snapshot = std::make_shared<core::ProjectModel>(d_.bus.model());
+    d_.engine.graph().capture_plugin_states(*snapshot);
+    const std::uint64_t revision = d_.bus.revision();
+    const std::uint64_t generation = generation_;
+    io_.post([this, snapshot, revision, generation, job, original = path_]() {
+        std::string err;
+        const bool ok = core::write_autosave(d_.config_dir, pid_, *snapshot, original, &err);
+        if (ok) {
+            job->finish();
+        } else {
+            std::fprintf(stderr, "baccan: autosave failed: %s\n", err.c_str());
+            job->fail("Autosave failed: " + err);
+        }
+        post_done([this, ok, revision, generation]() {
+            if (ok && generation == generation_) {
+                autosaved_revision_ = revision;
+            }
+        });
+    });
 }
 
 bool ProjectWorkflow::autosave_now() {
     last_autosave_ = std::chrono::steady_clock::now();
     core::ProjectModel snapshot = d_.bus.model();
     d_.engine.graph().capture_plugin_states(snapshot);
+    io_.wait_idle(); // never next to another write
     std::string err;
     if (!core::write_autosave(d_.config_dir, pid_, snapshot, path_, &err)) {
         std::fprintf(stderr, "baccan: autosave failed: %s\n", err.c_str());
@@ -521,6 +894,10 @@ bool ProjectWorkflow::autosave_now() {
 }
 
 void ProjectWorkflow::shutdown() {
+    io_.wait_idle(); // a save in progress is finished, never cut short
+    run_done();
+    io_.wait_idle(); // what the results queued (an autosave removal)
+    io_.stop();
     core::remove_autosave(d_.config_dir, pid_);
 }
 
@@ -530,16 +907,12 @@ void ProjectWorkflow::check_recovery() {
 }
 
 bool ProjectWorkflow::recover_autosave(const core::AutosaveInfo& info, std::string& error) {
+    io_.wait_idle();
     auto loaded = core::load_project_file(info.project_file, &error);
     if (!loaded.has_value()) {
         return false;
     }
-    d_.bus.reset_model(std::move(*loaded));
-    path_ = info.original_path;
-    saved_revision_ = d_.bus.revision() - 1; // recovered work counts as modified
-    autosaved_revision_ = saved_revision_;
-    d_.status = "Recovered autosave from " + format_time(info.saved_at_unix);
-    return true;
+    return apply_load({LoadKind::Recover, info.project_file, {}, info}, std::move(loaded), error);
 }
 
 void ProjectWorkflow::refresh_recovery() {
@@ -617,7 +990,30 @@ void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp)
     ImGui::EndMenu();
 }
 
+void ProjectWorkflow::draw_opening_modal() {
+    // While a project is read the window waits for it: edits now would go to the project about to
+    // be replaced. The activity indicator says the same at the top of the window.
+    constexpr const char* kTitle = "Opening project##opening";
+    if (opening_ > 0 && !ImGui::IsPopupOpen(kTitle)) {
+        ImGui::OpenPopup(kTitle);
+    }
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
+    if (!ImGui::BeginPopupModal(kTitle, nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove)) {
+        return;
+    }
+    if (opening_ == 0) {
+        ImGui::CloseCurrentPopup();
+    }
+    draw_spinner(ImGui::GetFontSize() * 0.6F);
+    ImGui::SameLine();
+    ImGui::Text("Opening \"%s\"...", opening_name_.c_str());
+    ImGui::EndPopup();
+}
+
 void ProjectWorkflow::draw_modals() {
+    draw_opening_modal();
     draw_unsaved_modal();
     draw_export_modal();
     draw_stems_modal();
@@ -643,9 +1039,14 @@ void ProjectWorkflow::draw_unsaved_modal() {
         if (path_.empty() || core::is_legacy_project_file(path_)) {
             save_then_perform_ = true; // continues in poll() once the Save As dialog answers
             save_as();
-        } else if (save_to(path_)) {
-            perform(pending_);
+        } else {
+            Pending next = pending_; // continues once the file is written
             pending_ = {};
+            save_async(path_, [this, next](bool ok, const std::string&) {
+                if (ok) {
+                    perform(next);
+                }
+            });
         }
     }
     ImGui::SameLine();
@@ -825,15 +1226,16 @@ void ProjectWorkflow::draw_recovery_modal() {
     ImGui::Spacing();
     const float fs = ImGui::GetFontSize();
     if (ImGui::Button("Recover", ImVec2(fs * 8.0F, 0.0F))) {
-        std::string err;
-        if (recover_autosave(newest, err)) {
-            for (const auto& info : recoverable_) {
+        // Read in the background; the autosaves are removed once the recovered work is in place.
+        recover_autosave_async(newest, [this, found = recoverable_](bool ok, const std::string&) {
+            if (!ok) {
+                return; // the status line says why; the files stay
+            }
+            for (const auto& info : found) {
                 core::remove_autosave(d_.config_dir, info.pid);
             }
             recoverable_.clear();
-        } else {
-            d_.status = "Recovery failed: " + err;
-        }
+        });
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();

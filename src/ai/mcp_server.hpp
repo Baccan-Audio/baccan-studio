@@ -8,9 +8,11 @@
 #include "audio/tune_render.hpp"
 #include "audio/tune_service.hpp"
 #include "ai/mcp_audio_edit.hpp"
+#include "ai/mcp_activity.hpp"
 #include "ai/mcp_app.hpp"
 #include "ai/mcp_compose.hpp"
 #include "ai/mcp_player.hpp"
+#include "ai/mcp_presets.hpp"
 #include "ai/mcp_sampler.hpp"
 #include "core/command_bus.hpp"
 
@@ -78,8 +80,24 @@ public:
     void set_wake_callback(std::function<void()> wake) { wake_ = std::move(wake); }
 
     /// Executes up to `max_requests` queued socket requests on the calling thread.
-    /// Returns the number of requests processed.
+    /// Returns the number of requests processed. A slow request may answer later (see
+    /// `set_task_runners`): its client keeps waiting, the UI thread does not.
     std::size_t pump_main_thread_requests(std::size_t max_requests = 64);
+
+    /// Where slow work goes (docs/ACTIVITY.md). `background` runs work off the UI thread; `after_frame`
+    /// runs it on the UI thread once the window has drawn the activity indicator (for work plugins
+    /// need on that thread). Empty runners (the default: stdio, tests) run the work at once.
+    void set_task_runners(BackgroundRunner background, BackgroundRunner after_frame) {
+        background_ = std::move(background);
+        after_frame_ = std::move(after_frame);
+    }
+    /// While `hold()` returns true, queued tool calls wait their turn (resources stay readable): the
+    /// application uses it while a project is being opened.
+    void set_tool_call_hold(std::function<bool()> hold) { hold_tool_calls_ = std::move(hold); }
+    /// Lets the tool being run answer later: empty when its reply cannot wait (stdio, tests, the
+    /// extension API, a nested call), and then the tool works at once. Calling it commits to
+    /// answering through the finisher.
+    [[nodiscard]] ToolFinisher defer_reply(const nlohmann::json& id);
 
     /// Runs a blocking line-delimited JSON-RPC 2.0 loop over `in`/`out` (`--mcp-stdio`).
     void run_stdio_loop(std::istream& in, std::ostream& out);
@@ -150,6 +168,12 @@ public:
     /// that there is no window to open.
     using PluginEditorOpener = std::function<bool(std::uint32_t track_id, int slot_index, bool open)>;
     void set_plugin_editor_opener(PluginEditorOpener open) { plugin_editor_opener_ = std::move(open); }
+    /// The same for the plugin's own window (CLAP / VST3 editors, Windows plugins through yabridge).
+    void set_native_editor_opener(PluginEditorOpener open) { native_editor_opener_ = std::move(open); }
+    /// The instrument catalogue shared with the window (default: an own one, left empty).
+    void set_instrument_catalog(plugins::catalog::Service* catalog) {
+        catalog_ = catalog != nullptr ? catalog : &own_catalog_;
+    }
 
     using SettingsGetter = std::function<std::string()>;
     using SettingsSetter = std::function<bool(const std::string& patch_json, std::string& error)>;
@@ -162,6 +186,10 @@ public:
     using ProjectSaver = std::function<bool(const std::filesystem::path& requested,
                                             std::filesystem::path& saved, std::string& error)>;
     void set_project_saver(ProjectSaver saver);
+    /// The same, writing the file in the background: `done` is called on the UI thread.
+    using ProjectSaveDone = std::function<void(bool ok, const std::filesystem::path& saved, const std::string& error)>;
+    using AsyncProjectSaver = std::function<void(const std::filesystem::path& requested, ProjectSaveDone done)>;
+    void set_async_project_saver(AsyncProjectSaver saver) { async_project_saver_ = std::move(saver); }
     /// `project_open` / `project_new` through the application's own project workflow.
     void set_project_host(ProjectHost host) { project_host_ = std::move(host); }
     /// What the application offers beside the project: extensions, crash recovery, the plugin scan.
@@ -190,9 +218,12 @@ private:
 
     struct PendingRequest {
         std::string                request;
+        std::string                method; ///< read when queued (holding tool calls)
         bool                       over_http = false;
+        bool                       deferred = false; ///< answered later through a ToolFinisher
         std::promise<std::string>  response;
     };
+    void run_pending_request(const std::shared_ptr<PendingRequest>& req);
 
     core::CommandBus&     bus_;
     audio::AudioEngine&   engine_;
@@ -239,6 +270,10 @@ private:
     AudioZoneEditorOpener audio_zone_editor_opener_;
     [[nodiscard]] audio::AudioEditService& audio_edit_service();
     PluginEditorOpener plugin_editor_opener_;
+    PluginEditorOpener native_editor_opener_;
+    plugins::catalog::Service own_catalog_;
+    plugins::catalog::Service* catalog_ = &own_catalog_;
+    std::map<std::pair<std::uint32_t, int>, std::size_t> pending_captures_;
     SettingsGetter settings_getter_;
     SettingsSetter settings_setter_;
     ProjectSaver project_saver_;
@@ -246,6 +281,13 @@ private:
     AppHost app_host_;
     std::uint64_t saved_revision_ = 0; ///< without a host: the revision last saved or opened
     std::filesystem::path saved_file_;  ///< without a host: the project's file
+
+    BackgroundRunner background_;
+    BackgroundRunner after_frame_;
+    std::function<bool()> hold_tool_calls_;
+    AsyncProjectSaver async_project_saver_;
+    std::shared_ptr<PendingRequest> current_request_; ///< UI thread: the request being run
+    int dispatch_depth_ = 0; ///< nested calls (extensions) cannot answer later
 
     std::atomic<bool>                            main_thread_dispatch_{false};
     std::mutex                                   pending_mutex_;
