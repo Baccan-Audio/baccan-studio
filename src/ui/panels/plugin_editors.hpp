@@ -2,6 +2,7 @@
 
 #include "audio/audio_engine.hpp"
 #include "core/command_bus.hpp"
+#include "ui/panels/editor_frame.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -12,10 +13,16 @@ namespace baccan::ui::panels {
 /// Equalizer and Baccan Voice). An editor is identified by (track, slot) so it
 /// follows the device when the graph is rebuilt and closes when the device goes away. Parameter
 /// edits made in an editor go through the CommandBus (undoable, coalesced) and the engine, like the
-/// Device Rack knobs.
+/// Inspector knobs.
 class PluginEditors {
 public:
-    PluginEditors(audio::AudioEngine& engine, core::CommandBus& bus) noexcept : engine_(engine), bus_(bus) {}
+    PluginEditors(audio::AudioEngine& engine, core::CommandBus& bus) noexcept
+        : engine_(engine)
+        , bus_(bus)
+        , frame_(engine, bus) {}
+
+    /// Preferences of the editor frame each window shows at its top.
+    void set_editor_frame_host(EditorFrameHost host) { frame_.set_host(std::move(host)); }
 
     /// True when `device` has an ImGui editor.
     [[nodiscard]] static bool has_editor(const audio::AudioDevice* device) noexcept;
@@ -43,6 +50,7 @@ private:
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
+    EditorFrame frame_;
     std::vector<Entry> entries_;
 };
 

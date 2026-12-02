@@ -39,6 +39,8 @@ public:
     /// Highest absolute sample / 4x-oversampled value since the last reset, in dBFS / dBTP.
     [[nodiscard]] double sample_peak_db() const noexcept { return to_db(sample_peak_); }
     [[nodiscard]] double true_peak_db() const noexcept { return to_db(true_peak_); }
+    /// Off: no true peak (it costs most of the time); `true_peak_db()` then stays at -infinity.
+    void set_true_peak_enabled(bool on) noexcept { true_peak_enabled_ = on; }
 
     /// Loudness of a mean-square value (sum over both channels): -0.691 + 10 log10(z).
     [[nodiscard]] static double loudness_of(double mean_square_sum) noexcept;
@@ -76,6 +78,7 @@ private:
     std::vector<double> short_term_;     ///< mean square of the 3 s window, one per second
     double sample_peak_ = 0.0;
     double true_peak_ = 0.0;
+    bool true_peak_enabled_ = true;
 };
 
 } // namespace baccan::core

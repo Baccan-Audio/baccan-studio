@@ -218,17 +218,22 @@ bool CommandBus::execute(std::string description, const ProjectMutation& mutate,
 
     if (coalesce_key != 0 && coalesce_key == last_coalesce_key_ && !undo_stack_.empty() &&
         undo_stack_.back().coalesce_key == coalesce_key) {
-        model_ = candidate;
         UndoEntry& back = undo_stack_.back();
-        back.after = std::move(candidate);
         back.description = std::move(description);
-        back.changed_audio = changed_audio(back.before, back.after);
+        back.changed_audio = changed_audio(back.before, candidate);
+        // A drag sends one command per mouse move: the step's end state is the model itself,
+        // copied into `after` only when the step leaves the top of the history (one copy per
+        // drag instead of one per move).
+        model_ = std::move(candidate);
+        back.after_is_model = true;
+        back.after = ProjectModel{};
         redo_stack_.clear();
         trim_history_audio();
         notify_listener();
         return true;
     }
 
+    settle_top_entry();
     UndoEntry entry;
     entry.description = std::move(description);
     entry.coalesce_key = coalesce_key;
@@ -281,12 +286,23 @@ std::string_view CommandBus::redo_description() const noexcept {
                                : std::string_view{redo_stack_.back().description};
 }
 
+void CommandBus::settle_top_entry() {
+    if (!undo_stack_.empty() && undo_stack_.back().after_is_model) {
+        undo_stack_.back().after = model_;
+        undo_stack_.back().after_is_model = false;
+    }
+}
+
 bool CommandBus::undo() {
     if (undo_stack_.empty()) {
         return false;
     }
     UndoEntry entry = std::move(undo_stack_.back());
     undo_stack_.pop_back();
+    if (entry.after_is_model) { // the model is about to change: keep its state for redo
+        entry.after = std::move(model_);
+        entry.after_is_model = false;
+    }
     model_ = entry.before;
     redo_stack_.push_back(std::move(entry));
     trim_history_audio(); // what only the history holds changed with the current state

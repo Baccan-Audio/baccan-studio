@@ -2,6 +2,8 @@
 #include "audio/rt_alloc_guard.hpp"
 #include "core/base64.hpp"
 #include "core/project_io.hpp"
+#include "core/command_bus.hpp"
+#include "core/project_session.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/plugin_event_loop.hpp"
 #include "plugins/plugin_scanner.hpp"
@@ -866,3 +868,27 @@ TEST_CASE("Plugin parameters set from any thread reach the processor (CLAP and V
     check_parameters_reach_the_processor(*vst);
 }
 
+
+TEST_CASE("Undo after a batch on a CLAP plugin brings its earlier values back (randomise, presets, A/B)",
+          "[plugins][m4][frame]") {
+    auto& scanner = baccan::plugins::PluginScanner::global();
+    scanner.set_worker_executable(test_worker_exe());
+    (void)scanner.scan_directories({test_plugins_dir()}, /*out_of_process=*/true);
+
+    baccan::core::CommandBus bus{baccan::core::make_empty_project()};
+    baccan::audio::AudioGraph graph;
+    graph.prepare(48000.0, 256U);
+    bus.set_change_listener([&graph](const baccan::core::ProjectModel& p) { graph.sync_from_project(p); });
+    const std::uint32_t track = bus.model().tracks.front().track_id;
+    REQUIRE(bus.load_device(track, -1, "org.baccan.test.clap_synth"));
+    baccan::audio::AudioDevice* dev = graph.find_strip(track)->instrument();
+    REQUIRE(dev != nullptr);
+    REQUIRE(dev->param_count() > 0U);
+    const float before = dev->get_param_normalized(0U);
+    const float other = before > 0.5F ? 0.1F : 0.9F;
+    // a batch that sets a parameter the project never listed (what Randomise and a preset do)
+    REQUIRE(bus.set_device_params_batch(track, -1, {{0U, other}}, "Randomise"));
+    CHECK(dev->get_param_normalized(0U) == Catch::Approx(other).margin(0.01F));
+    REQUIRE(bus.undo());
+    CHECK(dev->get_param_normalized(0U) == Catch::Approx(before).margin(0.01F));
+}

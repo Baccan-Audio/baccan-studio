@@ -69,6 +69,9 @@ void append_app_tools(nlohmann::json& tools);
 [[nodiscard]] bool is_app_tool(std::string_view name) noexcept;
 [[nodiscard]] AppReply call_app_tool(const std::string& name, const nlohmann::json& args, AppContext& context);
 
+/// What playback plays: `{"scope": "song"}`, or the clip playing alone with its range.
+[[nodiscard]] nlohmann::json build_play_scope(const audio::AudioEngine& engine);
+
 /// `baccan://autosaves`: the autosaves left behind by instances that did not close cleanly.
 [[nodiscard]] nlohmann::json build_resource_autosaves(const AppHost& host);
 /// `baccan://extensions`: the actions of the Extensions menu.

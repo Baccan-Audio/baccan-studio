@@ -217,6 +217,16 @@ json device_to_json(const DeviceInstanceModel& dev) {
     if (dev.sidechain_track_id != 0) {
         out["sidechain"] = dev.sidechain_track_id;
     }
+    if (dev.bypassed) {
+        out["bypassed"] = true;
+    }
+    if (!dev.compare_params.empty() || dev.compare_slot != 'A') {
+        json other = json::array();
+        for (const auto& [pid, val] : dev.compare_params) {
+            other.push_back(json{{"id", pid}, {"value", val}});
+        }
+        out["compare"] = json{{"slot", std::string(1, dev.compare_slot)}, {"other", std::move(other)}};
+    }
     if (!dev.slots().empty()) {
         json samples = json::array();
         for (const SampleSlotModel& s : dev.slots()) {
@@ -270,6 +280,24 @@ std::optional<DeviceInstanceModel> device_from_json(const json& j,
     dev.plugin_id = j["plugin_id"].get<std::string>();
     dev.state_b64 = j.value("state_b64", std::string{});
     dev.sidechain_track_id = j.value("sidechain", 0U);
+    if (const auto by = j.find("bypassed"); by != j.end() && by->is_boolean()) {
+        dev.bypassed = by->get<bool>();
+    }
+    if (const auto cmp = j.find("compare"); cmp != j.end() && cmp->is_object()) {
+        if (const auto slot = cmp->find("slot"); slot != cmp->end() && slot->is_string() &&
+                                                  (*slot == "A" || *slot == "B")) {
+            dev.compare_slot = slot->get<std::string>()[0];
+        }
+        if (const auto other = cmp->find("other"); other != cmp->end() && other->is_array()) {
+            for (const auto& p : *other) {
+                if (p.is_object() && p.contains("id") && p["id"].is_number_unsigned() && p.contains("value") &&
+                    p["value"].is_number()) {
+                    dev.compare_params.emplace_back(p["id"].get<std::uint32_t>(),
+                                                    std::clamp(p["value"].get<float>(), 0.0F, 1.0F));
+                }
+            }
+        }
+    }
     const std::uint32_t capacity = sample_slot_capacity(dev);
     std::size_t left_out = 0; ///< zones loaded without audio (AUDIT_2 M7)
     if (capacity > 0 && j.contains("samples") && j["samples"].is_array()) {

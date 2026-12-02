@@ -26,21 +26,21 @@ namespace {
 namespace bs = baccan::sampler;
 namespace pp = baccan::sampler::player;
 
-constexpr ImU32 kCard = IM_COL32(28, 30, 36, 255);
-constexpr ImU32 kGraphBg = IM_COL32(14, 15, 18, 255);
-constexpr ImU32 kGraphGrid = IM_COL32(255, 255, 255, 18);
-constexpr ImU32 kAmpFill = IM_COL32(224, 160, 48, 45);
-constexpr ImU32 kToneLine = IM_COL32(110, 165, 245, 255);
-constexpr ImU32 kToneFill = IM_COL32(110, 165, 245, 40);
-constexpr ImU32 kWave = IM_COL32(208, 214, 226, 200);
-constexpr ImU32 kLoop = IM_COL32(110, 220, 170, 255);
-constexpr ImU32 kLoopFill = IM_COL32(110, 220, 170, 28);
-constexpr ImU32 kShade = IM_COL32(0, 0, 0, 130);
-constexpr ImU32 kNode = IM_COL32(240, 242, 248, 255);
-constexpr ImU32 kLabel = IM_COL32(150, 155, 168, 255);
-constexpr ImU32 kText = IM_COL32(232, 234, 240, 255);
-constexpr ImVec4 kWarning{0.95F, 0.72F, 0.25F, 1.0F};
-constexpr ImVec4 kError{0.93F, 0.40F, 0.36F, 1.0F};
+ImU32 kCard() { return tokens().card; }
+ImU32 kGraphBg() { return tokens().canvas; }
+ImU32 kGraphGrid() { return ink(18); }
+ImU32 kAmpFill() { return with_alpha(tokens().accent, 45.0F / 255.0F); }
+ImU32 kToneLine() { return tokens().info; }
+ImU32 kToneFill() { return with_alpha(tokens().info, 40.0F / 255.0F); }
+ImU32 kWave() { return with_alpha(tokens().waveform, 200.0F / 255.0F); }
+ImU32 kLoop() { return tokens().success; }
+ImU32 kLoopFill() { return with_alpha(tokens().success, 28.0F / 255.0F); }
+ImU32 kShade() { return with_alpha(tokens().canvas, 130.0F / 255.0F); }
+ImU32 kNode() { return tokens().text; }
+ImU32 kLabel() { return tokens().text_dim; }
+ImU32 kText() { return tokens().text; }
+ImVec4 kWarning() { return ImGui::ColorConvertU32ToFloat4(tokens().warning); }
+ImVec4 kError() { return ImGui::ColorConvertU32ToFloat4(tokens().danger); }
 
 float ui_scale() {
     return ImGui::GetStyle().FontScaleDpi;
@@ -426,7 +426,7 @@ void PlayerView::draw_tree(const std::vector<std::size_t>& indices) {
             if (item.category != category) {
                 category = item.category;
                 if (!category.empty()) {
-                    ImGui::TextColored(ImVec4(0.59F, 0.61F, 0.66F, 1.0F), "%s", category.c_str());
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().text_dim), "%s", category.c_str());
                 }
             }
             draw_row(indices[at], item.name);
@@ -492,7 +492,7 @@ void PlayerView::draw_category() {
     for (const std::size_t i : indices) {
         if (library_.items[i].library != library) {
             library = library_.items[i].library;
-            ImGui::TextColored(ImVec4(0.59F, 0.61F, 0.66F, 1.0F), "%s", library.c_str());
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().text_dim), "%s", library.c_str());
         }
         draw_row(i, library_.items[i].name);
     }
@@ -551,12 +551,12 @@ void PlayerView::draw_browser(float width, float height) {
             draw_library_rows();
         }
         if (library_.truncated) {
-            ImGui::TextColored(kWarning, "Too much to list: add smaller folders");
+            ImGui::TextColored(kWarning(), "Too much to list: add smaller folders");
         }
     }
     ImGui::EndChild();
     if (!library_.refused.empty()) {
-        ImGui::TextColored(kError, "%zu pack%s refused", library_.refused.size(),
+        ImGui::TextColored(kError(), "%zu pack%s refused", library_.refused.size(),
                            library_.refused.size() == 1 ? "" : "s");
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             std::string text;
@@ -613,15 +613,15 @@ void PlayerView::draw_header(const core::TrackModel& t) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(at, ImVec2(at.x + width, at.y + height), kCard, 6.0F * scale);
-    dl->AddRectFilled(at, ImVec2(at.x + 5.0F * scale, at.y + height), palette::kAccent, 6.0F * scale,
+    dl->AddRectFilled(at, ImVec2(at.x + width, at.y + height), kCard(), 6.0F * scale);
+    dl->AddRectFilled(at, ImVec2(at.x + 5.0F * scale, at.y + height), tokens().accent, 6.0F * scale,
                       ImDrawFlags_RoundCornersLeft);
     const float x = at.x + 16.0F * scale;
     const float combo = std::min(190.0F * scale, 0.34F * width);
     const float text_width = width - combo - 40.0F * scale;
     {
         const ImVec4 clip(x, at.y, x + text_width, at.y + height);
-        dl->AddText(ImGui::GetFont(), title, ImVec2(x, at.y + 6.0F * scale), kText, sound.instrument_name.c_str(),
+        dl->AddText(ImGui::GetFont(), title, ImVec2(x, at.y + 6.0F * scale), kText(), sound.instrument_name.c_str(),
                     nullptr, 0.0F, &clip);
     }
     float y = at.y + title + 10.0F * scale;
@@ -630,28 +630,29 @@ void PlayerView::draw_header(const core::TrackModel& t) {
         where += (where.empty() ? "" : "  /  ") + sound.category;
     }
     where += (where.empty() ? "" : "  /  ") + std::to_string(t.instrument->slots().size()) + " zones";
-    clipped_text(dl, ImVec2(x, y), text_width, kLabel, where);
+    clipped_text(dl, ImVec2(x, y), text_width, kLabel(), where);
     y += line + 2.0F * scale;
     // Who made it, always in sight.
     const std::string licence = sound.licence.empty() ? "licence not stated" : sound.licence;
     const ImVec2 pill = ImGui::CalcTextSize(licence.c_str());
     const std::string authors = sound.authors.empty() ? "author not stated" : "by " + joined(sound.authors);
     const float authors_width = std::min(ImGui::CalcTextSize(authors.c_str()).x, text_width - pill.x - 24.0F * scale);
-    clipped_text(dl, ImVec2(x, y), authors_width, sound.authors.empty() ? ImGui::GetColorU32(kWarning) : kText,
+    clipped_text(dl, ImVec2(x, y), authors_width, sound.authors.empty() ? ImGui::GetColorU32(kWarning()) : kText(),
                  authors);
     const float px = x + authors_width + 12.0F * scale;
+    const ImU32 licence_fill = mix(sound.licence.empty() ? tokens().warning : tokens().success, tokens().canvas, 0.5F);
     dl->AddRectFilled(ImVec2(px, y - 1.0F * scale), ImVec2(px + pill.x + 12.0F * scale, y + line + 1.0F * scale),
-                      sound.licence.empty() ? IM_COL32(120, 80, 20, 255) : IM_COL32(34, 100, 70, 255),
+                      licence_fill,
                       0.5F * line);
-    dl->AddText(ImVec2(px + 6.0F * scale, y), kText, licence.c_str());
+    dl->AddText(ImVec2(px + 6.0F * scale, y), text_on(licence_fill), licence.c_str());
     y += line + 4.0F * scale;
     const auto differences = std::ranges::count_if(
         sound.notes, [](const std::string& note) { return !note.starts_with("No effect here"); });
     if (low) { // the requests and the differences are under About this sound
     } else if (!sound.requests.empty()) {
-        clipped_text(dl, ImVec2(x, y), text_width, palette::kAccent, "The authors ask: " + sound.requests.front());
+        clipped_text(dl, ImVec2(x, y), text_width, tokens().accent, "The authors ask: " + sound.requests.front());
     } else if (differences > 0) {
-        clipped_text(dl, ImVec2(x, y), text_width, kLabel,
+        clipped_text(dl, ImVec2(x, y), text_width, kLabel(),
                      std::to_string(differences) + (differences == 1 ? " difference" : " differences") +
                          " from the original (About this sound)");
     }
@@ -710,9 +711,9 @@ void PlayerView::draw_waveform(const core::TrackModel& t, ImVec2 size) {
     }
     ImGui::SetItemTooltip("The sample that sounds. Hold to hear it.");
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(at, corner, kGraphBg, 5.0F * scale);
+    dl->AddRectFilled(at, corner, kGraphBg(), 5.0F * scale);
     if (zone == nullptr || zone->buffer == nullptr) {
-        dl->AddText(ImVec2(at.x + 8.0F * scale, at.y + 6.0F * scale), ImGui::GetColorU32(kError), "No audio");
+        dl->AddText(ImVec2(at.x + 8.0F * scale, at.y + 6.0F * scale), ImGui::GetColorU32(kError()), "No audio");
         return;
     }
     if (peaks_ == nullptr || peaks_of_ != zone->buffer.get()) {
@@ -730,7 +731,7 @@ void PlayerView::draw_waveform(const core::TrackModel& t, ImVec2 size) {
     dl->PushClipRect(at, corner, true);
     if (zone->zone.loop != core::ZoneLoop::Off) {
         dl->AddRectFilled(ImVec2(x_of(static_cast<double>(points.loop_start)), at.y),
-                          ImVec2(x_of(static_cast<double>(points.loop_end)), corner.y), kLoopFill);
+                          ImVec2(x_of(static_cast<double>(points.loop_end)), corner.y), kLoopFill());
     }
     const double per_pixel = static_cast<double>(frames) / std::max(1.0F, size.x);
     for (float px = 0.0F; px < size.x; px += 1.0F) {
@@ -743,14 +744,14 @@ void PlayerView::draw_waveform(const core::TrackModel& t, ImVec2 size) {
         const auto [rlo, rhi] = peaks_->range(1, a, b);
         const float y0 = middle - std::max(lhi, rhi) * half;
         const float y1 = middle - std::min(llo, rlo) * half;
-        dl->AddRectFilled(ImVec2(at.x + px, y0), ImVec2(at.x + px + 1.0F, std::max(y1, y0 + 1.0F)), kWave);
+        dl->AddRectFilled(ImVec2(at.x + px, y0), ImVec2(at.x + px + 1.0F, std::max(y1, y0 + 1.0F)), kWave());
     }
-    dl->AddRectFilled(at, ImVec2(x_of(static_cast<double>(points.start)), corner.y), kShade);
-    dl->AddRectFilled(ImVec2(x_of(static_cast<double>(points.end)), at.y), corner, kShade);
+    dl->AddRectFilled(at, ImVec2(x_of(static_cast<double>(points.start)), corner.y), kShade());
+    dl->AddRectFilled(ImVec2(x_of(static_cast<double>(points.end)), at.y), corner, kShade());
     if (zone->zone.loop != core::ZoneLoop::Off) {
         for (const std::uint64_t frame : {points.loop_start, points.loop_end}) {
             const float x = x_of(static_cast<double>(frame));
-            dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), kLoop, 1.5F * scale);
+            dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), kLoop(), 1.5F * scale);
         }
     }
     if (const audio::AudioDevice* dev = device()) {
@@ -758,7 +759,7 @@ void PlayerView::draw_waveform(const core::TrackModel& t, ImVec2 size) {
         double frame = 0.0;
         if (dev->sample_playhead(playing, frame) && playing == zone->slot) {
             const float x = x_of(frame);
-            dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), palette::kAccent, 2.0F * scale);
+            dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), tokens().accent, 2.0F * scale);
         }
     }
     std::string text = zone->name + "   root " + core::note_name(zone->zone.root_key) + "   keys " +
@@ -771,8 +772,8 @@ void PlayerView::draw_waveform(const core::TrackModel& t, ImVec2 size) {
         text += "   looped";
     }
     dl->AddRectFilled(at, ImVec2(corner.x, at.y + ImGui::GetTextLineHeight() + 4.0F * scale),
-                      IM_COL32(14, 15, 18, 210), 5.0F * scale, ImDrawFlags_RoundCornersTop);
-    clipped_text(dl, ImVec2(at.x + 8.0F * scale, at.y + 2.0F * scale), size.x - 16.0F * scale, kLabel, text);
+                      with_alpha(tokens().canvas, 210.0F / 255.0F), 5.0F * scale, ImDrawFlags_RoundCornersTop);
+    clipped_text(dl, ImVec2(at.x + 8.0F * scale, at.y + 2.0F * scale), size.x - 16.0F * scale, kLabel(), text);
     dl->PopClipRect();
 }
 
@@ -845,11 +846,11 @@ void PlayerView::draw_envelope(const core::TrackModel& t, ImVec2 size) {
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 corner(at.x + size.x, at.y + size.y);
-    dl->AddRectFilled(at, corner, kGraphBg, 5.0F * scale);
+    dl->AddRectFilled(at, corner, kGraphBg(), 5.0F * scale);
     dl->PushClipRect(at, corner, true);
     for (int i = 1; i < 4; ++i) {
         const float y = top + (bottom - top) * static_cast<float>(i) / 4.0F;
-        dl->AddLine(ImVec2(left, y), ImVec2(left + width, y), kGraphGrid);
+        dl->AddLine(ImVec2(left, y), ImVec2(left + width, y), kGraphGrid());
     }
     std::vector<ImVec2> curve{p0, peak, hold};
     constexpr int kSteps = 24; // decay and release fall exponentially, to -60 dB at their time
@@ -865,14 +866,14 @@ void PlayerView::draw_envelope(const core::TrackModel& t, ImVec2 size) {
         curve.emplace_back(off.x + u * (silent.x - off.x), bottom - l * (bottom - top));
     }
     for (std::size_t i = 1; i < curve.size(); ++i) {
-        dl->AddQuadFilled(ImVec2(curve[i - 1].x, bottom), curve[i - 1], curve[i], ImVec2(curve[i].x, bottom), kAmpFill);
+        dl->AddQuadFilled(ImVec2(curve[i - 1].x, bottom), curve[i - 1], curve[i], ImVec2(curve[i].x, bottom), kAmpFill());
     }
-    dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), palette::kAccent, 2.0F * scale);
-    dl->AddLine(ImVec2(off.x, top), ImVec2(off.x, bottom), kGraphGrid); // where the key is let go
+    dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), tokens().accent, 2.0F * scale);
+    dl->AddLine(ImVec2(off.x, top), ImVec2(off.x, bottom), kGraphGrid()); // where the key is let go
     for (int i = 0; i < 3; ++i) {
         const float r = (envelope_node_ == i ? 6.0F : 4.5F) * scale;
-        dl->AddCircleFilled(nodes[static_cast<std::size_t>(i)], r, kNode);
-        dl->AddCircle(nodes[static_cast<std::size_t>(i)], r, palette::kAccent, 0, 1.5F * scale);
+        dl->AddCircleFilled(nodes[static_cast<std::size_t>(i)], r, kNode());
+        dl->AddCircle(nodes[static_cast<std::size_t>(i)], r, tokens().accent, 0, 1.5F * scale);
     }
     const auto time = [](float s) {
         char text[24]{};
@@ -884,7 +885,7 @@ void PlayerView::draw_envelope(const core::TrackModel& t, ImVec2 size) {
         return std::string(text);
     };
     const std::string text = "SHAPE   A " + time(attack) + "   D " + time(decay) + "   R " + time(release);
-    clipped_text(dl, ImVec2(left, at.y + 3.0F * scale), width, kLabel, text);
+    clipped_text(dl, ImVec2(left, at.y + 3.0F * scale), width, kLabel(), text);
     dl->PopClipRect();
 }
 
@@ -921,13 +922,13 @@ void PlayerView::draw_tone(const core::TrackModel& t, ImVec2 size) {
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 corner(at.x + size.x, at.y + size.y);
-    dl->AddRectFilled(at, corner, kGraphBg, 5.0F * scale);
+    dl->AddRectFilled(at, corner, kGraphBg(), 5.0F * scale);
     dl->PushClipRect(at, corner, true);
     for (const float hz : {100.0F, 1000.0F, 10000.0F}) {
         const float x = left + width * std::log(hz / 20.0F) / std::log(1000.0F);
-        dl->AddLine(ImVec2(x, top), ImVec2(x, bottom), kGraphGrid);
+        dl->AddLine(ImVec2(x, top), ImVec2(x, bottom), kGraphGrid());
     }
-    dl->AddLine(ImVec2(left, zero), ImVec2(left + width, zero), kGraphGrid);
+    dl->AddLine(ImVec2(left, zero), ImVec2(left + width, zero), kGraphGrid());
     const bool open = tone >= 0.999F && resonance <= 0.001F && std::fabs(contour) < 0.02F &&
                       value(t, pp::kVelocityTone) <= 0.001F;
     const double cutoff = bs::cutoff_hz(tone);
@@ -948,23 +949,23 @@ void PlayerView::draw_tone(const core::TrackModel& t, ImVec2 size) {
         if (filled) {
             for (std::size_t i = 1; i < curve.size(); ++i) {
                 dl->AddQuadFilled(ImVec2(curve[i - 1].x, bottom), curve[i - 1], curve[i], ImVec2(curve[i].x, bottom),
-                                  kToneFill);
+                                  kToneFill());
             }
         }
         dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), line, (filled ? 2.0F : 1.0F) * scale);
     };
     if (std::fabs(contour) >= 0.02F) { // where the contour starts the note
         curve_at(std::clamp(cutoff * std::pow(2.0, static_cast<double>(contour)), 20.0, 20000.0),
-                 IM_COL32(110, 165, 245, 110), false);
+                 with_alpha(tokens().info, 110.0F / 255.0F), false);
     }
-    curve_at(cutoff, kToneLine, true);
+    curve_at(cutoff, kToneLine(), true);
     const ImVec2 node(left + tone * width, zero - resonance * (zero - top));
-    dl->AddCircleFilled(node, (tone_drag_ ? 6.0F : 4.5F) * scale, kNode);
-    dl->AddCircle(node, (tone_drag_ ? 6.0F : 4.5F) * scale, kToneLine, 0, 1.5F * scale);
+    dl->AddCircleFilled(node, (tone_drag_ ? 6.0F : 4.5F) * scale, kNode());
+    dl->AddCircle(node, (tone_drag_ ? 6.0F : 4.5F) * scale, kToneLine(), 0, 1.5F * scale);
     char hz[48]{};
     pp::format_value(pp::kTone, tone, hz, sizeof hz);
     const std::string text = std::string("TONE   ") + hz;
-    clipped_text(dl, ImVec2(left, at.y + 3.0F * scale), width, kLabel, text);
+    clipped_text(dl, ImVec2(left, at.y + 3.0F * scale), width, kLabel(), text);
     dl->PopClipRect();
 }
 
@@ -1067,13 +1068,13 @@ void PlayerView::draw_map_tab(const core::TrackModel& t, float height) {
                           here == 1 ? "" : "s");
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(at, corner, kGraphBg, 5.0F * scale);
+    dl->AddRectFilled(at, corner, kGraphBg(), 5.0F * scale);
     dl->PushClipRect(at, corner, true);
     for (int note = low; note <= high; ++note) {
         if (note % 12 == 0) {
             const float x = at.x + static_cast<float>(note - low) * key_width;
-            dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), kGraphGrid);
-            dl->AddText(ImVec2(x + 3.0F * scale, corner.y - ImGui::GetTextLineHeight()), kLabel,
+            dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), kGraphGrid());
+            dl->AddText(ImVec2(x + 3.0F * scale, corner.y - ImGui::GetTextLineHeight()), kLabel(),
                         core::note_name(note).c_str());
         }
     }
@@ -1090,11 +1091,12 @@ void PlayerView::draw_map_tab(const core::TrackModel& t, float height) {
         const bool lit = sounding && shown != nullptr && shown->zone.key_low == key_low &&
                          shown->zone.key_high == key_high && shown->zone.velocity_low == vel_low &&
                          shown->zone.velocity_high == vel_high;
-        dl->AddRectFilled(a, b, lit ? IM_COL32(224, 160, 48, 200)
-                                    : IM_COL32(224, 160, 48, std::min(40 + 14 * count, 120)), 2.0F * scale);
-        dl->AddRect(a, b, IM_COL32(224, 160, 48, 170), 2.0F * scale);
+        dl->AddRectFilled(a, b, lit ? with_alpha(tokens().accent, 200.0F / 255.0F)
+                                    : with_alpha(tokens().accent, static_cast<float>(std::min(40 + 14 * count, 120)) / 255.0F),
+                          2.0F * scale);
+        dl->AddRect(a, b, with_alpha(tokens().accent, 170.0F / 255.0F), 2.0F * scale);
         if (count > 1 && b.x - a.x > 22.0F * scale && b.y - a.y > ImGui::GetTextLineHeight()) {
-            dl->AddText(ImVec2(a.x + 3.0F * scale, a.y + 1.0F * scale), kText, ("x" + std::to_string(count)).c_str());
+            dl->AddText(ImVec2(a.x + 3.0F * scale, a.y + 1.0F * scale), kText(), ("x" + std::to_string(count)).c_str());
         }
     }
     dl->PopClipRect();
@@ -1108,7 +1110,7 @@ void PlayerView::draw_about_tab(const core::TrackModel& t) {
         ImGui::TextDisabled("%s", name);
         ImGui::SameLine(110.0F * ui_scale());
         if (text.empty()) {
-            ImGui::TextColored(kWarning, "not stated");
+            ImGui::TextColored(kWarning(), "not stated");
         } else {
             ImGui::TextWrapped("%s", text.c_str());
         }
@@ -1129,7 +1131,7 @@ void PlayerView::draw_about_tab(const core::TrackModel& t) {
     }
     field("Version", sound.source_version);
     if (sound.authors.empty() || sound.licence.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
+        ImGui::PushStyleColor(ImGuiCol_Text, kWarning());
         ImGui::TextWrapped("The files do not say who made this sound or under which licence. Find out before you "
                            "share music made with it. A credits.json beside the instrument can say it.");
         ImGui::PopStyleColor();
@@ -1257,16 +1259,16 @@ void PlayerView::draw_keyboard(const core::TrackModel& t, ImVec2 size) {
             if (black_key(note) != black || r.z <= r.x) {
                 continue;
             }
-            ImU32 colour = black ? IM_COL32(34, 35, 40, 255) : IM_COL32(205, 208, 214, 255);
+            ImU32 colour = black ? tokens().key_black : tokens().key_white;
             if (mapped[static_cast<std::size_t>(note)]) {
-                colour = black ? IM_COL32(110, 80, 30, 255) : IM_COL32(238, 205, 140, 255);
+                colour = black ? mix(tokens().key_black, tokens().accent, 0.45F) : mix(tokens().key_white, tokens().accent, 0.4F);
             }
             if (auditioning_ == note) {
-                colour = palette::kAccent;
+                colour = tokens().accent;
             }
             dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z - 1.0F, r.w), colour, 2.0F);
             if (!black && note % 12 == 0 && r.z - r.x > 15.0F * scale) {
-                dl->AddText(ImVec2(r.x + 2.0F, r.w - ImGui::GetTextLineHeight()), IM_COL32(30, 30, 34, 255),
+                dl->AddText(ImVec2(r.x + 2.0F, r.w - ImGui::GetTextLineHeight()), text_on(colour),
                             core::note_name(note).c_str());
             }
         }
@@ -1277,7 +1279,7 @@ void PlayerView::draw_empty(ImVec2 size) {
     const float scale = ui_scale();
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), kGraphBg, 8.0F * scale);
+    dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), kGraphBg(), 8.0F * scale);
     const std::array<std::string, 3> lines{
         "Pick a sound on the left",
         "One click loads it, with the names of the people who made it.",
@@ -1289,7 +1291,7 @@ void PlayerView::draw_empty(ImVec2 size) {
         const float font = ImGui::GetFontSize() * (i == 0 ? 1.5F : 1.0F);
         const ImVec2 text = ImGui::GetFont()->CalcTextSizeA(font, 10000.0F, 0.0F, lines[i].c_str());
         dl->AddText(ImGui::GetFont(), font, ImVec2(at.x + std::max(8.0F, 0.5F * (size.x - text.x)), y),
-                    i == 0 ? kText : kLabel, lines[i].c_str());
+                    i == 0 ? kText() : kLabel(), lines[i].c_str());
         y += font + 8.0F * scale;
     }
     ImGui::Dummy(size);
@@ -1312,8 +1314,8 @@ void PlayerView::draw_presets(const core::TrackModel& t) {
         }
         ImGui::PushID(static_cast<int>(i));
         if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(palette::kAccent));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08F, 0.08F, 0.09F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(tokens().accent));
+            ImGui::PushStyleColor(ImGuiCol_Text, tokens().on_accent);
         }
         if (ImGui::SmallButton(label)) {
             chosen = &presets[i];
@@ -1345,7 +1347,7 @@ void PlayerView::draw_instrument(float height) {
             service_.cancel();
         }
     } else if (!message_.empty() && message_is_error_) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kError);
+        ImGui::PushStyleColor(ImGuiCol_Text, kError());
         ImGui::TextWrapped("%s", message_.c_str());
         ImGui::PopStyleColor();
     }

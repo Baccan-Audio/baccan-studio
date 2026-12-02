@@ -55,6 +55,7 @@ flowchart TB
 | `autosave_recover`, `autosave_discard` | Crash recovery (`baccan://autosaves`) |
 | `extension_action_run` | The Extensions menu (`baccan://extensions`); needs the window, refused over HTTP |
 | `plugin_scan` | Look for installed plugins again, as Settings → Plugins; needs the window |
+| `layout_list`, `layout_save`, `layout_load`, `layout_rename`, `layout_delete`, `layout_reset` | Named layouts of the panels, as View → Layouts ([UI_WINDOWING.md](UI_WINDOWING.md#layouts)). `layout_save` overwrites only with `replace: true`; save, load and reset need the window; changes are refused over HTTP (as `settings_set`). `baccan://layouts`, and `baccan://window` for the main window's size and state |
 
 Positions in a clip count from the first sample it plays, in `audio_waveform`, `audio_clip_info`,
 `audio_clip_edit` and `audio_preview` alike; in a sampler zone they count the file. `snap_to_zero` moves
@@ -81,12 +82,14 @@ python3 tools/baccan_ctl.py do midi_update_notes --track-id 2 --clip-id 1 --tran
 
 | URI | Content |
 |-----|---------|
-| `baccan://project/summary` | BPM, time signature, length, track list (Audio, Instrument, Aux), transport state, the project `file` (null when never saved) and `unsaved_changes` |
+| `baccan://project/summary` | BPM, time signature, length, track list (Audio, Instrument, Aux), transport state, `play_scope` (the whole song, or the clip playing alone), the project `file` (null when never saved) and `unsaved_changes` |
 | `baccan://tracks/{track_id}` | Kind, clips, MIDI notes, strip parameters, active Sends, plugin chain |
 | `baccan://plugins/{instance_id}/parameters` | Plugin parameters: id, name, normalized value, display string (e.g. `Cutoff: 1240 Hz`) |
 | `baccan://settings` | Application settings: audio, MIDI, plugins, MCP, UI, library |
 | `baccan://autosaves` | Autosaves left by instances that did not close cleanly |
 | `baccan://extensions` | Actions that extensions added to the menu |
+| `baccan://layouts` | Named layouts of the panels (name, file, date, window size then, panels shown / hidden / in their own windows), the files that could not be read with the reason, the most kept (50), the one loaded last |
+| `baccan://window` | The main window: size and pixel size, maximised, full screen, position (not on Wayland), video driver, UI scale; `saved` = what the next start opens with. `available: false` with the reason in a headless session |
 | `baccan://mixer/routing` | Source → Send (Pre/Post) → Aux → Master matrix, recent Peak/RMS levels in dBFS |
 | `baccan://analysis/harmony` | Key, chords per bar and progression of the project's MIDI; select with `?tracks=1,2&clips=3` ([Project harmony](#project-harmony)) |
 | `baccan://player/credits` | Every preset player: the loaded sound (authors, source, licence, requests, what was not reproduced) and the author, source and licence of every sample in use ([Preset player](#preset-player-m31)) |
@@ -198,12 +201,13 @@ The sound (envelopes, filter, drive, LFOs, modulation matrix, voices) is `baccan
 | `track_duplicate` | `track_id` | Source tracks; returns `new_track_id` |
 | `track_set_color` | `track_id`, `color_hex` or `color_rgba` | `color_hex` is `"#RRGGBB"` or `"#RRGGBBAA"`; `color_rgba` is the number 0xRRGGBBAA. A fully transparent colour (alpha 0: what 0xRRGGBB or 0 turn into) is refused |
 | `plugin_list_presets` | `track_id`, `slot_index` (or `instance_id`) | Factory and user presets of the slot's plugin (user ones with `preset_id` and `info`) |
-| `plugin_save_preset` | `track_id`, `slot_index`, `name`, `info` | User preset (parameters + plugin state); same name replaces. See [Preset library](#preset-library-and-instrument-catalogue) |
+| `plugin_save_preset` | `track_id`, `slot_index`, `name`, `info` | User preset: the plugin's state plus the parameters set from Baccan, or every parameter for a device without a state; same name replaces. See [Preset library](#preset-library-and-instrument-catalogue) |
 | `plugin_delete_preset` | `track_id`, `slot_index`, `name` | |
 | `track_arm` | `track_id`, `armed` | Record arm (Audio tracks: record the input; Instrument tracks: record played MIDI) |
 | `track_set_input` | `track_id`, `first_input` (1–8), `stereo`, `monitor` | See [RECORDING.md](RECORDING.md) |
 | `transport_record` | `action` (`start`/`stop`), `count_in`, `punch` | Records every armed Audio track (take → WAV + clip) and the notes played on an armed Instrument track (→ MIDI clip) |
 | `transport_set_loop` | `enabled`, `start_beat`, `end_beat` | Loop region (omitted fields kept) |
+| `transport_set_play_scope` | `scope` (`song` / `clip`), `track_id`, `clip_id` | Play everything, or repeat one MIDI clip with its track alone (the Piano Roll's *Song / Clip*). Not saved, ignored by exports; `play_scope` in `baccan://project/summary`; CLI `play-scope` |
 | `marker_add` | `beat`, `name`, `color` | Timeline section marker; markers are listed in `baccan://project/summary` |
 | `marker_update` | `marker_id`, `beat`, `name`, `color` | Move / rename / recolour |
 | `marker_delete` | `marker_id` | |

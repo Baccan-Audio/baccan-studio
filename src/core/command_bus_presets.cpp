@@ -4,6 +4,7 @@
 #include "core/command_bus.hpp"
 
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -13,6 +14,49 @@ namespace detail {
 std::uint32_t append_instrument_track(ProjectModel& project, const std::string& name,
                                       std::string_view instrument_id); // command_bus.cpp
 } // namespace detail
+
+namespace {
+
+/// The slot `slot_index` of a track (-1 = instrument) or of the Master (track 0); null if there is none.
+template <typename Project>
+auto* device_slot(Project& project, std::uint32_t track_id, int slot_index) {
+    using Slot = std::remove_reference_t<decltype(project.master.inserts[0])>;
+    Slot* slot = nullptr;
+    if (track_id == 0) {
+        if (slot_index >= 0 && std::cmp_less(slot_index, MasterModel::kMaxInserts)) {
+            slot = &project.master.inserts[static_cast<std::size_t>(slot_index)];
+        }
+    } else if (auto* track = project.find_track(track_id); track != nullptr) {
+        if (slot_index == -1) {
+            slot = &track->instrument;
+        } else if (slot_index >= 0 && std::cmp_less(slot_index, TrackModel::kMaxInserts)) {
+            slot = &track->inserts[static_cast<std::size_t>(slot_index)];
+        }
+    }
+    return slot;
+}
+
+} // namespace
+
+std::vector<std::pair<std::uint32_t, float>> CommandBus::device_params(std::uint32_t track_id,
+                                                                       int slot_index) const {
+    const auto* slot = device_slot(model_, track_id, slot_index);
+    return slot != nullptr && slot->has_value() ? (*slot)->params
+                                                : std::vector<std::pair<std::uint32_t, float>>{};
+}
+
+bool CommandBus::replace_device_params(std::uint32_t track_id, int slot_index,
+                                       std::vector<std::pair<std::uint32_t, float>> params,
+                                       std::string description) {
+    return execute(std::move(description), [&](ProjectModel& project) {
+        auto* slot = device_slot(project, track_id, slot_index);
+        if (slot == nullptr || !slot->has_value()) {
+            return false;
+        }
+        (*slot)->params = params;
+        return true;
+    });
+}
 
 std::optional<std::uint32_t> CommandBus::install_device(std::uint32_t track_id, int slot_index,
                                                         const std::string& plugin_id,

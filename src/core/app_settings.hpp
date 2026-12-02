@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/video_driver.hpp"
+#include "core/window_state.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -83,11 +84,15 @@ struct AppSettings {
     VideoDriverPreference video_driver = VideoDriverPreference::PreferX11;
     bool vsync = true;
     float ui_scale = 0.0F; ///< 0 = follow the display content scale; otherwise 0.75..2.5
+    /// Interface theme: "graphite" (dark, the default) or "daylight" (light). docs/UI_DESIGN.md
+    std::string theme = "graphite";
     std::string renderer = "auto"; ///< "auto" (Vulkan, falls back to OpenGL), "vulkan", "opengl"
     std::string vulkan_gpu;        ///< Substring of the Vulkan device name; empty = automatic
     /// M15: throttle redraws when idle (30 fps) or in the background (10 fps).
     bool idle_power_saving = true;
     std::map<std::string, PanelState> panels;
+    /// The main window as it was last seen (restored at the next start; written by the application).
+    WindowSettings window;
     AudioSettings audio;
     MidiSettings midi;
     PluginSettings plugins;
@@ -114,6 +119,12 @@ struct AppSettings {
     /// M20: crash-recovery autosave (writes `<config_dir>/autosave/` while the project is modified).
     bool autosave_enabled = true;
     std::uint32_t autosave_interval_s = 120; ///< 15..3600
+
+    /// Editor frame: presets marked with the star, as "<plugin id>/<preset name>" (shown first in the
+    /// preset list, `plugin_list_presets` marks them).
+    std::vector<std::string> favorite_presets;
+    /// Editor frame: how far Randomise moves each parameter, 0.05..1 of its range.
+    float randomize_amount = 0.35F;
 
     bool operator==(const AppSettings&) const = default;
 

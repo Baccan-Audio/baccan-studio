@@ -1,4 +1,6 @@
 #include "ui/panels/drum_pad_view.hpp"
+#include "ui/icons.hpp"
+#include "ui/kit.hpp"
 
 #include "core/sample_processing.hpp"
 #include "ui/theme.hpp"
@@ -15,7 +17,6 @@ namespace baccan::ui::panels {
 namespace {
 
 constexpr float kAuditionVelocity = 0.85F;
-constexpr ImU32 kMissing = IM_COL32(235, 90, 80, 255);
 
 /// `text` cut with an ellipsis so that it is at most `width` pixels wide.
 std::string elide(const std::string& text, float width) {
@@ -193,9 +194,10 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
     constexpr std::uint32_t kColumns = 4;
     const bool beside = avail >= 4.0F * 58.0F * scale + 3.0F * gap + 2.0F * spacing + editor_min;
     const float grid_room = beside ? avail - editor_min - 2.0F * spacing : avail;
-    const float cell_w = std::clamp((grid_room - 3.0F * gap) / 4.0F, 52.0F * scale, 104.0F * scale);
+    const float cell_w = std::clamp((grid_room - 3.0F * gap) / 4.0F, 44.0F * scale, 104.0F * scale);
     const float line = ImGui::GetTextLineHeight();
-    const ImVec2 cell(cell_w, 2.0F * line + 6.0F * scale);
+    // Three lines: the pad's whole name on up to two (it wraps at a space), then its sound.
+    const ImVec2 cell(cell_w, 3.0F * line + 7.0F * scale);
 
     std::optional<std::uint32_t> load_request;
     std::optional<std::uint32_t> clear_request;
@@ -219,13 +221,13 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
             const std::uint8_t key = device.sample_slot_key(pad);
             ImGui::PushID(static_cast<int>(pad));
             if (sample != nullptr) {
-                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(88, 66, 28, 255));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(116, 88, 36, 255));
+                ImGui::PushStyleColor(ImGuiCol_Button, mix(tokens().raised, tokens().accent, 0.22F));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, mix(tokens().raised_hi, tokens().accent, 0.3F));
             } else {
-                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(44, 46, 54, 255));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(62, 66, 76, 255));
+                ImGui::PushStyleColor(ImGuiCol_Button, tokens().raised);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tokens().raised_hi);
             }
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, palette::kAccentDim);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, tokens().accent_lo);
             const ImVec2 at = ImGui::GetCursorScreenPos();
             ImGui::Button("##pad", cell);
             ImGui::PopStyleColor(3);
@@ -261,19 +263,40 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
 
             ImDrawList* draw = ImGui::GetWindowDrawList();
             const float text_w = cell.x - 8.0F * scale;
-            const std::string title = elide(device.sample_slot_name(pad), text_w);
+            // the name on two lines when it is too long for one: split at the last space that fits
+            const std::string full = device.sample_slot_name(pad);
+            std::string title = full;
+            std::string title2;
+            if (ImGui::CalcTextSize(full.c_str()).x > text_w) {
+                std::size_t cut = std::string::npos;
+                for (std::size_t sp = full.find(' '); sp != std::string::npos; sp = full.find(' ', sp + 1)) {
+                    if (ImGui::CalcTextSize(full.substr(0, sp).c_str()).x <= text_w) {
+                        cut = sp;
+                    }
+                }
+                if (cut != std::string::npos) {
+                    title = full.substr(0, cut);
+                    title2 = elide(full.substr(cut + 1), text_w);
+                } else {
+                    title = elide(full, text_w);
+                }
+            }
             const std::string sub = sample == nullptr      ? std::string("synth")
                                     : sample->missing()    ? std::string("missing")
                                                            : elide(sample->name, text_w);
             const ImU32 sub_color = sample == nullptr   ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
-                                    : sample->missing() ? kMissing
-                                                        : palette::kAccent;
+                                    : sample->missing() ? tokens().danger
+                                                        : tokens().accent;
             draw->AddText(ImVec2(at.x + 4.0F * scale, at.y + 2.0F * scale),
                           ImGui::GetColorU32(ImGuiCol_Text), title.c_str());
-            draw->AddText(ImVec2(at.x + 4.0F * scale, at.y + 3.0F * scale + line), sub_color,
+            if (!title2.empty()) {
+                draw->AddText(ImVec2(at.x + 4.0F * scale, at.y + 2.0F * scale + line),
+                              ImGui::GetColorU32(ImGuiCol_Text), title2.c_str());
+            }
+            draw->AddText(ImVec2(at.x + 4.0F * scale, at.y + 4.0F * scale + 2.0F * line), sub_color,
                           sub.c_str());
             if (pad == selected_pad_) {
-                draw->AddRect(at, ImVec2(at.x + cell.x, at.y + cell.y), palette::kAccent,
+                draw->AddRect(at, ImVec2(at.x + cell.x, at.y + cell.y), tokens().accent,
                               ImGui::GetStyle().FrameRounding, 2.0F * scale);
             }
             ImGui::PopID();
@@ -298,7 +321,7 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
     if (sample == nullptr) {
         ImGui::TextDisabled("Synth voice (no sample loaded)");
     } else if (sample->missing()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kMissing);
+        ImGui::PushStyleColor(ImGuiCol_Text, tokens().danger);
         ImGui::TextUnformatted(elide("Missing: " + sample->name, text_w).c_str());
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) {
@@ -312,7 +335,7 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
                           std::max(1.0, static_cast<double>(sample->buffer->sample_rate)),
                       sample->buffer->sample_rate);
         const float name_room = text_w - ImGui::CalcTextSize(length).x;
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s",
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent), "%s",
                            elide(sample->name, name_room).c_str());
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s", sample->audio_path.c_str());
@@ -322,18 +345,18 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
     }
 
     ImGui::BeginDisabled(frozen);
-    if (ImGui::Button("Load...")) {
+    if (kit::icon_button("load", icons::kFolderOpen, "Load a sample into this pad...")) {
         load_request = pad;
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(sample == nullptr);
-    if (ImGui::Button("Clear")) {
+    if (kit::icon_button("clear", icons::kTrash2, "Clear the sample (the synth voice plays again)")) {
         clear_request = pad;
     }
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::Button("Audition");
+    (void)kit::icon_button("audition", icons::kPlay, "Audition: hold to hear the pad");
     audition_button(track_id, key);
     if (frozen) {
         ImGui::SameLine();
@@ -350,7 +373,7 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
             continue;
         }
         if (!first_knob) {
-            ImGui::SameLine(0.0F, 18.0F * scale);
+            kit::same_line_or_wrap(70.0F * scale, 18.0F * scale); // four knobs wrap in a narrow Inspector
         }
         first_knob = false;
         // The pad name is already in the header: "Kick Sample Gain" reads "Gain" here.
@@ -386,7 +409,7 @@ void DrumPadView::draw(std::uint32_t track_id, audio::AudioDevice& device,
     }
 
     if (!error_.empty() && error_track_ == track_id) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kMissing);
+        ImGui::PushStyleColor(ImGuiCol_Text, tokens().danger);
         ImGui::TextUnformatted(error_.c_str());
         ImGui::PopStyleColor();
     }

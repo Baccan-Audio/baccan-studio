@@ -52,6 +52,7 @@ Actions that still had no tool in round 2:
 | Live Meter readings | `analyzer_read` |
 | Snap to zero crossings | `snap_to_zero` on `sampler_set_zone` and `audio_clip_edit` |
 | One controller point | `midi_edit_controller_point` |
+| Named layouts (View → Layouts, 2026-12-02) | `layout_list`, `layout_save`, `layout_load`, `layout_rename`, `layout_delete`, `layout_reset`, `baccan://layouts`; the window: `baccan://window` (read only) |
 
 ## How it is held
 
@@ -67,7 +68,10 @@ Actions that still had no tool in round 2:
 - `audio_analyze`, `export_mix` and `export_stems` answer when the render is done (about 6 s for a
   65 s song). With third-party plugins in the project the render holds the interface thread
   ([ACTIVITY.md](ACTIVITY.md)).
-- `plugin_scan` and extension actions need the application window.
+- `plugin_scan` and extension actions need the application window; so do saving, loading and
+  resetting a layout (a headless session lists, renames and deletes layout files).
+- The main window's size is read (`baccan://window`), not set: resizing it is the window manager's
+  job, and `settings_set` refuses `window`.
 - Third-party plugin editors are opened (`plugin_open_editor`) but not driven; their parameters are. Loading a
   file inside such a plugin needs a person once; the instrument catalogue then captures it (D-028).
 - `resources/list` also lists addresses with an id; tools declare no `outputSchema` or annotations.

@@ -10,6 +10,7 @@
 #include "ai/mcp_audio_edit.hpp"
 #include "ai/mcp_activity.hpp"
 #include "ai/mcp_app.hpp"
+#include "ai/mcp_layouts.hpp"
 #include "ai/mcp_compose.hpp"
 #include "ai/mcp_player.hpp"
 #include "ai/mcp_presets.hpp"
@@ -194,6 +195,8 @@ public:
     void set_project_host(ProjectHost host) { project_host_ = std::move(host); }
     /// What the application offers beside the project: extensions, crash recovery, the plugin scan.
     void set_app_host(AppHost host) { app_host_ = std::move(host); }
+    /// Named layouts and the main window (mcp_layouts.cpp): what the application offers of them.
+    void set_layout_host(LayoutHost host) { layout_host_ = std::move(host); }
 
     [[nodiscard]] bool is_running() const noexcept {
         return running_.load(std::memory_order_acquire);
@@ -274,11 +277,22 @@ private:
     plugins::catalog::Service own_catalog_;
     plugins::catalog::Service* catalog_ = &own_catalog_;
     std::map<std::pair<std::uint32_t, int>, std::size_t> pending_captures_;
+    std::uint64_t captures_generation_ = 0; ///< the project `pending_captures_` speaks of
+    /// What `instrument_load` left for a person to fill, in the project held now: another project
+    /// reuses the track ids, so nothing is kept across them.
+    [[nodiscard]] std::map<std::pair<std::uint32_t, int>, std::size_t>& pending_captures() {
+        if (captures_generation_ != bus_.project_generation()) {
+            captures_generation_ = bus_.project_generation();
+            pending_captures_.clear();
+        }
+        return pending_captures_;
+    }
     SettingsGetter settings_getter_;
     SettingsSetter settings_setter_;
     ProjectSaver project_saver_;
     ProjectHost project_host_;
     AppHost app_host_;
+    LayoutHost layout_host_;
     std::uint64_t saved_revision_ = 0; ///< without a host: the revision last saved or opened
     std::filesystem::path saved_file_;  ///< without a host: the project's file
 

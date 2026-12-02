@@ -5,6 +5,8 @@
 #include "ui/panel.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace baccan::ui {
@@ -25,6 +27,14 @@ public:
 
     void draw_toolbar() override;
     void draw() override;
+
+    /// Once per frame, after the panels were drawn: a note previewed by a panel that was not drawn
+    /// (hidden, closed) is released, so that nothing keeps sounding.
+    void end_frame() noexcept;
+    /// The note a click or drag in the grid is previewing (-1: none).
+    [[nodiscard]] int previewed_pitch() const noexcept { return preview_pitch_; }
+    /// Called with the beat a click on the ruler moved the playhead to.
+    void set_seek_listener(std::function<void(double)> listener) { seek_listener_ = std::move(listener); }
 
     /// Selects a MIDI clip for editing and requests focus on the Piano Roll window.
     void open_clip(std::uint32_t track_id, std::uint32_t clip_id) noexcept;
@@ -56,6 +66,15 @@ private:
     [[nodiscard]] std::string lane_label() const;
 
     void ensure_valid_clip() noexcept;
+    // ---- Song / clip playback, ruler and note preview (piano_roll_playback.cpp) --------------------
+    void draw_play_mode_switch();
+    /// While a clip plays alone, it is the one shown here: follows a change of the shown clip.
+    void follow_shown_clip() noexcept;
+    /// Click or drag on the ruler: moves the playhead (Shift snaps, as on the Timeline).
+    void scrub_ruler(double clip_start_beat, bool over_ruler, float grid_x0, float grid_x1);
+    /// Sounds the note held in the grid and releases it when it is let go.
+    void update_note_preview(const core::ClipModel& clip);
+    void release_note_preview() noexcept;
     [[nodiscard]] double snap_beat(double beat) const noexcept;
 
     // ---- Selection helpers ----------------------------------------------------------------------
@@ -90,6 +109,7 @@ private:
     float scroll_beats_ = 0.0F;
     int top_pitch_ = 84; // C6 at top of visible range by default
     double snap_step_beats_ = 0.25;
+    double last_snap_beats_ = 0.25; ///< the step the snap toggle comes back to
     double default_note_beats_ = 0.5;
 
     DragMode drag_mode_ = DragMode::None;
@@ -110,6 +130,15 @@ private:
     float drag_anchor_pitch_f_ = 0.0F;
 
     int audition_pitch_ = -1;
+
+    std::function<void(double)> seek_listener_;
+    std::pair<std::uint32_t, std::uint32_t> shown_clip_{}; ///< (track, clip) of the last frame
+    bool scrubbing_ = false;
+    double last_scrub_beat_ = -1.0;
+    int preview_pitch_ = -1;
+    std::uint32_t preview_track_ = 0;
+    double preview_until_ = 0.0; ///< a short click still sounds this long (ImGui time)
+    bool drawn_ = false;         ///< `draw` ran to its end in this frame
 };
 
 } // namespace baccan::ui

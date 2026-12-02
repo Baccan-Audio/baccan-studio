@@ -55,6 +55,8 @@ add_library(baccan_core STATIC
     src/core/sample_processing.cpp
     src/core/paths.cpp
     src/core/video_driver.cpp
+    src/core/window_state.cpp
+    src/core/layout_store.cpp
     src/core/project_model.cpp
     src/core/command_bus.cpp
     src/core/command_bus_edit.cpp
@@ -64,6 +66,7 @@ add_library(baccan_core STATIC
     src/core/command_bus_sampler.cpp
     src/core/command_bus_player.cpp
     src/core/command_bus_presets.cpp
+    src/core/command_bus_editor.cpp
     src/core/sampler_zones.cpp
     src/core/wav_smpl.cpp
     src/core/zone_json.cpp
@@ -156,6 +159,7 @@ add_library(baccan_audio STATIC
     src/audio/automation_recorder.cpp
     src/audio/midi_learn.cpp
     src/audio/device_presets.cpp
+    src/audio/device_editing.cpp
     src/audio/alsa_backend.cpp
     src/plugins/vst3_host.cpp
     src/plugins/plugin_scanner.cpp
@@ -167,6 +171,7 @@ add_library(baccan_audio STATIC
     src/ai/mcp_compose.cpp
     src/ai/mcp_listen.cpp
     src/ai/mcp_app.cpp
+    src/ai/mcp_layouts.cpp
     src/ai/mcp_activity.cpp
     src/ai/mcp_drums.cpp
     src/ai/mcp_sampler.cpp
@@ -195,6 +200,10 @@ add_library(baccan_ui STATIC
     src/ui/activity_indicator.cpp
     src/ui/background_work.cpp
     src/ui/theme.cpp
+    src/ui/fonts.cpp
+    src/ui/kit.cpp
+    src/ui/layout_rules.cpp
+    src/ui/panels/routing_controls.cpp
     src/ui/panel_host.cpp
     src/ui/instrument_windows.cpp
     src/ui/widgets.cpp
@@ -207,6 +216,7 @@ add_library(baccan_ui STATIC
     src/ui/panels/device_panel.cpp
     src/ui/panels/drum_pad_view.cpp
     src/ui/panels/piano_roll_view.cpp
+    src/ui/panels/piano_roll_playback.cpp
     src/ui/panels/pitch_editor_view.cpp
     src/ui/panels/pitch_editor_harmony.cpp
     src/ui/panels/audio_editor_view.cpp
@@ -215,9 +225,11 @@ add_library(baccan_ui STATIC
     src/ui/panels/player_view.cpp
     src/ui/panels/plugin_window.cpp
     src/ui/panels/plugin_editors.cpp
+    src/ui/panels/editor_frame.cpp
     src/ui/input_picker.cpp
     src/ui/panels/browser_panel.cpp
     src/ui/settings_window.cpp
+    src/ui/layouts.cpp
     src/ui/renderer_gl.cpp
 )
 if(BACCAN_HAVE_VULKAN)
@@ -227,7 +239,24 @@ else()
 endif()
 target_link_libraries(baccan_ui
     PUBLIC  baccan_core baccan_audio
-    PRIVATE baccan::imgui SDL3::SDL3 OpenGL::GL baccan::warnings)
+    PRIVATE baccan::imgui SDL3::SDL3 OpenGL::GL baccan::warnings baccan_ui_fonts)
+
+# Bundled UI fonts (assets/fonts/README.md), compiled into the binary as byte arrays.
+set(_baccan_font_sources)
+foreach(_entry IN ITEMS "Inter-Regular.ttf=inter_regular" "Inter-SemiBold.ttf=inter_semibold"
+                        "lucide-subset.ttf=lucide_icons")
+    string(REPLACE "=" ";" _pair "${_entry}")
+    list(GET _pair 0 _file)
+    list(GET _pair 1 _symbol)
+    set(_out "${CMAKE_CURRENT_BINARY_DIR}/embedded/${_symbol}.cpp")
+    add_custom_command(OUTPUT "${_out}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/${_file}
+                -DOUTPUT=${_out} -DSYMBOL=${_symbol} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/${_file}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+        COMMENT "Embedding ${_file}" VERBATIM)
+    list(APPEND _baccan_font_sources "${_out}")
+endforeach()
+add_library(baccan_ui_fonts STATIC ${_baccan_font_sources})
 
 # --------------------------------------------------------------------------------------------
 # Executables & example extension: baccan-studio, baccan-plugin-worker, hello_baccan_ext.so
@@ -280,6 +309,9 @@ install(FILES README.md LICENSE CHANGELOG.md
         docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md docs/VOICE_AND_EQ.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
+# The UI fonts are compiled into the binary; their licences ship with the documentation.
+install(FILES assets/fonts/README.md assets/fonts/Inter-LICENSE.txt assets/fonts/Lucide-LICENSE.txt
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}/fonts)
 install(DIRECTORY assets/instrument-definitions DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
 install(PROGRAMS packaging/yabridge/install_yabridge.sh
         DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio/yabridge)

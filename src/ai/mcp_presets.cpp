@@ -291,10 +291,10 @@ std::optional<Applied> apply_preset(const core::PresetLibraryEntry& preset, cons
             }
         }
     }
-    // A new device: format 1 presets of third-party plugins may hold MIDI controller stand-ins, so
-    // only their state is used (see ParamInfo::midi_controller).
+    // A new device: older presets with a plugin state list every parameter, which may not be what the
+    // state holds, so only their state is used (see capture_user_preset).
     std::vector<std::pair<std::uint32_t, float>> params = data.params;
-    if (data.format_version < 2 && !data.state_b64.empty()) {
+    if (!data.state_decides_params() && !data.state_b64.empty()) {
         params.clear();
     }
     const std::string name = track_name.value_or(preset.meta.instrument.empty() ? preset.name : preset.meta.instrument);
@@ -319,7 +319,7 @@ json applied_json(const Applied& a, const core::PresetLibraryEntry& p, PresetsCo
              {"slot_index", a.slot_index},
              {"created_track", a.created_track},
              {"undo", a.new_device ? "one step removes the plugin with its preset"
-                                   : "one step restores the parameters; the plugin's own state is not undone"}};
+                                   : "one step restores the parameters set from Baccan; the plugin's own state is not undone"}};
     const auto* m = slot_model(ctx.bus.model(), a.track_id, a.slot_index);
     if (m != nullptr && m->has_value()) {
         out["instance_id"] = (*m)->instance_id;
@@ -398,7 +398,7 @@ std::vector<std::string> load_steps(const catalog::Definition* def, const catalo
         }
     }
     if (steps.empty()) {
-        steps = {"Open " + plugin_name + "'s window (Device Rack, or plugin_open_editor).",
+        steps = {"Open " + plugin_name + "'s window (Inspector, or plugin_open_editor).",
                  "Load this file in " + plugin_name + ": " + (e.windows_file.empty() ? e.file.string() : e.windows_file),
                  "Then capture it (instrument_capture, or Capture in the Instruments browser)."};
     }
@@ -768,7 +768,7 @@ PresetsToolResult instrument_capture(const json& args, PresetsContext& ctx) {
     if (!parse_preset_info(args, meta, why)) {
         return fail(why);
     }
-    core::UserPresetData data = audio::capture_user_preset(*dev, s.plugin_id, "");
+    core::UserPresetData data = audio::capture_user_preset(*dev, s.plugin_id, "", ctx.bus.device_params(track, -1));
     const auto pending = ctx.pending_captures.find({track, -1});
     const bool unchecked = pending == ctx.pending_captures.end() || pending->second == 0;
     const std::size_t state_bytes = data.state_b64.size() / 4 * 3;
@@ -808,9 +808,10 @@ PresetsToolResult instrument_capture(const json& args, PresetsContext& ctx) {
     const core::PresetLibraryEntry saved = core::read_preset_header(file);
     json warning = nullptr;
     if (unchecked && dev->has_state_stream() && !force) {
-        warning = "Baccan could not tell whether anything was loaded: the plugin was still starting when "
-                  "instrument_load ran and its window was not opened with plugin_open_editor. Check by "
-                  "playing the preset; capture again after loading the file if it is empty.";
+        warning = "Baccan could not tell whether anything was loaded: it has nothing to compare with "
+                  "(instrument_load did not run on this track of this project, or the plugin was still "
+                  "starting then and its window was not opened with plugin_open_editor). Check by playing "
+                  "the preset; capture again after loading the file if it is empty.";
     }
     return {json{{"ok", true},
                  {"warning", warning},

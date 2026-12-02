@@ -77,6 +77,28 @@ public:
         return loop_end_beats_.load(std::memory_order_acquire);
     }
 
+    /// The samples the playing loop covers. Both ends are rounded down, so that a note on the loop's
+    /// first beat sounds at every pass and one on its end does not.
+    struct LoopSamples {
+        bool enabled = false;
+        std::uint64_t start = 0;
+        std::uint64_t end = 0;
+    };
+
+    /// "Play only this clip" (`AudioEngine::set_clip_playback`): while `track_id` is not 0, playback
+    /// repeats [start, end) with that track alone, whatever the project's loop says. Not part of the
+    /// project. Main thread only (one writer); the audio thread takes it with `latch_clip_loop_rt`.
+    void set_clip_loop(std::uint32_t track_id, double start_beats, double end_beats) noexcept;
+    /// Audio thread, once per block, before anything reads the clip loop: it holds for the block.
+    void latch_clip_loop_rt() noexcept;
+    /// The track playing alone in this block (0: none, as while recording). Audio thread.
+    [[nodiscard]] std::uint32_t solo_track_rt() const noexcept {
+        return is_recording() ? 0U : rt_clip_track_;
+    }
+    /// The loop playback follows in this block: the clip's while one plays alone, else the project's.
+    /// Audio thread.
+    [[nodiscard]] LoopSamples playing_loop_rt(const core::TempoMap& map) const noexcept;
+
     void set_metronome_enabled(bool enabled) noexcept {
         metronome_enabled_.store(enabled, std::memory_order_release);
     }
@@ -105,6 +127,10 @@ public:
     [[nodiscard]] std::uint64_t beats_to_samples(double beats) const noexcept {
         return beats_to_samples(beats, ui_map_);
     }
+    /// The sample to start playing from at `beats`: rounded down, so that what starts exactly there
+    /// is played. `beats_to_samples` rounds to the nearest sample and may step past it.
+    [[nodiscard]] std::uint64_t start_sample(double beats, const core::TempoMap& map) const noexcept;
+    [[nodiscard]] std::uint64_t start_sample(double beats) const noexcept { return start_sample(beats, ui_map_); }
     /// Converts a sample count to quarter-note beats.
     [[nodiscard]] double samples_to_beats(std::uint64_t samples, const core::TempoMap& map) const noexcept;
     [[nodiscard]] double samples_to_beats(std::uint64_t samples) const noexcept {
@@ -127,6 +153,15 @@ private:
     std::atomic<bool> loop_enabled_{false};
     std::atomic<double> loop_start_beats_{0.0};
     std::atomic<double> loop_end_beats_{16.0};
+    // The clip loop: written by the main thread under a sequence count (odd while writing) ...
+    std::atomic<std::uint32_t> clip_seq_{0};
+    std::atomic<std::uint32_t> clip_track_{0};
+    std::atomic<double> clip_start_beats_{0.0};
+    std::atomic<double> clip_end_beats_{0.0};
+    // ... and copied once per block by the audio thread, which alone reads these.
+    std::uint32_t rt_clip_track_ = 0;
+    double rt_clip_start_beats_ = 0.0;
+    double rt_clip_end_beats_ = 0.0;
 };
 
 } // namespace baccan::audio

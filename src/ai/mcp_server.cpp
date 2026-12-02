@@ -8,6 +8,7 @@
 #include "ai/mcp_activity.hpp"
 #include "core/frame_profiler.hpp"
 #include "core/job_registry.hpp"
+#include "audio/device_editing.hpp"
 #include "audio/device_presets.hpp"
 #include "core/app_settings.hpp"
 #include "core/param_text.hpp"
@@ -604,6 +605,29 @@ struct DeviceSlotRef {
     std::vector<std::pair<std::uint32_t, float>>  model_params;
 };
 
+/// The project's record of a slot (-1 = instrument; track 0 = Master), null when it is empty.
+const core::DeviceInstanceModel* model_device(const core::ProjectModel& project, std::uint32_t track_id,
+                                              int slot_index) {
+    const std::optional<core::DeviceInstanceModel>* slot = nullptr;
+    if (track_id == 0) {
+        if (slot_index >= 0 && std::cmp_less(slot_index, core::MasterModel::kMaxInserts)) {
+            slot = &project.master.inserts[static_cast<std::size_t>(slot_index)];
+        }
+    } else if (const core::TrackModel* t = project.find_track(track_id); t != nullptr) {
+        if (slot_index == -1) {
+            slot = &t->instrument;
+        } else if (slot_index >= 0 && std::cmp_less(slot_index, core::TrackModel::kMaxInserts)) {
+            slot = &t->inserts[static_cast<std::size_t>(slot_index)];
+        }
+    }
+    return slot != nullptr && slot->has_value() ? &**slot : nullptr;
+}
+
+bool track_frozen(const core::ProjectModel& project, std::uint32_t track_id) {
+    const core::TrackModel* t = track_id != 0 ? project.find_track(track_id) : nullptr;
+    return t != nullptr && t->frozen;
+}
+
 audio::AudioDevice* ensure_slot_device(DeviceSlotRef& slot) {
     if (slot.device != nullptr) {
         return slot.device;
@@ -873,6 +897,7 @@ json build_resource_project_summary(
         {"loop_enabled", project.transport.loop_enabled},
         {"loop_start_beats", project.transport.loop_start_beats},
         {"loop_end_beats", project.transport.loop_end_beats},
+        {"play_scope", build_play_scope(engine)},
         {"length_beats", max_beat},
         {"markers", [&project]() {
              json arr = json::array();
@@ -1004,6 +1029,8 @@ std::optional<json> build_resource_track_detail(
                 {"slot_index", idx},
                 {"instance_id", ins_opt->instance_id},
                 {"plugin_id", ins_opt->plugin_id},
+                {"bypassed", ins_opt->bypassed},
+                {"compare", std::string(1, ins_opt->compare_slot)},
             });
         }
     }
@@ -1636,9 +1663,40 @@ void append_edit_tools(json& tools) {
         "stay before aux tracks). It does not pan. The reply holds the index the track ended at; an "
         "index past the last place is limited to it and listed in `clamped`.",
         {{"track_id", integer}, {"to_index", integer}}, json::array({"track_id", "to_index"})));
+    const json slot_props{{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}};
+    const auto with_slot = [&slot_props](json more) {
+        json all = slot_props;
+        for (auto& [k, v] : more.items()) {
+            all[k] = v;
+        }
+        return all;
+    };
+    tools.push_back(edit_tool("plugin_set_bypass",
+        "Bypasses an effect insert (bypassed: true): its input passes through untouched, it uses no CPU and adds "
+        "no latency, and its settings stay. false turns it back on. One undo step, saved with the project. "
+        "Instruments cannot be bypassed (mute the track instead); a frozen track keeps its effects as they are.",
+        with_slot({{"bypassed", {{"type", "boolean"}, {"description", "true: bypass; false: turn back on"}}}}),
+        json::array({"bypassed"})));
+    tools.push_back(edit_tool("plugin_compare",
+        "A/B compare of a plugin's settings, as the editor's A / B buttons: action switch makes the other setting "
+        "the current one (the first switch makes B a copy of A, so nothing changes until it is edited), copy "
+        "writes the current setting over the other one, status only reports. Switch and copy are one undo step "
+        "each and are saved with the project. The reply says which setting is current.",
+        with_slot({{"action", {{"type", "string"}, {"enum", json::array({"switch", "copy", "status"})},
+                               {"description", "switch, copy or status"}}}}),
+        json::array({"action"})));
+    tools.push_back(edit_tool("plugin_randomize",
+        "Moves every parameter of a plugin a random amount from where it is, as the editor's Randomise button: "
+        "at most `amount` of each range (0.05..1; default: the randomize_amount setting). On / off switches, "
+        "triggers, pad sample settings and MIDI-controller stand-ins are left alone. The same seed gives the same "
+        "result; the reply names the seed used. One undo step.",
+        with_slot({{"amount", {{"type", "number"}, {"description", "0.05..1: how far each parameter may move"}}},
+                   {"seed", {{"type", "integer"}, {"description", "Repeatable randomness (default: from the clock)"}}}}),
+        json::array()));
     tools.push_back(edit_tool("plugin_list_presets",
         "Lists the factory presets and the user presets of the plugin in a slot (track_id + slot_index "
-        "or instance_id).",
+        "or instance_id), with the one the plugin holds now (`current`, null when edited) and the ones starred as "
+        "favourites (`favorite`; the favorite_presets setting, \"<plugin id>/<preset name>\").",
         {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer}}, json::array()));
     tools.push_back(edit_tool("plugin_save_preset",
         "Saves the current settings of a plugin (parameters, plus the plugin state for third-party "
@@ -1657,8 +1715,8 @@ void append_edit_tools(json& tools) {
     tools.push_back(edit_tool("plugin_open_editor",
         "Shows (open: true, default) or hides the editor window of a plugin, selected by track_id + slot_index or "
         "instance_id: the window Baccan draws for first-party devices (Spectrum, Scope, Vectorscope, Meter, "
-        "Equalizer, Voice) or the plugin's own window (CLAP, VST3, Windows plugins through yabridge), as the "
-        "Device Rack's editor button does. `window` in the reply says which. Only changes what is on screen; "
+        "Equalizer, Voice, Bus Compressor) or the plugin's own window (CLAP, VST3, Windows plugins through yabridge), as the "
+        "Inspector's editor button does. `window` in the reply says which. Only changes what is on screen; "
         "needs the application window. A client cannot see or click inside a plugin's own window.",
         {{"track_id", integer}, {"slot_index", integer}, {"instance_id", integer},
          {"open", {{"type", "boolean"}}}},
@@ -2009,7 +2067,7 @@ json build_tools_list() {
             },
             {
                 {"name", "plugin_load_preset"},
-                {"description", "Loads a factory preset (by preset_index or preset_name) on a first-party Baccan plugin instance in a single CommandBus undo step."},
+                {"description", "Loads a factory preset (by preset_index or preset_name) on a first-party Baccan plugin instance in a single CommandBus undo step. step 1 / -1 loads the next / previous entry of the editor's preset list (factory presets, then user presets) after the one in use, as the editor's arrows do."},
                 {"inputSchema", {
                     {"type", "object"},
                     {"properties", {
@@ -2019,6 +2077,7 @@ json build_tools_list() {
                         {"slot_index", {{"type", "integer"}}},
                         {"preset_index", {{"type", "integer"}}},
                         {"preset_name", {{"type", "string"}}},
+                        {"step", {{"type", "integer"}, {"description", "1: next preset, -1: previous (instead of preset_index / preset_name)"}}},
                     }},
                 }},
             },
@@ -2159,6 +2218,7 @@ json build_tools_list() {
     append_compose_tools(result["tools"]);
     append_listen_tools(result["tools"]);
     append_app_tools(result["tools"]);
+    append_layout_tools(result["tools"]);
     append_activity_tools(result["tools"]); // mcp_activity.cpp
     append_audio_edit_tools(result["tools"]);
     return result;
@@ -2434,6 +2494,16 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                     {"mimeType", "application/json"},
                 },
                 {
+                    {"uri", "baccan://layouts"},
+                    {"name", "Named layouts of the panels (layout_list, layout_load, ...) and unreadable layout files"},
+                    {"mimeType", "application/json"},
+                },
+                {
+                    {"uri", "baccan://window"},
+                    {"name", "The main window: size, maximised / full screen, and the state saved for the next start"},
+                    {"mimeType", "application/json"},
+                },
+                {
                     {"uri", "baccan://history"},
                     {"name", "Undo and redo history: what each step does, the next one first"},
                     {"mimeType", "application/json"},
@@ -2496,20 +2566,20 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                            {"learning", midi_learn_ != nullptr && midi_learn_->is_learning()}};
         } else if (uri == "baccan://master/loudness") {
             engine_.pump_master_analysis();
-            const auto& m = engine_.master_analysis().loudness();
+            const audio::MasterAnalysis::Results m = engine_.master_analysis().results();
             const auto num = [](double v) -> json { return std::isinf(v) ? json(nullptr) : json(v); };
             json bands = json::array();
-            const auto& sp = engine_.master_analysis().spectrum_db();
+            const auto& sp = m.spectrum_db;
             for (std::size_t i = 0; i < sp.size(); ++i) {
                 bands.push_back({{"hz", audio::MasterAnalysis::band_frequency(i)}, {"db", sp[i]}});
             }
             payload = json{
-                {"momentary_lufs", num(m.momentary())},
-                {"short_term_lufs", num(m.short_term())},
-                {"integrated_lufs", num(m.integrated())},
-                {"loudness_range_lu", m.loudness_range()},
-                {"true_peak_dbtp", num(m.true_peak_db())},
-                {"sample_peak_dbfs", num(m.sample_peak_db())},
+                {"momentary_lufs", num(m.momentary)},
+                {"short_term_lufs", num(m.short_term)},
+                {"integrated_lufs", num(m.integrated)},
+                {"loudness_range_lu", m.loudness_range},
+                {"true_peak_dbtp", num(m.true_peak_db)},
+                {"sample_peak_dbfs", num(m.sample_peak_db)},
                 {"spectrum", std::move(bands)},
             };
         } else if (uri == "baccan://mixer/analysis") {
@@ -2525,6 +2595,10 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             payload = build_resource_activity();
         } else if (uri == "baccan://autosaves") {
             payload = build_resource_autosaves(app_host_);
+        } else if (uri == "baccan://layouts") {
+            payload = build_resource_layouts(layout_host_);
+        } else if (uri == "baccan://window") {
+            payload = build_resource_window(layout_host_);
         } else if (uri == "baccan://extensions") {
             payload = build_resource_extensions(app_host_);
         } else if (uri == "baccan://history") {
@@ -2629,6 +2703,11 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
 
+        if (is_layout_tool(tool_name)) { // named layouts of the panels (mcp_layouts.cpp)
+            const LayoutReply reply = call_layout_tool(tool_name, args, layout_host_, over_http);
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
         if (is_activity_tool(tool_name)) { // background jobs (mcp_activity.cpp)
             const ActivityReply reply = call_activity_tool(tool_name, args);
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
@@ -2712,7 +2791,7 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
         if (is_presets_tool(tool_name)) { // the preset library and the instrument catalogue (mcp_presets.cpp)
-            PresetsContext pc{bus_, engine_, *catalog_, native_editor_opener_, pending_captures_};
+            PresetsContext pc{bus_, engine_, *catalog_, native_editor_opener_, pending_captures()};
             const PresetsToolResult reply = call_presets_tool(tool_name, args, pc);
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
@@ -2730,7 +2809,7 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             }
             if (args.contains("position_beats") && args["position_beats"].is_number()) {
                 const double pos_beats = std::max(0.0, args["position_beats"].get<double>());
-                const auto samples = engine_.transport().beats_to_samples(pos_beats);
+                const auto samples = engine_.transport().start_sample(pos_beats);
                 engine_.transport().set_sample_position(samples);
                 engine_.submit_command(audio::EngineCommand::make_seek_samples(samples));
             }
@@ -3020,6 +3099,14 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             } else {
                 return make_jsonrpc_result(id, make_tool_response(
                     {{"error", "Provide `patch` or `path` + `value`"}}, true)).dump();
+            }
+            if (patch.is_object() && patch.contains("window")) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", false},
+                     {"error", "window is the main window's size and state as the application last saw it: it "
+                               "writes it itself and restores it at the next start (read it in baccan://window). "
+                               "Layouts are saved and loaded with the layout_* tools"}},
+                    true)).dump();
             }
             json clamped = json::array();
             if (settings_getter_) {
@@ -4113,8 +4200,26 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                     user.push_back({{"name", info.name}, {"preset_id", header.id},
                                     {"info", core::preset_meta_to_json(header.meta)}});
                 }
+                const core::AppSettings prefs =
+                    settings_getter_ ? core::settings_from_json(settings_getter_()) : core::AppSettings{};
+                const auto starred = [&](json& list) {
+                    for (json& entry : list) {
+                        const std::string key = slot_opt->plugin_id + "/" + entry.value("name", std::string{});
+                        entry["favorite"] = std::ranges::find(prefs.favorite_presets, key) != prefs.favorite_presets.end();
+                    }
+                };
+                starred(factory);
+                starred(user);
+                json current = nullptr;
+                if (const audio::AudioDevice* dev = ensure_slot_device(*slot_opt); dev != nullptr) {
+                    const auto choices = audio::preset_choices(*dev, slot_opt->plugin_id);
+                    if (const int at = audio::current_preset(*dev, slot_opt->plugin_id, choices); at >= 0) {
+                        current = choices[static_cast<std::size_t>(at)].name;
+                    }
+                }
                 return make_jsonrpc_result(id, make_tool_response({
-                    {"ok", true}, {"plugin_id", slot_opt->plugin_id}, {"factory", factory}, {"user", user}})).dump();
+                    {"ok", true}, {"plugin_id", slot_opt->plugin_id}, {"factory", factory}, {"user", user},
+                    {"current", current}})).dump();
             }
             if (tool_name == "plugin_save_preset") {
                 std::string err;
@@ -4131,7 +4236,9 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                 audio::AudioDevice* dev = err.empty() ? ensure_slot_device(*slot_opt) : nullptr;
                 std::filesystem::path file;
                 if (dev != nullptr) {
-                    core::UserPresetData data = audio::capture_user_preset(*dev, slot_opt->plugin_id, name);
+                    core::UserPresetData data = audio::capture_user_preset(
+                        *dev, slot_opt->plugin_id, name,
+                        bus_.device_params(slot_opt->track_id, slot_opt->slot_index));
                     if (meta.plugin_name.empty()) {
                         if (const auto d = plugins::PluginScanner::global().find_descriptor(slot_opt->plugin_id)) {
                             meta.plugin_name = d->name;
@@ -4161,7 +4268,7 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             const bool open = args.value("open", true);
             std::string error;
             // A first-party device draws its editor in Baccan; a CLAP / VST3 plugin (Windows ones through
-            // yabridge included) opens its own window, as the Device Rack's editor button does.
+            // yabridge included) opens its own window, as the Inspector's editor button does.
             const bool native = dev != nullptr && !dev->has_imgui_editor() && dev->has_gui();
             const PluginEditorOpener& opener = native ? native_editor_opener_ : plugin_editor_opener_;
             if (!slot_opt.has_value()) {
@@ -4180,8 +4287,9 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             }
             // instrument_load left this slot for a person to fill, but the plugin was still loading: what
             // it holds when its window first opens is the state to compare a capture with.
-            if (const auto pending = pending_captures_.find({slot_opt->track_id, slot_opt->slot_index});
-                open && pending != pending_captures_.end() && pending->second == 0 && dev != nullptr &&
+            auto& captures = pending_captures();
+            if (const auto pending = captures.find({slot_opt->track_id, slot_opt->slot_index});
+                open && pending != captures.end() && pending->second == 0 && dev != nullptr &&
                 dev->has_state_stream()) {
                 pending->second = audio::save_device_state(*dev).size();
             }
@@ -4210,11 +4318,151 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                 {"ok", ok}, {"track_id", slot_opt->track_id}, {"slot_index", slot_opt->slot_index},
                 {"key_track_id", key}}, !ok)).dump();
         }
+        if (tool_name == "plugin_set_bypass" || tool_name == "plugin_compare" || tool_name == "plugin_randomize") {
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"error", why}}, true)).dump();
+            };
+            auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
+            if (!slot_opt.has_value()) {
+                return refuse("Plugin instance or track slot not found: give instance_id, or track_id and slot_index "
+                              "(-1 = instrument, 0..3 = effect inserts)");
+            }
+            const core::DeviceInstanceModel* model = model_device(bus_.model(), slot_opt->track_id, slot_opt->slot_index);
+            const bool frozen = track_frozen(bus_.model(), slot_opt->track_id);
+            json reply{{"track_id", slot_opt->track_id}, {"slot_index", slot_opt->slot_index},
+                       {"instance_id", slot_opt->instance_id}, {"plugin_id", slot_opt->plugin_id}};
+            if (tool_name == "plugin_set_bypass") {
+                if (!args.contains("bypassed") || !args["bypassed"].is_boolean()) {
+                    return refuse("bypassed is required: true to bypass the effect, false to turn it back on");
+                }
+                if (slot_opt->slot_index < 0) {
+                    return refuse("an instrument cannot be bypassed (it has no input to pass through): mute its track "
+                                  "with mixer_set_strip instead");
+                }
+                const bool want = args["bypassed"].get<bool>();
+                reply["bypassed"] = want;
+                if (model != nullptr && model->bypassed == want) {
+                    reply["ok"] = true;
+                    reply["changed"] = false;
+                    reply["note"] = want ? "the effect was already bypassed" : "the effect was already on";
+                    return make_jsonrpc_result(id, make_tool_response(reply)).dump();
+                }
+                if (frozen) {
+                    return refuse("the track is frozen: its effects stay as they are until it is unfrozen");
+                }
+                if (!bus_.set_device_bypass(slot_opt->track_id, slot_opt->slot_index, want)) {
+                    return refuse("the slot refused the change");
+                }
+                reply["ok"] = true;
+                reply["changed"] = true;
+                return make_jsonrpc_result(id, make_tool_response(reply)).dump();
+            }
+            audio::AudioDevice* dev = ensure_slot_device(*slot_opt);
+            if (dev == nullptr) {
+                return refuse(engine_.graph().is_slot_loading(slot_opt->track_id, slot_opt->slot_index)
+                                  ? "The plugin is still loading; ask again in a moment"
+                                  : "The plugin in that slot cannot be created (is it installed?)");
+            }
+            if (tool_name == "plugin_compare") {
+                const std::string action = args.value("action", std::string{});
+                if (action != "switch" && action != "copy" && action != "status") {
+                    return refuse("action is switch (make the other setting current), copy (current over the other) "
+                                  "or status");
+                }
+                if (action != "status" && frozen) {
+                    return refuse("the track is frozen: its devices keep their settings until it is unfrozen");
+                }
+                if (action == "switch" && !audio::compare_switch(*dev, slot_opt->track_id, slot_opt->slot_index, bus_,
+                                                                 engine_)) {
+                    return refuse("the slot refused the switch");
+                }
+                if (action == "copy" && !audio::compare_copy(*dev, slot_opt->track_id, slot_opt->slot_index, bus_)) {
+                    return refuse("nothing to copy: the other setting already equals this one");
+                }
+                const core::DeviceInstanceModel* now = model_device(bus_.model(), slot_opt->track_id, slot_opt->slot_index);
+                reply["ok"] = true;
+                reply["current"] = std::string(1, now != nullptr ? now->compare_slot : 'A');
+                reply["other_stored"] = now != nullptr && !now->compare_params.empty();
+                return make_jsonrpc_result(id, make_tool_response(reply)).dump();
+            }
+            // plugin_randomize
+            const core::AppSettings prefs =
+                settings_getter_ ? core::settings_from_json(settings_getter_()) : core::AppSettings{};
+            float amount = prefs.randomize_amount;
+            if (args.contains("amount")) {
+                if (!args["amount"].is_number()) {
+                    return refuse("amount is a number from 0.05 to 1");
+                }
+                amount = args["amount"].get<float>();
+                if (!(amount >= 0.05F && amount <= 1.0F)) {
+                    return refuse("amount is a number from 0.05 to 1 (how far each parameter may move)");
+                }
+            }
+            std::uint32_t seed = 0;
+            if (args.contains("seed")) {
+                if (!args["seed"].is_number_unsigned()) {
+                    return refuse("seed is a whole number of 0 or more");
+                }
+                seed = static_cast<std::uint32_t>(args["seed"].get<std::uint64_t>());
+            } else {
+                seed = static_cast<std::uint32_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count() & 0xFFFFFFFFU);
+            }
+            if (frozen) {
+                return refuse("the track is frozen: its devices keep their settings until it is unfrozen");
+            }
+            const auto values = audio::random_params(*dev, amount, seed);
+            if (values.empty()) {
+                return refuse("this plugin has no parameter randomise may change");
+            }
+            if (!audio::randomize_device(*dev, slot_opt->track_id, slot_opt->slot_index, amount, seed, bus_, engine_)) {
+                return refuse("the slot refused the change");
+            }
+            reply["ok"] = true;
+            reply["seed"] = seed;
+            reply["amount"] = amount;
+            reply["parameters_changed"] = values.size();
+            return make_jsonrpc_result(id, make_tool_response(reply)).dump();
+        }
+
         if (tool_name == "plugin_load_preset") {
             auto slot_opt = resolve_device_slot(bus_.model(), engine_.graph(), args);
             if (!slot_opt.has_value()) {
                 return make_jsonrpc_result(
                     id, make_tool_response({{"error", "Plugin instance or track slot not found"}}, true)).dump();
+            }
+            if (args.contains("step")) {
+                const auto refuse = [&](const std::string& why) {
+                    return make_jsonrpc_result(id, make_tool_response({{"error", why}}, true)).dump();
+                };
+                if (!args["step"].is_number_integer() || args["step"].get<int>() == 0) {
+                    return refuse("step is 1 (next preset) or -1 (previous)");
+                }
+                if (track_frozen(bus_.model(), slot_opt->track_id)) {
+                    return refuse("the track is frozen: its devices keep their settings until it is unfrozen");
+                }
+                audio::AudioDevice* dev = ensure_slot_device(*slot_opt);
+                if (dev == nullptr) {
+                    return refuse("The plugin in that slot is not running yet; ask again in a moment");
+                }
+                const auto choices = audio::preset_choices(*dev, slot_opt->plugin_id);
+                const int was = audio::current_preset(*dev, slot_opt->plugin_id, choices);
+                const int next = audio::stepped_preset(was, args["step"].get<int>() > 0 ? 1 : -1, choices.size());
+                if (next < 0) {
+                    return refuse("this plugin has no factory or user presets to step through");
+                }
+                const audio::PresetChoice& choice = choices[static_cast<std::size_t>(next)];
+                std::string why;
+                if (!audio::load_preset_choice(*dev, slot_opt->track_id, slot_opt->slot_index, slot_opt->plugin_id,
+                                               choice, bus_, engine_, &why)) {
+                    return refuse(why);
+                }
+                return make_jsonrpc_result(id, make_tool_response({
+                    {"ok", true}, {"instance_id", slot_opt->instance_id}, {"track_id", slot_opt->track_id},
+                    {"slot_index", slot_opt->slot_index}, {"plugin_id", slot_opt->plugin_id},
+                    {"preset_name", choice.name}, {"user_preset", choice.user}, {"list_index", next},
+                    {"list_size", choices.size()},
+                    {"previous", was >= 0 ? json(choices[static_cast<std::size_t>(was)].name) : json(nullptr)}})).dump();
             }
             // M22: a user preset with that name wins over (and works without) factory presets.
             if (args.contains("preset_name") && args["preset_name"].is_string()) {

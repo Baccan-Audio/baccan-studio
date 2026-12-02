@@ -1,6 +1,6 @@
 # Baccan Voice and Baccan Equalizer
 
-Two first-party effects of `plugins/baccan-fx`, each with its own editor (Device Rack → *Open
+Two first-party effects of `plugins/baccan-fx`, each with its own editor (Inspector → *Open
 editor*). Both are built into the application and are also in `baccan-fx.clap` (without the editors,
 which the host draws, see D-018). Every change made in an editor is undoable; one drag is one undo
 step. All parameters and presets are reachable from MCP and `tools/baccan_ctl.py`.

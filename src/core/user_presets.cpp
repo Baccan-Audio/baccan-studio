@@ -279,7 +279,7 @@ fs::path save_user_preset(const UserPresetData& preset, std::string* error_out) 
     // Keys are written in alphabetical order, so `state_b64` comes last and a listing can stop before it.
     json doc{
         {"format", "baccan-preset"},
-        {"format_version", 2},
+        {"format_version", UserPresetData::kFormatVersion},
         {"plugin_id", preset.plugin_id},
         {"name", preset.name},
         {"params", std::move(params)},

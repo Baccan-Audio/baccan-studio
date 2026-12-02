@@ -371,3 +371,51 @@ TEST_CASE("M16: clip read parameters (time-stretch vs varispeed) and persistence
     CHECK(lc->playback_rate == Catch::Approx(1.5));
     CHECK(lc->preserve_pitch);
 }
+
+TEST_CASE("CommandBus: a coalesced drag keeps exact undo / redo states while it shares the model",
+          "[core][command_bus]") {
+    CommandBus bus(make_first_playable_demo_project());
+    const std::uint32_t track = bus.model().tracks.front().track_id;
+    const float start = bus.model().tracks.front().strip.gain_db;
+    const float start_pan = bus.model().tracks.front().strip.pan;
+
+    // A drag (coalesced) right after a plain edit, then undo / redo chains.
+    REQUIRE(bus.set_strip_pan(track, 0.5F, false));
+    const float pan_gain = bus.model().tracks.front().strip.gain_db;
+    REQUIRE(bus.set_strip_gain_db(track, -4.0F, true));
+    REQUIRE(bus.coalescing());
+    REQUIRE(bus.set_strip_gain_db(track, -5.0F, true));
+    REQUIRE(bus.set_strip_gain_db(track, -6.0F, true));
+    CHECK(bus.undo_count() == 2);
+
+    const auto gain = [&] { return bus.model().tracks.front().strip.gain_db; };
+    const auto pan = [&] { return bus.model().tracks.front().strip.pan; };
+    REQUIRE(bus.undo());
+    CHECK(gain() == pan_gain);
+    CHECK(pan() == 0.5F);
+    REQUIRE(bus.redo());
+    CHECK(gain() == -6.0F);
+    REQUIRE(bus.undo());
+    REQUIRE(bus.undo());
+    CHECK(gain() == start);
+    CHECK(pan() == start_pan);
+    REQUIRE(bus.redo());
+    REQUIRE(bus.redo());
+    CHECK(gain() == -6.0F);
+    CHECK(pan() == 0.5F);
+
+    // A new step after a drag still leaves the drag's end state in the history.
+    REQUIRE(bus.set_strip_gain_db(track, -7.0F, true));
+    REQUIRE(bus.set_strip_gain_db(track, -8.0F, true));
+    bus.break_coalescing();
+    CHECK_FALSE(bus.coalescing());
+    REQUIRE(bus.set_strip_mute(track, true));
+    REQUIRE(bus.undo());
+    CHECK(gain() == -8.0F);
+    CHECK_FALSE(bus.model().tracks.front().strip.mute);
+    REQUIRE(bus.undo());
+    CHECK(gain() == -6.0F);
+    REQUIRE(bus.redo());
+    REQUIRE(bus.redo());
+    CHECK(bus.model().tracks.front().strip.mute);
+}

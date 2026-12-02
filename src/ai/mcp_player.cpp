@@ -193,7 +193,7 @@ void append_player_tools(json& tools) {
         });
     };
     tool("player_library",
-         "Lists the instruments of the sound folders (sound packs and SFZ programs) the preset player can load, their "
+         "Lists the instruments of the sound folders (sound packs and SFZ programs) the preset player (shown as Baciccia) can load, their "
          "categories with how many each holds, and the packs that were refused with the reason. category: only that "
          "category (e.g. Piano). query: words to match in the name, file name, category or library. folder: look in "
          "this folder instead. Broken and redundant programs the sound catalogue leaves out are counted in hidden.",
@@ -201,7 +201,7 @@ void append_player_tools(json& tools) {
               {"offset", integer}},
          json::array());
     tool("player_load",
-         "Loads an instrument into the preset player as one undo step: path (a pack folder with instrument_id, or an "
+         "Loads an instrument into the preset player (shown as Baciccia) as one undo step: path (a pack folder with instrument_id, or an "
          ".sfz file) or name (from player_library). Without track_id a new player track is created. Returns the "
          "sound's authors, source, licence, the authors' requests and what could not be reproduced.",
          json{{"path", text_type},
@@ -219,7 +219,7 @@ void append_player_tools(json& tools) {
          "player's factory presets use plugin_load_preset.",
          json{{"track_id", track}, {"name", text_type}}, json::array({"track_id", "name"}));
     tool("player_open_editor",
-         "Shows the player window of a track (needs the app window). view: sound, map, about, or a category "
+         "Shows the player window (Baciccia) of a track (needs the app window). view: sound, map, about, or a category "
          "(e.g. Piano) for the browser to list.",
          json{{"track_id", track}, {"view", text_type}}, json::array({"track_id"}));
 }
@@ -325,7 +325,7 @@ PlayerToolResult call_player_tool(const std::string& name, const json& arguments
     const auto id = static_cast<std::uint32_t>(*track);
     const core::TrackModel* t = ctx.bus.model().find_track(id);
     if (t == nullptr || !t->instrument.has_value() || !core::is_player(*t->instrument)) {
-        return fail("track_id must name a track with the preset player (baccan.player)");
+        return fail("track_id must name a track with the preset player (Baciccia, baccan.player)");
     }
     if (name == "player_load_preset") {
         const auto wanted = text(args, "name", bad);

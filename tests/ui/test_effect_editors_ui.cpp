@@ -6,6 +6,9 @@
 #include "baccan_fx/analyzer_ui.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_session.hpp"
+#include "audio/channel_strip.hpp"
+#include "baccan_fx/fx_suite_dsp.hpp"
+#include "ui/panels/editor_frame.hpp"
 #include "ui/panels/plugin_editors.hpp"
 
 #include <catch2/catch_approx.hpp>
@@ -422,7 +425,15 @@ TEST_CASE("Through the host a whole drag is one undo step, and undo restores it"
     ui.body = [&editors] { editors.draw(); };
     ui.frames(4);
     const std::string title = "###editor_" + std::to_string(track) + "_1";
-    ImGuiWindow* window = ImGui::FindWindowByName(title.c_str());
+    ImGuiWindow* frame_window = ImGui::FindWindowByName(title.c_str());
+    REQUIRE(frame_window != nullptr);
+    // Under the editor frame's header (presets, A/B, bypass), the editor is the window's body.
+    ImGuiWindow* window = nullptr;
+    for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+        if (w->ParentWindow == frame_window && std::strstr(w->Name, "##editor_body") != nullptr) {
+            window = w;
+        }
+    }
     REQUIRE(window != nullptr);
     const ImRect plot = ui.rect_of(ImHashStr("##eq_plot", 0, window->ID), window->Rect());
     REQUIRE(plot.GetWidth() > 600.0F);
@@ -450,4 +461,102 @@ TEST_CASE("Through the host a whole drag is one undo step, and undo restores it"
     REQUIRE(bus.load_device(track, 0, ""));
     ui.frames(2);
     CHECK_FALSE(editors.is_open(track, 0));
+}
+
+TEST_CASE("Bus Compressor editor: fits from a narrow Inspector to a wide window, threshold drags on the curve",
+          "[compressor][ui]") {
+    using Comp = fx::BaccanCompressor;
+    // windows (the cards fill the height) in three, two and one column
+    for (const ImVec2 size : {ImVec2(1100.0F, 620.0F), ImVec2(700.0F, 640.0F), ImVec2(420.0F, 900.0F)}) {
+        const auto dev = audio::create_builtin_device("baccan.compressor");
+        REQUIRE(dev != nullptr);
+        dev->activate(kRate, 512);
+        INFO(size.x << "x" << size.y);
+        Editor editor(*dev, size);
+        for (int i = 0; i < 6; ++i) {
+            feed(*dev, 4096);
+            editor.ui.frame();
+        }
+        CHECK(editor.overflow_x <= 0.5F);
+        const ImRect curve = editor.plot("##transfer");
+        REQUIRE(curve.GetWidth() > 100.0F);
+        CHECK(curve.Max.x <= size.x);
+        CHECK(curve.Max.y <= size.y);
+        const ImVec2 history = editor.ui.locate(ImHashStr("##history", 0, editor.window_id), editor.area());
+        CHECK(history.x > 0.0F);
+
+        // The knee sits at the threshold (no makeup: output = input there); drag it 12 dB to the right.
+        const float thr = Comp::threshold_db_for(dev->get_param_normalized(Comp::ThresholdDb));
+        const float side = curve.GetWidth();
+        const auto px = [&](float db) { return curve.Min.x + (db + 60.0F) / 66.0F * side; };
+        const auto py = [&](float db) { return curve.Max.y - (db + 60.0F) / 66.0F * side; };
+        editor.changes.clear();
+        editor.ui.drag(ImVec2(px(thr), py(thr)), ImVec2(px(thr + 12.0F), py(thr)), 10);
+        REQUIRE_FALSE(editor.changes.empty());
+        CHECK(editor.changes.back().id == Comp::ThresholdDb);
+        CHECK(Comp::threshold_db_for(editor.changes.back().value) == Approx(thr + 12.0F).margin(1.0F));
+        // A press away from the handles changes nothing.
+        editor.changes.clear();
+        editor.ui.drag(ImVec2(px(-50.0F), py(-10.0F)), ImVec2(px(-40.0F), py(-10.0F)), 5);
+        CHECK(editor.changes.empty());
+    }
+}
+
+TEST_CASE("Editor frame: bypass and A/B stay in view and act through the CommandBus", "[frame][ui]") {
+    audio::AudioEngine engine;
+    core::CommandBus bus{core::make_empty_project()};
+    bus.set_change_listener([&engine](const core::ProjectModel& p) { engine.sync_from_project(p); });
+    engine.sync_from_project(bus.model());
+    const std::uint32_t track = bus.model().tracks.front().track_id;
+    REQUIRE(bus.load_device(track, 0, "baccan.compressor"));
+    ui::panels::EditorFrame frame(engine, bus);
+    for (const float width : {260.0F, 420.0F, 900.0F}) {
+        INFO("width " << width);
+        Ui ui;
+        ImGuiID bypass = 0;
+        ImGuiID letter_b = 0;
+        ImRect window_rect;
+        float overflow = 0.0F;
+        ui.body = [&] {
+            ImGui::SetNextWindowPos(ImVec2(0.0F, 0.0F));
+            ImGui::SetNextWindowSize(ImVec2(width, 200.0F));
+            ImGui::Begin("inspector", nullptr, ImGuiWindowFlags_NoScrollbar);
+            audio::AudioDevice* dev = engine.graph().find_strip(track)->insert(0);
+            (void)frame.draw_header(track, 0, *dev, ui::panels::EditorFrame::Place::Inspector, false, true);
+            ImGui::PushID("editor_frame");
+            ImGui::PushID(static_cast<int>(track));
+            ImGui::PushID(0);
+            ImGui::PushID("bypass");
+            bypass = ImGui::GetID("##icon");
+            ImGui::PopID();
+            ImGui::PushID("B");
+            letter_b = ImGui::GetID("##pill");
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
+            window_rect = ImGui::GetCurrentWindow()->Rect();
+            overflow = ImGui::GetCurrentWindow()->DC.CursorMaxPos.x - ImGui::GetCurrentWindow()->InnerRect.Max.x;
+            ImGui::End();
+        };
+        ui.frames(3);
+        CHECK(overflow <= 0.5F);
+        const bool was = bus.model().find_track(track)->inserts[0]->bypassed;
+        const ImVec2 at = ui.locate(bypass, window_rect);
+        REQUIRE(at.x > 0.0F);
+        CHECK(at.x < width);
+        ui.click(at);
+        CHECK(bus.model().find_track(track)->inserts[0]->bypassed == !was);
+        CHECK(engine.graph().find_strip(track)->is_insert_bypassed(0) == !was);
+        const ImVec2 b = ui.locate(letter_b, window_rect);
+        REQUIRE(b.x > 0.0F);
+        const char before = bus.model().find_track(track)->inserts[0]->compare_slot;
+        ui.click(b);
+        if (before == 'A') {
+            CHECK(bus.model().find_track(track)->inserts[0]->compare_slot == 'B');
+        } else {
+            CHECK(bus.model().find_track(track)->inserts[0]->compare_slot == 'B'); // B again: no switch
+        }
+    }
+    REQUIRE(bus.undo()); // the last bypass click
 }

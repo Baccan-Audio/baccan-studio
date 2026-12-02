@@ -71,7 +71,7 @@ indicator is shown first and the work runs right after that frame is on screen:
 
 Not moved, and not announced first (the window waits without saying so):
 
-- loading a third-party plugin from the Device Rack or the Browser (a CLAP is created on the spot);
+- loading a third-party plugin from the Inspector or the Browser (a CLAP is created on the spot);
 - installing a VST3 / Wine plugin once its loader thread has created it (its state is restored on
   the UI thread; the job shown ended on the loader thread);
 - importing an audio file into a clip (about 50 ms for a 65 s WAV, more for compressed files);

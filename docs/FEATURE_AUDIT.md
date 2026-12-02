@@ -14,7 +14,7 @@ where to look. Use this file to decide the next milestones; update it when a gap
 | Swing, groove, humanize | ❌ | not started |
 | Scale highlight / scale snap, ghost notes, chord tools | ❌ | not found |
 | **CC, pitch-bend and aftertouch lanes** in clips | ◐ | M25 stage 4 + M26: CC, pitch-bend and channel-pressure lanes (`ClipModel::controllers`, Piano Roll lane menu, SMF round trip); polyphonic pressure ❌ |
-| **MIDI recording** into a clip (live performance) | ✅ | M22: arm an Instrument track, **Rec**; RT capture at audio-block resolution |
+| **MIDI recording** into a clip (live performance) | ✅ | M22: arm an Instrument track, **Record**; RT capture at audio-block resolution |
 | MIDI file import / export (`.mid`) | ◐ | M25 stage 2: `core/midi_file.*`, File menu, MCP `midi_import` / `midi_export`; notes, tempo, signatures (controllers and bend in stage 4) |
 | MIDI input from hardware | ◐ | M22: notes, pitch bend, mod wheel, sustain; M26: channel pressure (built-in synth, CLAP via MIDI events, VST3 via `IMidiMapping`); no polyphonic pressure / program change |
 | MIDI routing | ◐ | all hardware MIDI goes to one "active" track (`active_midi_track_id`); no per-track input / channel |
@@ -65,7 +65,7 @@ where to look. Use this file to decide the next milestones; update it when a gap
 | Feature | State | Evidence / notes |
 |---------|-------|------------------|
 | Built-in instruments: Multi-Wave Synth (unison, filter, LFO, glide), 16-pad Drum Machine and Sampler | ✅ | `plugins/baccan-synth`, `plugins/baccan-drums` |
-| Built-in effects: Chorus, 3-band EQ and Drive, Compressor / Limiter, Delay, Reverb | ✅ | `plugins/baccan-fx`, `builtin.*` |
+| Built-in effects: Chorus, 3-band EQ and Drive, Compressor (with a soft limiter stage, not a brickwall), Delay, Reverb | ✅ | `plugins/baccan-fx`, `builtin.*` |
 | Preset player: sound packs and SFZ instruments (subset) | ✅ (unreleased) | [PLAYER.md](PLAYER.md) |
 | Melodic and multisample sampler (Baccan Sampler: record, slice, zones) | ✅ (unreleased) | [SAMPLER.md](SAMPLER.md) |
 | Filter / phaser / flanger / distortion effects | ❌ | |

@@ -281,6 +281,11 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
                 }
             }
             strip.set_sidechain(slot, key);
+            const bool bypassed = inserts[slot].has_value() && inserts[slot]->bypassed;
+            strip.set_insert_bypassed(slot, bypassed);
+            if (AudioDevice* dev = strip.insert(slot); dev != nullptr) {
+                dev->set_bypassed(bypassed);
+            }
         }
     };
     for (const core::TrackModel& tm : project.tracks) {
@@ -1347,16 +1352,21 @@ void AudioGraph::schedule_segment_rt(const core::TempoMap& map, std::uint64_t st
     const double base_bpm = map.base_bpm();
 
     for (const TrackSchedule& sched : active_plan_->schedules) {
-        if (sched.strip == nullptr) {
+        // While a clip plays alone, nothing else of the timeline sounds. What is played or monitored
+        // live on other tracks still does.
+        if (sched.strip == nullptr || (focus_track_rt_ != 0U && sched.track_id != focus_track_rt_)) {
             continue;
         }
 
         // 1. Schedule MIDI note events falling in [beat_start, beat_end)
+        // Both ends of the window sit a hair early: an event on the first sample's beat is not lost
+        // to the last bits of the conversion, and consecutive windows still do not overlap.
+        constexpr double kBeatHair = 1e-9;
         for (const ScheduledMidiEvent& ev : sched.midi_events) {
-            if (ev.beat < beat_start) {
+            if (ev.beat < beat_start - kBeatHair) {
                 continue;
             }
-            if (ev.beat >= beat_end) {
+            if (ev.beat >= beat_end - kBeatHair) {
                 break;
             }
             const auto rel_frame = static_cast<std::uint32_t>(
@@ -1518,6 +1528,10 @@ void AudioGraph::schedule_timeline_rt(const Transport& transport, std::uint32_t 
     if (active_plan_ == nullptr || nframes == 0) {
         return;
     }
+    if (release_pending_rt_) { // the track playing alone changed: nothing is left hanging
+        release_pending_rt_ = false;
+        emit_all_notes_off_rt(0);
+    }
     const bool playing = transport.is_playing();
     if (!playing) {
         if (was_playing_rt_) {
@@ -1552,10 +1566,10 @@ void AudioGraph::schedule_timeline_rt(const Transport& transport, std::uint32_t 
         }
     }
 
-    if (transport.loop_enabled()) {
-        const std::uint64_t loop_start = transport.beats_to_samples(transport.loop_start_beats(), map);
-        const std::uint64_t loop_end = transport.beats_to_samples(transport.loop_end_beats(), map);
-        if (loop_end > loop_start && s0 < loop_end && (s0 + nframes) >= loop_end) {
+    if (const Transport::LoopSamples loop = transport.playing_loop_rt(map); loop.enabled) {
+        const std::uint64_t loop_start = loop.start;
+        const std::uint64_t loop_end = loop.end;
+        if (s0 < loop_end && (s0 + nframes) >= loop_end) {
             const auto seg1 = static_cast<std::uint32_t>(loop_end - s0);
             const std::uint32_t seg2 = nframes - seg1;
             if (seg1 > 0) {
@@ -1629,6 +1643,18 @@ void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, d
         }
         plan.audible_scratch[i] =
             (!muted && (!any_solo || solo_above || plan.solo_below_scratch[i] != 0U)) ? 1U : 0U;
+    }
+    // The track of a clip playing alone is heard, with the Groups above it, whatever its mute and
+    // solo say (they are left as they are).
+    for (std::size_t i = 0; focus_track_rt_ != 0U && i < n_routed; ++i) {
+        if (plan.routed[i].strip->track_id() != focus_track_rt_) {
+            continue;
+        }
+        int up = static_cast<int>(i);
+        for (std::size_t guard = 0; up >= 0 && guard <= n_routed; ++guard) {
+            plan.audible_scratch[static_cast<std::size_t>(up)] = 1U;
+            up = plan.routed[static_cast<std::size_t>(up)].parent;
+        }
     }
 
     for (ChannelStrip* grp : plan.groups) {
@@ -1777,6 +1803,7 @@ void AudioGraph::retire_device(std::unique_ptr<AudioDevice> dev) {
         // (the UI closes the now-orphaned editor window on its next frame).
         dev->detach_gui();
         listed_params_.erase(dev.get());
+        origin_params_.erase(dev.get());
         GarbageItem item;
         item.ptr = static_cast<void*>(dev.release());
         item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
@@ -1814,16 +1841,36 @@ void AudioGraph::apply_model_to_device(AudioDevice* dev, const core::DeviceInsta
             (void)dev->load_state_from_buffer(decoded.data(), decoded.size());
         }
     }
+    std::vector<std::uint32_t>& listed = listed_params_[dev];
+    const bool builtin = std::string_view(dev->format_name()) == "builtin";
+    // A third-party plugin's parameter that the project starts to set: remember the value the plugin
+    // had (its own state decided it), so that undoing that change can put it back (Randomise,
+    // a preset, A/B on a CLAP / VST3 plugin).
+    std::map<std::uint32_t, float>& origin = origin_params_[dev];
+    if (!builtin) {
+        for (const auto& [pid, val] : model.params) {
+            if (std::ranges::find(listed, pid) == listed.end() && !origin.contains(pid)) {
+                origin[pid] = dev->get_param_normalized(pid);
+            }
+        }
+    }
     for (const auto& [pid, val] : model.params) {
         dev->set_param_normalized(pid, val);
     }
     // A parameter the model listed last time and no longer does (undo of its first change, the same
-    // plugin loaded again) goes back to its default. Only for built-in devices, whose parameters
-    // are their whole state; others never listed (e.g. driven by automation only) are left alone.
-    std::vector<std::uint32_t>& listed = listed_params_[dev];
-    if (!newly_created && std::string_view(dev->format_name()) == "builtin") {
+    // plugin loaded again) goes back: a built-in device's to its default (its parameters are its
+    // whole state), a plugin's to the value it had before the project set it. Others never listed
+    // (e.g. driven by automation only) are left alone.
+    if (!newly_created) {
         for (const std::uint32_t id : listed) {
             if (std::ranges::any_of(model.params, [id](const auto& p) { return p.first == id; })) {
+                continue;
+            }
+            if (!builtin) {
+                if (const auto it = origin.find(id); it != origin.end()) {
+                    dev->set_param_normalized(id, it->second);
+                    origin.erase(it);
+                }
                 continue;
             }
             for (std::uint32_t i = 0; i < dev->param_count(); ++i) {

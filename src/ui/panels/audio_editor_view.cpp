@@ -3,6 +3,7 @@
 #include "core/audio_edit.hpp"
 #include "core/pitch_edit.hpp"
 #include "tune/edit.hpp"
+#include "ui/kit.hpp"
 #include "ui/theme.hpp"
 #include "ui/widgets.hpp"
 
@@ -19,21 +20,22 @@ constexpr double kMaxPixelsPerSample = 32.0;
 constexpr float kEdgeGrabPixels = 5.0F;
 constexpr double kZeroSearchSeconds = 0.01;
 
-constexpr ImU32 kCanvasBg = IM_COL32(14, 15, 18, 255);
-constexpr ImU32 kLaneBg = IM_COL32(22, 24, 28, 255);
-constexpr ImU32 kWave = IM_COL32(224, 160, 48, 235);
-constexpr ImU32 kWaveSelected = IM_COL32(255, 214, 128, 255);
-constexpr ImU32 kWaveOver = IM_COL32(235, 80, 70, 255);
-constexpr ImU32 kSelectionBg = IM_COL32(90, 130, 190, 80);
-constexpr ImU32 kSelectionEdge = IM_COL32(150, 190, 245, 220);
-constexpr ImU32 kCursor = IM_COL32(220, 228, 240, 200);
-constexpr ImU32 kPlayhead = IM_COL32(110, 220, 140, 255);
-constexpr ImU32 kLine = IM_COL32(255, 255, 255, 26);
-constexpr ImU32 kFullScaleLine = IM_COL32(235, 80, 70, 60);
-constexpr ImU32 kText = IM_COL32(170, 175, 185, 255);
-const ImVec4 kError{0.95F, 0.45F, 0.4F, 1.0F};
-const ImVec4 kNotice{0.95F, 0.75F, 0.35F, 1.0F};
-const ImVec4 kGood{0.55F, 0.85F, 0.6F, 1.0F};
+// Colours, read from the theme at draw time.
+ImU32 kCanvasBg() { return tokens().canvas; }
+ImU32 kLaneBg() { return tokens().window; }
+ImU32 kWave() { return with_alpha(tokens().waveform, 235.0F / 255.0F); }
+ImU32 kWaveSelected() { return tokens().accent_hi; }
+ImU32 kWaveOver() { return tokens().danger; }
+ImU32 kSelectionBg() { return tokens().selection; }
+ImU32 kSelectionEdge() { return with_alpha(tokens().accent, 220.0F / 255.0F); }
+ImU32 kCursor() { return ink(200); }
+ImU32 kPlayhead() { return tokens().playhead; }
+ImU32 kLine() { return ink(26); }
+ImU32 kFullScaleLine() { return with_alpha(tokens().danger, 60.0F / 255.0F); }
+ImU32 kText() { return tokens().text_dim; }
+ImVec4 kError() { return ImGui::ColorConvertU32ToFloat4(tokens().danger); }
+ImVec4 kNotice() { return ImGui::ColorConvertU32ToFloat4(tokens().warning); }
+ImVec4 kGood() { return ImGui::ColorConvertU32ToFloat4(tokens().success); }
 
 float ui_scale() {
     return ImGui::GetStyle().FontScaleDpi;
@@ -96,7 +98,7 @@ ImU32 rgba_to_col(std::uint32_t rgba) {
 struct AudioEditorView::Context {
     core::ClipModel clip;
     std::string track_name;
-    ImU32 track_color = palette::kSourceTrack;
+    ImU32 track_color = tokens().track_source;
     bool frozen = false;
     bool ready = false; ///< the waveform shown is the clip's current audio
     std::uint64_t revision = 0; ///< of the project when this was read
@@ -487,14 +489,17 @@ void AudioEditorView::draw_toolbar() {
         ImGui::TextDisabled("Sampler zone %u  /", *zone_id_ + 1);
         ImGui::SameLine();
     }
-    ImGui::TextUnformatted(ctx.clip.name.c_str());
+    kit::text_fit(ctx.clip.name);
     if (shown_.peaks != nullptr) {
         const double seconds =
             static_cast<double>(shown_.region.length()) / std::max(1U, shown_.region.sample_rate);
-        ImGui::SameLine(0.0F, 16.0F * scale);
-        ImGui::TextDisabled("%u Hz  %s  %s  (%zu samples)", shown_.region.sample_rate,
-                            shown_.peaks->dual_mono() ? "mono" : "stereo", time_text(seconds).c_str(),
-                            shown_.region.length());
+        char info[96];
+        std::snprintf(info, sizeof info, "%u Hz  %s  %s  (%zu samples)", shown_.region.sample_rate,
+                      shown_.peaks->dual_mono() ? "mono" : "stereo", time_text(seconds).c_str(),
+                      shown_.region.length());
+        // On the same row when it fits, else below; shortened rather than cut off.
+        kit::same_line_or_wrap(std::min(ImGui::CalcTextSize(info).x, ImGui::GetFontSize() * 8.0F), 16.0F * scale);
+        kit::text_fit(info, 0.0F, tokens().text_dim);
     }
 }
 
@@ -516,7 +521,7 @@ void AudioEditorView::draw() {
     compact_ = room.x < 880.0F * ui_scale() || room.y < 520.0F * ui_scale();
     draw_controls(ctx);
     draw_banner(ctx);
-    const float status = ImGui::GetFrameHeightWithSpacing() * 3.0F + ImGui::GetStyle().ItemSpacing.y;
+    const float status = ImGui::GetFrameHeightWithSpacing() * 3.0F + ImGui::GetStyle().ItemSpacing.y * 2.0F;
     const ImVec2 available = ImGui::GetContentRegionAvail();
     draw_canvas(ctx, {std::max(80.0F, available.x), std::max(120.0F * ui_scale(), available.y - status)});
     draw_status(ctx);
@@ -798,7 +803,7 @@ void AudioEditorView::draw_banner(const Context& ctx) {
         ImGui::PopStyleColor();
     };
     if (ctx.frozen) {
-        note(kNotice, compact_ ? "Frozen track: read only."
+        note(kNotice(), compact_ ? "Frozen track: read only."
                                : "The track is frozen: you can look, listen, measure, copy and save. Unfreeze it "
                                  "to edit.");
     }
@@ -806,7 +811,7 @@ void AudioEditorView::draw_banner(const Context& ctx) {
         op_button(ctx, core::AudioEditOp::BakePitch, "Print pitch edits",
                   "Render the Pitch Editor's changes into a new file for this clip (undoable)");
         ImGui::SameLine();
-        note(kNotice, compact_ ? "Pitch edits: print them to cut or reverse."
+        note(kNotice(), compact_ ? "Pitch edits: print them to cut or reverse."
                                : "Pitch edits: gain, fades and the like keep them (you hear them; the wave is the "
                                  "original). Cut, delete, paste and reverse need them printed first.");
     }
@@ -868,12 +873,12 @@ void AudioEditorView::draw_ruler(ImDrawList* dl, ImVec4 r) const {
     const int decimals = step >= 1.0 ? 0 : step >= 0.01 ? 2 : step >= 0.001 ? 3 : 5;
     const double from = view_first_ / sr;
     const double to = from + static_cast<double>(r.z - r.x) * seconds_per_pixel;
-    dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z, r.w), kLaneBg);
+    dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z, r.w), kLaneBg());
     for (auto k = static_cast<long long>(std::ceil(from / step)); static_cast<double>(k) * step <= to; ++k) {
         const double t = static_cast<double>(k) * step;
         const float x = x_of_frame(t * sr);
-        dl->AddLine(ImVec2(x, r.y), ImVec2(x, r.w), kLine);
-        dl->AddText(ImVec2(x + 3.0F * scale, r.y + 1.0F), kText, time_text(t, decimals).c_str());
+        dl->AddLine(ImVec2(x, r.y), ImVec2(x, r.w), kLine());
+        dl->AddText(ImVec2(x + 3.0F * scale, r.y + 1.0F), kText(), time_text(t, decimals).c_str());
     }
 }
 
@@ -899,22 +904,22 @@ void AudioEditorView::draw_waveform(const Context& ctx, ImDrawList* dl) {
         const float half = height * 0.47F * amplitude_;
         const auto y_of = [&](float v) { return middle - v * half; };
         dl->PushClipRect(ImVec2(wave_rect_.x, top), ImVec2(wave_rect_.z, bottom), true);
-        dl->AddRectFilled(ImVec2(wave_rect_.x, top), ImVec2(wave_rect_.z, bottom), kLaneBg);
+        dl->AddRectFilled(ImVec2(wave_rect_.x, top), ImVec2(wave_rect_.z, bottom), kLaneBg());
         if (!selection_.empty()) {
             dl->AddRectFilled(ImVec2(selected_x0, top), ImVec2(std::max(selected_x1, selected_x0 + 1.0F), bottom),
-                              kSelectionBg);
+                              kSelectionBg());
         }
-        dl->AddLine(ImVec2(wave_rect_.x, middle), ImVec2(wave_rect_.z, middle), kLine);
+        dl->AddLine(ImVec2(wave_rect_.x, middle), ImVec2(wave_rect_.z, middle), kLine());
         for (const float full : {1.0F, -1.0F}) { // 0 dBFS
-            dl->AddLine(ImVec2(wave_rect_.x, y_of(full)), ImVec2(wave_rect_.z, y_of(full)), kFullScaleLine);
+            dl->AddLine(ImVec2(wave_rect_.x, y_of(full)), ImVec2(wave_rect_.z, y_of(full)), kFullScaleLine());
         }
         const auto colour = [&](double frame, float lo, float hi) {
             if (lo < -1.0F || hi > 1.0F) {
-                return kWaveOver;
+                return kWaveOver();
             }
             return frame >= static_cast<double>(selection_.begin) && frame < static_cast<double>(selection_.end)
-                       ? kWaveSelected
-                       : kWave;
+                       ? kWaveSelected()
+                       : kWave();
         };
         if (view_spp_ >= 1.0) { // one column of minimum..maximum per pixel
             float previous_lo = 0.0F;
@@ -961,9 +966,9 @@ void AudioEditorView::draw_waveform(const Context& ctx, ImDrawList* dl) {
         // The end of the audio.
         const float end_x = x_of_frame(static_cast<double>(length));
         if (end_x < wave_rect_.z) {
-            dl->AddRectFilled(ImVec2(end_x, top), ImVec2(wave_rect_.z, bottom), kCanvasBg);
+            dl->AddRectFilled(ImVec2(end_x, top), ImVec2(wave_rect_.z, bottom), kCanvasBg());
         }
-        dl->AddText(ImVec2(wave_rect_.x + 4.0F * scale, top + 2.0F * scale), kText,
+        dl->AddText(ImVec2(wave_rect_.x + 4.0F * scale, top + 2.0F * scale), kText(),
                     lanes == 1 ? "Mono" : lane == 0 ? "L" : "R");
         dl->PopClipRect();
     }
@@ -975,10 +980,10 @@ void AudioEditorView::draw_waveform(const Context& ctx, ImDrawList* dl) {
         }
     };
     if (selection_.empty()) {
-        upright(selected_x0, kCursor, 1.0F);
+        upright(selected_x0, kCursor(), 1.0F);
     } else {
-        upright(selected_x0, kSelectionEdge, 1.0F);
-        upright(selected_x1, kSelectionEdge, 1.0F);
+        upright(selected_x0, kSelectionEdge(), 1.0F);
+        upright(selected_x1, kSelectionEdge(), 1.0F);
     }
     if (playing() && ctx.ready) {
         if (const auto position = engine_.audition_position(play_serial_)) {
@@ -991,7 +996,7 @@ void AudioEditorView::draw_waveform(const Context& ctx, ImDrawList* dl) {
                 view_first_ = frame - 0.05 * visible; // follow
                 clamp_view();
             }
-            upright(x_of_frame(frame), kPlayhead, 1.5F * scale);
+            upright(x_of_frame(frame), kPlayhead(), 1.5F * scale);
         }
     }
 }
@@ -1002,7 +1007,7 @@ void AudioEditorView::draw_overview(const Context& ctx, ImDrawList* dl) {
     const float width = r.z - r.x;
     const std::size_t first = shown_.region.first;
     const auto length = static_cast<double>(shown_.region.length());
-    dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z, r.w), kLaneBg);
+    dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z, r.w), kLaneBg());
     if (length <= 0.0 || width <= 1.0F) {
         return;
     }
@@ -1020,16 +1025,16 @@ void AudioEditorView::draw_overview(const Context& ctx, ImDrawList* dl) {
         const float top = std::max(r.y, middle - std::max(left.second, right.second) * half);
         const float bottom = std::min(r.w, middle - std::min(left.first, right.first) * half);
         dl->AddRectFilled(ImVec2(r.x + px, top), ImVec2(r.x + px + 1.0F, std::max(bottom, top + 1.0F)),
-                          IM_COL32(150, 115, 55, 255));
+                          mix(tokens().waveform, tokens().canvas, 0.35F));
     }
     const auto x_of = [&](double frame) { return r.x + static_cast<float>(frame / length) * width; };
     if (!selection_.empty()) {
         dl->AddRectFilled(ImVec2(x_of(static_cast<double>(selection_.begin)), r.y),
-                          ImVec2(x_of(static_cast<double>(selection_.end)), r.w), kSelectionBg);
+                          ImVec2(x_of(static_cast<double>(selection_.end)), r.w), kSelectionBg());
     }
     const double visible = static_cast<double>(wave_rect_.z - wave_rect_.x) * view_spp_;
     dl->AddRect(ImVec2(x_of(view_first_), r.y), ImVec2(x_of(std::min(length, view_first_ + visible)), r.w),
-                kSelectionEdge, 2.0F);
+                kSelectionEdge(), 2.0F);
 }
 
 void AudioEditorView::draw_canvas(const Context& ctx, ImVec2 size) {
@@ -1044,12 +1049,12 @@ void AudioEditorView::draw_canvas(const Context& ctx, ImVec2 size) {
     ImGui::InvisibleButton("##audio_canvas", size,
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), kCanvasBg);
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), kCanvasBg());
     if (shown_.peaks == nullptr || shown_.region.length() == 0) {
         const std::string text = !ctx.error.empty() ? ctx.error
                                  : ctx.ready        ? std::string("The clip plays no audio")
                                                     : std::string("Loading the audio...");
-        dl->AddText(ImVec2(origin.x + 12.0F * scale, wave_rect_.y + 12.0F * scale), kText, text.c_str());
+        dl->AddText(ImVec2(origin.x + 12.0F * scale, wave_rect_.y + 12.0F * scale), kText(), text.c_str());
         return;
     }
     // A button drawn above may have changed the project since `ctx` was read.
@@ -1249,7 +1254,7 @@ void AudioEditorView::draw_status(const Context& ctx) {
         const bool long_enough = static_cast<double>(stats_->frames) >= 0.5 * sr;
         if (long_enough && stats_->dc_offset > 0.001) {
             ImGui::SameLine();
-            ImGui::TextColored(kNotice, "  DC offset %.1f %%", stats_->dc_offset * 100.0);
+            ImGui::TextColored(kNotice(), "  DC offset %.1f %%", stats_->dc_offset * 100.0);
         }
     } else {
         ImGui::AlignTextToFramePadding();
@@ -1293,7 +1298,7 @@ void AudioEditorView::draw_status(const Context& ctx) {
     if (!message_.empty()) {
         ImGui::SameLine(0.0F, 16.0F * scale);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(message_is_error_ ? kError : service_.busy() ? kNotice : kGood, "%s", message_.c_str());
+        ImGui::TextColored(message_is_error_ ? kError() : service_.busy() ? kNotice() : kGood(), "%s", message_.c_str());
         ImGui::SetItemTooltip("%s", message_.c_str());
     }
 }

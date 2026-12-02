@@ -6,8 +6,10 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <numbers>
+#include <thread>
 #include <vector>
 
 using namespace baccan;
@@ -85,4 +87,50 @@ TEST_CASE("AudioEngine feeds the Master output into the analysis", "[audio][m24]
     CHECK(std::isfinite(engine.master_analysis().loudness().momentary()));
     CHECK(engine.master_analysis().loudness().sample_peak_db() > -40.0);
     CHECK(engine.master_analysis().loudness().sample_peak_db() < 6.0);
+}
+
+TEST_CASE("MasterAnalysis: the worker analyses off the caller's thread and publishes results",
+          "[audio][m24][loudness]") {
+    audio::MasterAnalysis a(48000.0);
+    a.start_worker();
+    REQUIRE(a.worker_running());
+    std::vector<float> s(48000);
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        s[i] = static_cast<float>(0.5 * std::sin(2.0 * std::numbers::pi * 1000.0 * static_cast<double>(i) / 48000.0));
+    }
+    a.push_rt(s.data(), s.data(), static_cast<std::uint32_t>(s.size()));
+    a.pump(); // a no-op while the worker runs
+    audio::MasterAnalysis::Results r;
+    for (int tries = 0; tries < 200; ++tries) { // the worker pumps ~30 times a second
+        r = a.results();
+        if (r.sample_peak_db > -7.0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(r.sample_peak_db == Approx(-6.02).margin(0.1));
+    CHECK(std::isfinite(r.momentary));
+    std::size_t best = 0;
+    for (std::size_t b = 1; b < r.spectrum_db.size(); ++b) {
+        best = r.spectrum_db[b] > r.spectrum_db[best] ? b : best;
+    }
+    CHECK(audio::MasterAnalysis::band_frequency(best) == Approx(1000.0).epsilon(0.08));
+
+    a.reset_loudness(); // applied by the worker
+    for (int tries = 0; tries < 200 && !std::isinf(a.results().integrated); ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(std::isinf(a.results().integrated));
+    a.stop_worker();
+    CHECK_FALSE(a.worker_running());
+}
+
+TEST_CASE("MasterAnalysis: silence keeps the spectrum at the floor", "[audio][m24][loudness]") {
+    audio::MasterAnalysis a(48000.0);
+    std::vector<float> zero(8192, 0.0F);
+    a.push_rt(zero.data(), zero.data(), static_cast<std::uint32_t>(zero.size()));
+    a.pump();
+    for (const float db : a.results().spectrum_db) {
+        CHECK(db == -120.0F);
+    }
 }

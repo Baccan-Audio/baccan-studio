@@ -53,6 +53,10 @@ public:
         return ids;
     }
     [[nodiscard]] std::uint32_t selected_clip_id() const noexcept { return selected_clip_id_; }
+    /// Counts clicks that selected a track header or a clip (the Inspector follows each one, also
+    /// a click on what was already selected); `clicked_track_id()` is the track of the last.
+    [[nodiscard]] std::uint64_t selection_clicks() const noexcept { return selection_clicks_; }
+    [[nodiscard]] std::uint32_t clicked_track_id() const noexcept { return clicked_track_id_; }
 
     // ---- Loop region & markers (M14), also used by global shortcuts / transport bar ----------
     void toggle_loop();
@@ -63,6 +67,8 @@ public:
     void add_marker_at_playhead();
     void jump_to_marker(int direction); ///< -1 previous, +1 next (relative to the playhead)
     void seek_to_beat(double beat);
+    /// Scrolls so that `beat` is in view at the next draw (a playhead moved from elsewhere).
+    void reveal_beat(double beat) noexcept { reveal_beat_ = beat; }
 
     /// Baccan Tune: clips whose pitch edits are still being rendered show it in their title.
     void set_tune_renderer(const audio::TuneRenderService* renderer) noexcept { tune_renderer_ = renderer; }
@@ -86,6 +92,14 @@ public:
     }
     /// Short messages about what a menu action did (the app's status line).
     void set_notifier(std::function<void(const std::string&)> notify) { notify_ = std::move(notify); }
+    /// What the empty-song card offers besides adding tracks and clips (File menu actions).
+    struct EmptySongActions {
+        std::function<void()> open_project;
+        std::function<void()> open_demo;
+    };
+    void set_empty_song_actions(EmptySongActions actions) { empty_actions_ = std::move(actions); }
+    /// True when no track has a clip (the Timeline then shows how to start).
+    [[nodiscard]] bool song_is_empty() const;
     /// D-022: shows which followed clips are still being stretched to the tempo.
     void set_stretch_service(const audio::TempoStretchService* service) noexcept { stretch_service_ = service; }
     /// Clip menu "Save as sample" (audio clips): the owner writes it to the sample library.
@@ -101,6 +115,14 @@ private:
     std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> send_to_sampler_;
     std::function<void(std::uint32_t, std::uint32_t)> open_audio_editor_;
     std::function<void(const std::string&)> notify_;
+    EmptySongActions empty_actions_;
+    std::uint64_t selection_clicks_ = 0;
+    std::uint32_t clicked_track_id_ = 0;
+    void note_click(std::uint32_t track_id) noexcept {
+        ++selection_clicks_;
+        clicked_track_id_ = track_id;
+    }
+    void draw_empty_state(ImVec2 area_min, ImVec2 area_max);
     /// Whether a buffer's channels are identical, remembered per buffer (see `is_mono`).
     std::unordered_map<const core::AudioClipBuffer*, std::pair<std::weak_ptr<const core::AudioClipBuffer>, bool>>
         mono_cache_;
@@ -187,6 +209,7 @@ private:
     float pixels_per_beat_ = 36.0F;
     float scroll_beats_ = 0.0F;
     double snap_step_beats_ = 1.0;
+    double last_snap_beats_ = 1.0; ///< the step the snap toggle comes back to
 
     ClipDragMode drag_mode_ = ClipDragMode::None;
     std::uint32_t drag_track_id_ = 0;
@@ -210,6 +233,7 @@ private:
     float drag_auto_y0_ = 0.0F;
     float drag_auto_y1_ = 0.0F;
 
+    std::optional<double> reveal_beat_;
     // Playhead scrubbing (ruler / empty lane / playhead line drag)
     bool scrubbing_playhead_ = false;
     double last_scrub_beat_ = -1.0;

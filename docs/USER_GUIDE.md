@@ -18,31 +18,63 @@ linked documents.
 ## Quick start
 
 1. Start Baccan Studio. On the first start the welcome song ("Scrapyard Orbit") loads; press **Space** to hear it.
-2. **File → New** (`Ctrl+N`), then **+ MIDI Clip** and double-click the clip to draw notes in the
-   Piano Roll (or play them on the computer keyboard).
-3. Change the sound in the **Device Rack**, balance it in the **Mixer**.
+2. **File → New** (`Ctrl+N`): the empty song shows **New MIDI clip** in the middle of the Timeline.
+   Click it to draw notes in the Piano Roll (or play them on the computer keyboard).
+3. Change the sound in the **Inspector** (right), balance it in the **Mixer**.
 4. `Ctrl+S` saves everything into one `.baccan` file; **File → Export Audio…** (`Ctrl+E`) renders
    WAV, FLAC, MP3 and more.
 
 ## 1. First start
 
 Baccan Studio plays through **PipeWire (JACK API)** or **JACK**, and falls back to **direct ALSA**
-when neither answers. The status line under the transport bar shows the backend, sample rate and
-buffer; **Edit → Settings… → Audio** lets you pick the backend, buffer size and sample rate.
+when neither answers. The two chips at the right end of the Transport show the audio state (a green
+dot for PipeWire / JACK, amber for the internal clock; sample rate in kHz and block size) and the
+DSP load; hover either for the backend, XRuns and the interface frame rate. XRuns (audio dropouts)
+light the load chip in red. **Edit → Settings… → Audio** lets you pick the backend, buffer size and
+sample rate.
 
 On the first start, and again after an update that changes the minor version, the welcome song
 ("Scrapyard Orbit") is loaded: press **Space** or **Play** to hear it. **File → Demo Songs** reopens it
 and the other bundled demos at any time. Everything you see can be docked, rearranged and detached; **View → Reset layout** restores the
-default arrangement.
+default arrangement, which follows the size of the window when you reset it: wide windows have the
+Browser on the left and the Inspector on the right; narrower ones put the Browser beside the
+Inspector; small ones keep the Timeline on top and show Mixer, Loudness, Inspector and Browser as
+tabs under it.
+
+The window opens at the size and place it had when you closed it (maximised if it was), with the
+panels as you left them. On Wayland the desktop decides where the window goes; the size is kept.
+
+**Layouts.** Arrangements you like can be kept under a name: **View → Layouts → Save current layout
+as...** (for example *Mixing*, *Editing*, *Laptop*). Click a name in **View → Layouts** to arrange the
+panels that way again; the window keeps its size and the panels keep their proportions.
+**Manage layouts...** loads, renames, deletes, or updates one with the current arrangement (it asks
+first). Up to 50 layouts, names up to 64 characters (no `/` or `\`). **Reset to the default layout**
+in the same menu (or **View → Reset layout**) gives the arrangement for the window's size; your saved
+layouts stay.
 
 | Panel | Use |
 |-------|-----|
-| **Transport** | Play, Stop, Rec, Count-in, Punch, BPM, Click, Loop, Undo/Redo |
-| **Browser** | Samples, Plugins and Presets; double-click a sample to audition it |
-| **Timeline** | Tracks and clips; add tracks with **+ Inst**, **+ Audio**, **+ Aux**; loop region and markers |
-| **Piano Roll** | Edit the notes of a MIDI clip (double-click the clip) |
+| **Transport** | Undo/Redo · Stop, Play, Record · position, tempo (drag or double-click to type) and metre · Loop, Metronome, Count-in, Punch, Automation recording · audio state and load |
+| **Browser** | Search, then a filter chip: Samples, Plugins, Presets, My presets, Instruments; double-click a sample to audition it |
+| **Timeline** | Tracks and clips; add tracks with the **+** menu (Instrument, Audio, Aux, Group); loop region and markers |
+| **Piano Roll** | Edit the notes of a MIDI clip (double-click the clip); a tab beside the Timeline |
 | **Mixer** | One strip per track (1:1 with the Timeline), Aux returns with sends, and the Master |
-| **Device Rack** | The instrument and four effect slots of the selected track |
+| **Inspector** | The selected track: its instrument, effects, routing and selected clip, then the chosen device's plugin, presets and knobs (the former Inspector) |
+
+**Panels.** Each panel is a tab. Move the pointer over a panel and two buttons appear at its top
+right: **pop out** (*Open in its own window*, or *Dock back*) and **⋯**, the panel menu (*Hide panel*).
+A tab's close button shows while you hover the tab; **View** lists every panel to show or hide it
+again. Dragging a tab moves the panel or floats it.
+
+**Transport.** Every button has a tooltip. Count-in (timer), punch (arrow to a line) and automation
+recording (curve: off, red for *Write*, amber for *Touch*) are icons beside Loop and Metronome. When
+the window is narrow the Transport stays on one row and folds its least used parts into the **⋮**
+menu (count-in, punch, automation, then loop and metronome, then the status), and leaves Undo / Redo
+to the Edit menu and `Ctrl+Z` / `Ctrl+Y`.
+
+**Track headers** show the name, the instrument (or input, or effect) and a small level meter. The
+**R** (record arm), **A** (automation lanes), **M** and **S** buttons appear when you hover the
+header, and stay visible while they are on; a dot on **A** means the track has automation folded away.
 
 Video driver: Baccan uses X11/XWayland by default, also on Wayland sessions, because plugin
 editors need X11. Native Wayland is optional (Settings → Interface); see
@@ -87,7 +119,7 @@ a moment when a job ends, with the reason if it failed.
 Some work has to hold the window because third-party plugins (CLAP, VST3, Windows plugins) need it:
 reading their state when saving, creating them when a project opens, rendering a project that uses
 them. For these the indicator gets a brass outline and says "The window waits for it", and it
-appears *before* the work starts. Not yet for a plugin chosen in the Device Rack or the Browser:
+appears *before* the work starts. Not yet for a plugin chosen in the Inspector or the Browser:
 the window still waits for it without saying so ([ACTIVITY.md](ACTIVITY.md) lists what is left). While a project opens a small window says so and edits wait.
 Quitting while a project is being written waits for it to finish. Details: [ACTIVITY.md](ACTIVITY.md).
 
@@ -95,29 +127,79 @@ Quitting while a project is being written waits for it to finish. Details: [ACTI
 
 ### 3.1 Tracks and notes
 
-1. **Add a track:** *+ Inst* creates an Instrument track with the built-in **Baccan Multi-Wave
-   Synth**; *+ Audio* an Audio track; *+ Aux* an Aux/return track for shared effects; *+ Group* a
-   bus that sums other tracks.
-2. **Write notes:** *+ MIDI Clip*, then double-click the clip to open the Piano Roll. Draw notes with
-   the mouse; `Delete` removes the selection.
+1. **Add a track:** the Timeline's **+** menu: *Instrument track* creates one with the built-in
+   **Baccan Multi-Wave Synth**; *Audio track* an Audio track; *Aux return* a return track for shared
+   effects; *Group track* a bus that sums other tracks.
+2. **Write notes:** the Timeline's *New MIDI clip* button (a page with a +), then double-click the clip to open the Piano Roll. Draw notes with
+   the mouse; `Delete` removes the selection. A note sounds when you add it, click it or drag it to
+   another pitch (not while recording).
+   - **Move the playhead:** click or drag on the Piano Roll's ruler (`Shift` snaps to the grid); the
+     Timeline follows.
+   - **Hear only this clip:** switch *Song* to *Clip* at the left of the Piano Roll's toolbar.
+     Playback then repeats the clip shown there and plays nothing else of the song: only its track,
+     even if it is muted, through its effects, Groups and sends. You can still play other tracks
+     live (an effect keyed from one of them gets no signal from its clips). Show another clip and it
+     plays that one. The transport bar
+     shows *Clip: name* while this is on; click it, or *Song*, to hear everything again. Your loop,
+     mute and solo settings are not changed, nothing is saved, exports ignore it, and recording plays
+     the whole song. It ends if the clip is deleted or muted.
 3. **Play with the keyboard:** the computer keyboard works as a piano (`Z S X D C V G B H N J M`,
-   upper row `Q 2 W 3 E R 5 T 6 Y 7 U I`); `[` / `]` change the octave. The *Live MIDI Target* in the
-   Device Rack selects the track that plays. USB/MIDI keyboards are connected automatically
+   upper row `Q 2 W 3 E R 5 T 6 Y 7 U I`); `[` / `]` change the octave. The keyboard strip at the
+   bottom of the Inspector names the track that plays (the active instrument track) and has the octave
+   arrows and **Panic** (stop every note). USB/MIDI keyboards are connected automatically
    (Settings → MIDI).
 4. **Loop and sections:** `Ctrl+L` toggles the loop region; `Ctrl+M` drops a named marker at the
    playhead; `Ctrl+Left/Right` jump between markers.
 
 ### 3.2 Sounds and presets
 
-The Device Rack shows the synth parameters and four effect slots; the built-in effects include EQ,
-compressor, reverb, delay and chorus. Presets are under *Presets…*: the factory presets, plus
-**your own** (*Save current settings as preset…*, right-click a preset to delete it). User presets
-work for every plugin, third-party ones included (the plugin state is stored), are shared between
-projects and live in `~/.local/share/baccan-studio/presets/`.
+The Inspector shows the track's instrument and four effect slots (click one to edit it, or **Add
+effect** for the first free slot), then the chosen device; the built-in effects include EQ,
+compressor, reverb, delay and chorus.
+
+**To hear what an effect does, switch it off and on:** every effect has a power button (⏻) on its row
+in the Inspector's *Effects* list and at the left of its line in the Mixer strip, whatever the
+plugin, without opening or removing it. A click bypasses the effect (the button and the name turn
+dim, the Inspector row says *Bypassed*); another turns it back on. Each click is one undo step and is
+saved with the project; a frozen track must be unfrozen first.
+
+Every device has the same **header** at the top of its editor, in the Inspector and in an editor's
+own window:
+
+- its name, with **Bypassed** when it is off;
+- the **preset browser**: **‹** and **›** load the previous and next preset, the name in the middle
+  opens the list (your favourites first, then the factory presets and *My presets*; it says *Custom*
+  when the settings match no saved preset), and the **star** marks the preset in use as a favourite;
+- **A** / **B**: two settings to compare. The first click on B makes it a copy of A; change B, then
+  click A and B to hear the difference. Both are saved with the project; each switch is one undo step;
+- **randomise** (sparkles): moves every parameter a little, at random (switches and output levels
+  such as makeup, output or master gain are left alone, so it never makes the sound much louder; the
+  amount is in the ⋯ menu). Undo brings the previous sound back, also on third-party plugins;
+- **bypass** (power): an effect passes its input through untouched, keeping its settings (instruments
+  cannot be bypassed: mute the track). Turned back on, a built-in or CLAP effect starts clean: a delay
+  or reverb does not replay what it held before (a VST3 or sandboxed one may);
+- **⋯**: *Save preset…*, *Delete this preset*, *Copy A to B*, the randomise amount, and *Open in its
+  own window* for editors with a display.
+
+The compressor, equalizer, Voice and analyzers draw their own display right in the Inspector. The
+other devices show one card per group of controls, with a picture of what the group does: the
+oscillator's waveform, the filter's curve, the envelope, the reverb's tail, the delay's echoes, the
+chorus's sweep. User presets work for every plugin, third-party ones included (the plugin state is
+stored), are shared between projects and live in `~/.local/share/baccan-studio/presets/`.
+
+**The Bus Compressor** shows what it does: the history scrolls the last five seconds in two lanes.
+The top lane is the gain reduction (red: how much the compressor turns the level down, violet under
+it: what the soft limiter rounds off); the bottom lane is the level (grey area: input, amber line:
+output, teal line: the sidechain key when one drives it, dashed: the threshold, whose value is
+highlighted at the right). Bypassed, it says so and shows no activity. The rest: the transfer curve shows input against output
+with a dot for the level now (drag the knee for the threshold, the ring above it for the ratio), and
+the meters show input, both reductions and output with held peaks and the deepest reduction since
+*Reset max*. Under them: the output's peak, true peak and loudness. The soft limiter is a gentle
+saturation, not a brickwall limiter: it has no ceiling, so keep a true-peak check on the Master.
 
 ### Drum pads: your own samples
 
-Select a track with the **Baccan Drum Machine** and open the Device Rack: above the knobs there is a
+Select a track with the **Baccan Drum Machine** and open the Inspector: above the knobs there is a
 grid of 16 pads (the first one, *Kick*, is bottom left; pads answer to MIDI notes 36–51). A pad plays
 its built-in synth voice until you give it a sample.
 
@@ -198,7 +280,7 @@ Everything is undoable with `Ctrl+Z`.
 ### 3.5 Analyzers: Spectrum, Scope, Vectorscope and Meter
 
 Load one of the four analyzers in any effect slot (the Master's included) and click *Open editor*
-in the Device Rack. They do not change the sound: what goes in comes out, sample for sample. The
+in the Inspector. They do not change the sound: what goes in comes out, sample for sample. The
 editors adapt to their window, from a small one to full screen, and can be docked like any panel.
 
 In every editor, drag a slider to change it (right-click or double-click resets it) and hover a
@@ -227,7 +309,7 @@ button for its name. Every change is one undo step.
   - **Freeze:** holds about the last second of signal (at 48 kHz), as it was on screen. Drag the
     picture, or the highlighted frame in the overview strip below it, to move through it; the wheel
     zooms around the middle of the view. Press *Frozen* to go back to the live signal; the next
-    *Freeze* starts on the newest signal again. Freezing through the Device Rack knob, MCP or the
+    *Freeze* starts on the newest signal again. Freezing through the Inspector knob, MCP or the
     CLI keeps the saved *Position* instead (100 % is the newest signal). The frozen audio is not
     saved: a project saved while frozen holds the first sound it receives when it is opened again,
     shown at the saved position.
@@ -253,7 +335,7 @@ button for its name. Every change is one undo step.
 ### Voice cleaning and the equalizer
 
 - **Baccan Voice** reduces sibilance (S, Z, SH) and pops (P, B) only while they happen, and adds a
-  high-pass, gate, compressor and tone controls. Load it on the voice track (Device Rack, effect
+  high-pass, gate, compressor and tone controls. Load it on the voice track (Inspector, effect
   slot), click *Open editor*, pick a factory preset (*Spoken - Podcast*, *Sung - Lead Vocal* ...),
   then use *Listen* to hear what is being removed.
 - **Baccan Equalizer** (the former 3-Band EQ & Drive) has a graphical editor: drag the nodes, turn
@@ -332,8 +414,8 @@ and the effects). Click a lane to add a point, drag to move, right-click a point
 When the rows do not fit, scroll them with the mouse wheel over the track headers, or drag the bar
 on the right edge of the Timeline.
 
-**Recording:** switch *Auto* in the transport bar to *Write* (records until Stop) or *Touch*
-(records only while you move a control), press Play and move a fader, pan, send or plugin knob; the
+**Recording:** click the automation icon in the Transport (a curve) once for *Write* (red: records until Stop) or twice for *Touch*
+(amber: records only while you move a control), press Play and move a fader, pan, send or plugin knob; the
 move becomes a curve, as one undo step. While you record, that lane stands aside so it does not
 fight your hand.
 
@@ -350,12 +432,12 @@ on the Timeline like drawn ones.
   *MIDI learn*, then move a knob or fader on your controller: it is bound (the control shows
   *CC n*). From then on the hardware control moves it, and the controller no longer goes to the
   instrument. *Forget MIDI mapping* in the same menu unbinds it. Mappings are saved in the project,
-  and recorded by *Auto* like any other move.
+  and recorded by automation recording like any other move.
 
 ### 3.9 Editing pitch (Baccan Tune)
 
 Right-click an **audio clip** and choose **Edit pitch...**: the **Pitch Editor** opens as a tab next to
-the Timeline (*Float* / *Detach* gives it more room). Baccan finds the notes in the background (a
+the Timeline (the panel menu ⋯ → *Open in its own window* gives it more room). Baccan finds the notes in the background (a
 progress card with *Cancel*; a few minutes of audio take seconds, and reopening is instant). It works on
 **one melody at a time**: voice, bass, lead instruments; chords give wrong notes.
 
@@ -446,7 +528,7 @@ Turn one sung or played melody into several voices: press **Harmony...** in the 
 ### 3.10 Editing audio (Audio Editor)
 
 **Double-click an audio clip**, or right-click it and choose **Edit audio...**. The Audio Editor opens
-as a tab over the Timeline (**Float / Detach** gives it its own window; in a small panel the buttons
+as a tab over the Timeline (panel menu ⋯ → **Open in its own window** gives it its own window; in a small panel the buttons
 fold into the *Edit*, *Process*, *Level* and *View* menus, and a right click on the wave offers them
 too).
 
@@ -494,11 +576,11 @@ From the terminal: `baccan_ctl.py audio list` (the numbers T and C), `baccan_ctl
 
 ### 3.11 Baccan Sampler
 
-**Baccan Sampler** plays your own recordings. Load it like any instrument (Device Rack or Browser ▸ Plugins), then press **Open Sampler**; or right-click an audio clip on the Timeline and choose **Send to Sampler**. The Sampler window opens over the Timeline (it can be floated or detached like the other editors).
+**Baccan Sampler** plays your own recordings. Load it like any instrument (Inspector or Browser ▸ Plugins), then press **Open Sampler**; or right-click an audio clip on the Timeline and choose **Send to Sampler**. The Sampler window opens over the Timeline (it can be floated or detached like the other editors).
 
 #### Get a sound in
 
-- **Load sample...**, or drag a file from the Browser onto the waveform (or onto *Open Sampler* in the Device Rack). One file plays across the whole keyboard; its pitch is detected and sets the **root key**.
+- **Load sample...**, or drag a file from the Browser onto the waveform (or onto *Open Sampler* in the Inspector). One file plays across the whole keyboard; its pitch is detected and sets the **root key**.
 - **Record:** choose an input (a microphone, an instrument) or *Master (live)*, press **Record**, play, press **Stop**. The take is saved with the project's recordings, trimmed to the sound and tuned. *Cancel* throws it away. Recording does not need the transport, and cannot run while the transport records.
 - **Resample loop:** renders the loop region of the Master or of a track straight into the sampler.
 
@@ -515,7 +597,7 @@ From the terminal: `baccan_ctl.py audio list` (the numbers T and C), `baccan_ctl
 - **Mod:** two LFOs (shape, rate, fade-in) and a matrix of four slots: pick what moves (velocity, key, envelopes, LFOs, mod wheel, pressure, random) and what it moves (pitch, cutoff, resonance, level, pan, sample start, LFO rates, drive) and how much. *Random* to *Sample Start* scatters a long recording into grains.
 - **Effects:** add Equalizer, Compressor, Reverb, Delay, Chorus or Voice; these are the track's insert effects.
 
-All of it acts on every zone, is in the Device Rack too and can be automated.
+All of it acts on every zone, is in the Inspector too and can be automated.
 
 **Credit the authors.** A file from a sound library that says who made it (a `CREDITS.json`,
 `credits.json` or `SOURCE.json` beside it or above) is credited by itself, on the sampler and the drum
@@ -525,9 +607,9 @@ pads. For anything else, under **About**, name the author, source and licence of
 
 The `.baccan` project holds a copy of every sample the sampler uses. Technical details: [SAMPLER.md](SAMPLER.md).
 
-### 3.12 Baccan Player
+### 3.12 Baciccia, the instrument player
 
-**Baccan Player** plays ready-made instruments. Add it to an instrument track and press **Open Player** in the Device Rack (or open the window from the View menu): choose a category on the left (Piano, Drums, Strings...), then an instrument, and play. One click loads it; *Search sounds* finds it by name.
+**Baciccia** (a Genoese nickname) plays ready-made instruments. Add it to an instrument track and press **Open Baciccia** in the Inspector (or open the window from the View menu): choose a category on the left (Piano, Drums, Strings...), then an instrument, and play. One click loads it; *Search sounds* finds it by name.
 
 - **Where the sounds come from:** put sound packs or SFZ libraries in `Music/Baccan Studio/Libraries`, or press **Add folder...**. The CC0 libraries Baccan knows get readable names, categories and presets; other sounds are listed under *Other sounds* with their file names. *Open file...* loads a single `.sfz`.
 - **Who made it:** the authors and the licence are shown under the name; **About this sound** adds the source, what the authors ask, and what could not be reproduced from the original instrument.
@@ -552,8 +634,8 @@ for its menu.
 | **Convert to mono** (audio clips) | Clip menu: *Mix left + right*, *Left channel only* or *Right channel only*. Baccan writes a new mono file and leaves the original alone; the selected clips change in one undo step. Stereo clips show two waveforms (left above right), mono clips one |
 | **Gain and fades** (audio clips) | Drag the small white handles at the top corners of the clip, or use the sliders in the clip menu. Gain, fade-in and fade-out also apply to the exported file |
 | Reorder / duplicate / recolour a track | Right-click the track header: *Move up*, *Move down*, *Duplicate track* (instrument, effects with their settings, clips, sends), colour swatches |
-| **Glide** notes | In the Piano Roll click *Glide* (or `Ctrl+G`), then drag a note's **left half** (start) or **right half** (end) up or down: the pitch slides in a straight line, in whole semitones (`Shift` = free). Double-click a note to flatten it. No pitch-bend events or automation are needed, and chords stay in tune because each note is tuned on its own. Plays on the built-in synth and on CLAP instruments with note-expression tuning (VST3 not yet) |
-| **Quantize** MIDI | In the Piano Roll: *Quantize* (or `Ctrl+U`) moves the selected notes, or all notes, to the snap grid; `Shift`+click moves them half way |
+| **Glide** notes | In the Piano Roll click the *Glide* button (a rising line; or `Ctrl+G`), then drag a note's **left half** (start) or **right half** (end) up or down: the pitch slides in a straight line, in whole semitones (`Shift` = free). Double-click a note to flatten it. No pitch-bend events or automation are needed, and chords stay in tune because each note is tuned on its own. Plays on the built-in synth and on CLAP instruments with note-expression tuning (VST3 not yet) |
+| **Quantize** MIDI | In the Piano Roll: the *Quantize* button (a grid; or `Ctrl+U`) moves the selected notes, or all notes, to the snap grid; `Shift`+click moves them half way |
 
 Every edit is one undo step and is also available as an MCP tool / `baccan_ctl.py` command
 (`clip split|merge|merge-all|duplicate|paste|rename|trim|params`, `track move|duplicate|color`, `quantize`, `glide`).
@@ -567,8 +649,8 @@ Every edit is one undo step and is also available as an MCP tool / `baccan_ctl.p
   **VST3 plugins** (Windows plugins through yabridge included) through their MIDI mapping: pitch
   bend, aftertouch, mod wheel, sustain and every other controller the plugin maps to one of its parameters. A plugin without a MIDI mapping
   receives notes only.
-- **Record MIDI:** arm an *Instrument* track with its **R** button, press **Rec** (optionally with
-  **Count** and **Punch**), play, then **Stop**: the notes become a MIDI clip on that track (one undo
+- **Record MIDI:** arm an *Instrument* track with its **R** button, press **Record** (optionally with
+  count-in and punch on), play, then **Stop**: the notes become a MIDI clip on that track (one undo
   step). Arm audio tracks as well to record audio at the same time. Timing is quantized to the audio
   block (about 10–20 ms): use *Quantize* afterwards.
 
@@ -577,7 +659,7 @@ Every edit is one undo step and is also available as an MCP tool / `baccan_ctl.p
 Baccan hosts **CLAP** and **VST3** plugins. They are scanned in the standard folders
 (`~/.clap`, `~/.vst3`, `/usr/lib/...`) and any folder added in **Settings → Plugins**; scanning runs
 in a separate process, so a plugin that crashes during the scan does no harm. Use the Browser's *Plugins* tab or
-the slots of the Device Rack to load one; **Open GUI** shows its editor in its own window. Loaded
+the slots of the Inspector to load one; **Open GUI** shows its editor in its own window. Loaded
 plugins run inside Baccan Studio: one that crashes while you use it ends the program.
 
 ### Windows plugins (reFX Nexus, Kontakt, …)
@@ -603,7 +685,7 @@ a greyed one cannot be used here and says why (its plugin is not installed, its 
 made from is gone). **New track** puts the plugin with that preset on a new track in one step, **On selected
 track** on the track you are working on; one *Undo* takes it away again. *Description*, *Category* and *Tags*
 describe a preset for later searches (an assistant can add more: playable range, keyswitches, the controllers
-the sound follows). Save presets as before, from the Device Rack's *Presets…*.
+the sound follows). Save presets as before, from the Inspector's *Presets…*.
 
 **Instruments** lists the instrument files of the libraries your plugins have installed, for example the Kontakt
 libraries Native Access put on your disk: *16 Violins - Spiccato* from *Nucleus*, with its family and category
@@ -631,8 +713,8 @@ one. Presets hold the plugin's own data: keep them for yourself, do not share th
 Every Audio track has its own input in the Mixer: **Mono / Stereo**, the source menu (microphone or
 interface channel), **R** (record arm), **IN** (input monitoring) and level bars (one for mono, two for
 stereo). Use **Mono** for a single microphone or instrument: it is heard in the centre. A stereo track with
-one microphone records it on one side only. **Rec** records all armed tracks at once; **Count** adds a one-bar
-count-in; **Punch** records only inside the loop region. Takes appear as WAV clips at the position
+one microphone records it on one side only. **Record** records all armed tracks at once; **count-in** (the
+timer icon) adds a one-bar count-in; **punch** (the arrow to a line) records only inside the loop region. Takes appear as WAV clips at the position
 where recording started. The eight engine inputs are mapped in **Settings → Audio**. Full details:
 [RECORDING.md](RECORDING.md).
 
@@ -692,6 +774,8 @@ python3 tools/baccan_ctl.py record --help                # recording control
 python3 tools/baccan_ctl.py harmony                      # key and chords of the project's MIDI
 python3 tools/baccan_ctl.py presets list strings         # saved presets of every plugin
 python3 tools/baccan_ctl.py instrument list violins nucleus   # installed library instruments
+python3 tools/baccan_ctl.py layout save Mixing           # keep the panels' arrangement (also list, load, rename, delete, reset)
+python3 tools/baccan_ctl.py layout window                # the window's size and what the next start uses
 python3 tools/baccan_ctl.py tools midi                   # every tool, with what it takes
 python3 tools/baccan_ctl.py do export_mix --path song.wav   # any tool, from the terminal
 ```
@@ -741,6 +825,7 @@ all, `Ctrl+0` / `Ctrl+E` zoom out / to the selection, `Ctrl+T` trim, `Ctrl+B` sp
 | Windows plugin: clicks in the wrong place | See section 4. |
 | Plugin editor does not open on native Wayland | Editors need XWayland; make sure `DISPLAY` is set or use the default X11/XWayland driver. |
 | Panels cannot be detached on native Wayland | Known limitation: they float inside the main window; use the X11/XWayland driver for real OS windows. |
-| Settings or layout in a bad state | Start with `--reset-layout`, or delete `~/.config/baccan-studio/imgui.ini`. |
+| Settings or layout in a bad state | **View → Reset layout**, or start with `--reset-layout` (the default window size and arrangement), or delete `~/.config/baccan-studio/imgui.ini`. Saved layouts are in `~/.config/baccan-studio/layouts/`. |
+| The window opens off screen or too large | It is brought onto a display at start; if not, start with `--reset-layout`, or remove `"window"` from `~/.config/baccan-studio/settings.json`. |
 
 Bug reports: <https://github.com/Baccan-Audio/baccan-studio/issues>

@@ -20,10 +20,10 @@ transport it arrived on).
 | **Plugins** | Default + custom CLAP/VST3 folders, out-of-process scan, background rescan with progress/cancel, crashed/failed list | Rescan |
 | **Plugins → Windows plugins** | Wine prefix detection, plugin folders found, yabridge status, *Add to yabridge & sync* | On demand |
 | **MCP** | Enable server (SPEC AI-4), socket path, HTTP transport + port (SPEC AI-2), client config snippet | Immediately |
-| **Interface** | Video driver and renderer (Auto/Vulkan/OpenGL) + Vulkan GPU (next start), VSync, power saving when idle, UI scale (or follow display), reset layout | Immediately (driver/renderer: next start) |
+| **Interface** | Video driver and renderer (Auto/Vulkan/OpenGL) + Vulkan GPU (next start), VSync, power saving when idle, theme (`theme` = `graphite` or `daylight`, see [UI_DESIGN.md](UI_DESIGN.md)), UI scale (or follow display), reset layout, *Save layout as...* and *Manage layouts...* (View → Layouts) | Immediately (driver/renderer: next start) |
 | **Library** | Browser sample folders, FL Studio import sample folders | Immediately |
 
-The **Interface** page also holds the crash-recovery **Autosave** switch and interval (`autosave_enabled`, `autosave_interval_s`). `settings.json` additionally remembers `recent_projects`, `last_project_dir` and `last_export_dir`.
+The **Interface** page also holds the crash-recovery **Autosave** switch and interval (`autosave_enabled`, `autosave_interval_s`). `settings.json` additionally remembers `recent_projects`, `last_project_dir` and `last_export_dir`, and `window`: the main window's normal size, position (not on Wayland) and whether it was maximised or full screen, restored at the next start. The application writes `window` itself; `settings_set` refuses it (read it in `baccan://window`). Named layouts are files of their own in `layouts/` next to `settings.json` ([UI_WINDOWING.md](UI_WINDOWING.md#layouts)).
 
 ## Audio backend notes
 

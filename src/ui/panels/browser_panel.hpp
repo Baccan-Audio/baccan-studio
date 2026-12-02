@@ -88,6 +88,7 @@ private:
     core::CommandBus& bus_;
 
     std::array<char, 128> search_buf_{};
+    int tab_ = 0; ///< Samples, Plugins, Presets, My Presets, Instruments (kit::adaptive_tabs)
     bool samples_scanned_ = false;
     bool presets_cached_ = false;
     std::optional<std::size_t> selected_sample_idx_;

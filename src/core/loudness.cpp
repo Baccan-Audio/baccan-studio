@@ -85,7 +85,9 @@ void LoudnessMeter::process(const float* left, const float* right, std::size_t f
         double energy = 0.0;
         for (std::size_t c = 0; c < 2; ++c) {
             sample_peak_ = std::max(sample_peak_, static_cast<double>(std::fabs(in[c])));
-            true_peak_ = std::max(true_peak_, ch_[c].true_peak.push(in[c]));
+            if (true_peak_enabled_) {
+                true_peak_ = std::max(true_peak_, ch_[c].true_peak.push(in[c]));
+            }
             const double y = ch_[c].rlb.process(ch_[c].pre.process(static_cast<double>(in[c])));
             energy += y * y;
         }

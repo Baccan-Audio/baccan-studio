@@ -57,6 +57,7 @@ public:
         return latency_.load(std::memory_order_acquire);
     }
     void refresh_latency() noexcept override;
+    void refresh_parameters(bool force) noexcept override;
     /// M24: true when the plugin has an auxiliary (sidechain) audio input bus at index 1.
     [[nodiscard]] bool supports_sidechain() const noexcept override { return sidechain_bus_; }
     [[nodiscard]] std::size_t save_state_to_buffer(std::uint8_t* dst,
@@ -146,6 +147,8 @@ private:
     std::size_t num_in_buses_ = 0;
     std::atomic<std::uint32_t> latency_{0};
     std::atomic<bool> latency_dirty_{true};
+    std::atomic<bool> param_values_dirty_{false}; ///< the plugin announced new values or names
+    std::atomic<bool> param_titles_dirty_{false};
     bool sidechain_bus_ = false; ///< input bus 1 is a kAux bus with 1..2 channels (activated)
     std::size_t num_out_buses_ = 0;
     std::array<vst3::AudioBusBuffers, kMaxBuses> in_buses_{};

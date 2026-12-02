@@ -112,9 +112,9 @@ public:
             return 0U;
         }
         std::uint32_t total = instrument_ != nullptr ? instrument_->latency_samples() : 0U;
-        for (const auto& ins : inserts_) {
-            if (ins != nullptr) {
-                total += ins->latency_samples();
+        for (std::size_t i = 0; i < kMaxInserts; ++i) {
+            if (inserts_[i] != nullptr && !is_insert_bypassed(i)) {
+                total += inserts_[i]->latency_samples();
             }
         }
         return total;
@@ -127,14 +127,16 @@ public:
     /// M24 offline capture (see `StripCapture`); nullptr detaches. The caller owns the capture.
     void set_capture(StripCapture* capture) noexcept { capture_.store(capture, std::memory_order_release); }
 
-    /// Main thread: lets every device re-read a latency it announced a change of.
+    /// Main thread: lets every device re-read a latency or parameters it announced a change of.
     void refresh_device_latencies() noexcept {
         if (instrument_ != nullptr) {
             instrument_->refresh_latency();
+            instrument_->refresh_parameters(false);
         }
         for (const auto& ins : inserts_) {
             if (ins != nullptr) {
                 ins->refresh_latency();
+                ins->refresh_parameters(false);
             }
         }
     }
@@ -149,6 +151,17 @@ public:
     [[nodiscard]] const ChannelStrip* sidechain_source(std::size_t slot_index) const noexcept {
         return slot_index < kMaxInserts ? sidechain_[slot_index].load(std::memory_order_acquire)
                                         : nullptr;
+    }
+
+    /// Editor frame: a bypassed insert is skipped (its input passes through untouched, no CPU, no
+    /// latency). Set from the project on every sync; read by the audio thread.
+    void set_insert_bypassed(std::size_t slot_index, bool bypassed) noexcept {
+        if (slot_index < kMaxInserts) {
+            bypassed_[slot_index].store(bypassed, std::memory_order_release);
+        }
+    }
+    [[nodiscard]] bool is_insert_bypassed(std::size_t slot_index) const noexcept {
+        return slot_index < kMaxInserts && bypassed_[slot_index].load(std::memory_order_acquire);
     }
 
     // ---- Sends --------------------------------------------------------------------------------
@@ -225,6 +238,8 @@ private:
     std::unique_ptr<AudioDevice> instrument_;
     std::array<std::unique_ptr<AudioDevice>, kMaxInserts> inserts_{};
     std::array<std::atomic<const ChannelStrip*>, kMaxInserts> sidechain_{};
+    std::array<std::atomic<bool>, kMaxInserts> bypassed_{};
+    std::array<bool, kMaxInserts> was_bypassed_{}; ///< audio thread only: reset on the way back on
     std::array<SendSlot, kMaxSends> sends_{};
 
     std::array<NoteEvent, kMaxNotesPerBlock> block_notes_{};

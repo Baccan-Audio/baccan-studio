@@ -2,11 +2,16 @@
 
 #include "core/wav_io.hpp"
 #include "plugins/plugin_scanner.hpp"
+#include "ui/icons.hpp"
+#include "ui/kit.hpp"
 #include "ui/theme.hpp"
+
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <span>
 #include <string_view>
 #include <system_error>
 #include <unordered_set>
@@ -15,6 +20,17 @@
 namespace baccan::ui {
 
 namespace {
+
+/// A list row's label, elided to the room left (same ID), so long names never run past the list.
+std::string fit_label(const std::string& label) {
+    const char* end = ImGui::FindRenderedTextEnd(label.c_str());
+    const float room = ImGui::GetContentRegionAvail().x;
+    if (ImGui::CalcTextSize(label.c_str(), end).x <= room) {
+        return label;
+    }
+    const std::string_view shown(label.c_str(), static_cast<std::size_t>(end - label.c_str()));
+    return kit::elide(shown, room) + "###" + label;
+}
 
 constexpr std::array<std::string_view, 14> kFirstPartyPresetPlugins{
     "baccan.synth",
@@ -119,29 +135,43 @@ BrowserPanel::BrowserPanel(audio::AudioEngine& engine, core::CommandBus& command
 }
 
 void BrowserPanel::draw_toolbar() {
-    const float button_reserve = ImGui::GetFontSize() * 8.5F;
-    const float search_w = std::max(80.0F, ImGui::GetContentRegionAvail().x - button_reserve);
-    ImGui::SetNextItemWidth(search_w);
-    ImGui::InputTextWithHint("##browser_search", "Search...", search_buf_.data(),
-                             search_buf_.size());
+    // Search fills the row (with a magnifier in it), the two icon buttons follow it (they wrap
+    // below in a narrow column).
+    const float icons_w = 2.0F * kit::icon_button_width() + 2.0F * ImGui::GetStyle().ItemSpacing.x;
+    // In a narrow column the field takes the whole row and the two buttons go under it.
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float search_w = row_w - icons_w >= ImGui::GetFontSize() * 9.0F ? row_w - icons_w : row_w;
+    const float field_w = std::min(search_w, ImGui::GetContentRegionAvail().x);
+    const ImVec2 field_pos = ImGui::GetCursorScreenPos();
+    const float icon_room = ImGui::CalcTextSize(icons::kSearch).x + ImGui::GetStyle().FramePadding.x;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(ImGui::GetStyle().FramePadding.x + icon_room, ImGui::GetStyle().FramePadding.y));
+    ImGui::SetNextItemWidth(field_w);
+    static constexpr std::array<const char*, 5> kHints = {
+        {"Search samples", "Search plugins", "Search presets", "Search my presets", "Search instruments"}};
+    // The hint shortens rather than being cut by the field's edge.
+    const char* hint = kHints[static_cast<std::size_t>(std::clamp(tab_, 0, 4))];
+    const float text_room = field_w - icon_room - 2.0F * ImGui::GetStyle().FramePadding.x;
+    if (ImGui::CalcTextSize(hint).x > text_room) {
+        hint = ImGui::CalcTextSize("Search").x <= text_room ? "Search" : "";
+    }
+    ImGui::InputTextWithHint("##browser_search", hint, search_buf_.data(), search_buf_.size());
+    ImGui::SetItemTooltip("%s", kHints[static_cast<std::size_t>(std::clamp(tab_, 0, 4))]);
+    ImGui::PopStyleVar();
+    ImGui::GetWindowDrawList()->AddText(
+        ImVec2(field_pos.x + ImGui::GetStyle().FramePadding.x, field_pos.y + ImGui::GetStyle().FramePadding.y),
+        tokens().text_dim, icons::kSearch);
 
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Refresh")) {
+    kit::same_line_or_wrap(kit::icon_button_width());
+    if (kit::icon_button("refresh", icons::kRefreshCw, "Rescan the sample folders")) {
         scan_samples();
     }
 
-    ImGui::SameLine();
+    kit::same_line_or_wrap(kit::icon_button_width());
     const bool auditioning = engine_.is_auditioning();
     ImGui::BeginDisabled(!auditioning);
-    if (auditioning) {
-        ImGui::PushStyleColor(ImGuiCol_Button, palette::kMaster);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, palette::kMaster);
-    }
-    if (ImGui::SmallButton("Stop")) {
+    if (kit::icon_button("stop", icons::kSquare, "Stop the preview", auditioning, tokens().record)) {
         engine_.stop_audition();
-    }
-    if (auditioning) {
-        ImGui::PopStyleColor(2);
     }
     ImGui::EndDisabled();
 }
@@ -151,28 +181,45 @@ void BrowserPanel::draw() {
         scan_samples();
     }
 
-    if (ImGui::BeginTabBar("##browser_tabs")) {
-        if (ImGui::BeginTabItem("Samples")) {
-            draw_samples_tab();
-            ImGui::EndTabItem();
+    // What the list shows: filter chips that wrap, so none is ever hidden (the search applies to
+    // the chosen one).
+    static constexpr std::array<kit::Choice, 5> kTabs = {{
+        {"Samples", icons::kAudioWaveform, "Audio files in the sample folders"},
+        {"Plugins", icons::kPackage, "Instruments and effects (built-in, CLAP, VST3)"},
+        {"Presets", icons::kSlidersHorizontal, "Factory presets"},
+        {"My presets", icons::kStar, "Presets you saved"},
+        {"Instruments", icons::kPiano, "Installed sound libraries"},
+    }};
+    const std::size_t count = run_tool_ ? kTabs.size() : 3U;
+    tab_ = std::clamp(tab_, 0, static_cast<int>(count) - 1);
+    for (std::size_t i = 0; i < count; ++i) {
+        const kit::Choice& c = kTabs[i];
+        const float w = kit::button_width(c.label);
+        if (i > 0) {
+            kit::same_line_or_wrap(w, ImGui::GetStyle().ItemSpacing.x * 0.5F);
         }
-        if (ImGui::BeginTabItem("Plugins")) {
-            draw_plugins_tab();
-            ImGui::EndTabItem();
+        if (kit::toggle_pill(c.label, tab_ == static_cast<int>(i), 0, w)) {
+            tab_ = static_cast<int>(i);
         }
-        if (ImGui::BeginTabItem("Presets")) {
-            draw_presets_tab();
-            ImGui::EndTabItem();
-        }
-        if (run_tool_ && ImGui::BeginTabItem("My Presets")) {
-            draw_library_tab();
-            ImGui::EndTabItem();
-        }
-        if (run_tool_ && ImGui::BeginTabItem("Instruments")) {
-            draw_instruments_tab();
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
+        ImGui::SetItemTooltip("%s", c.tooltip);
+    }
+    ImGui::Spacing();
+    switch (tab_) {
+    case 0:
+        draw_samples_tab();
+        break;
+    case 1:
+        draw_plugins_tab();
+        break;
+    case 2:
+        draw_presets_tab();
+        break;
+    case 3:
+        draw_library_tab();
+        break;
+    default:
+        draw_instruments_tab();
+        break;
     }
 }
 
@@ -220,7 +267,7 @@ void BrowserPanel::draw_library_tab() {
         if (!available) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         }
-        if (ImGui::Selectable(label.c_str(), id == selected_preset_id_)) {
+        if (ImGui::Selectable(fit_label(label).c_str(), id == selected_preset_id_)) {
             selected_preset_id_ = id;
             confirm_delete_ = false;
             const nlohmann::json info = p.value("info", nlohmann::json::object());
@@ -253,7 +300,7 @@ void BrowserPanel::draw_library_tab() {
         }
     }
     if (library_.value("total", 0) == 0) {
-        ImGui::TextDisabled("No saved presets yet. Save one from the Device Rack (Presets...).");
+        ImGui::TextDisabled("No saved presets yet. Save one from the Inspector (Presets...).");
     }
     ImGui::EndChild();
 
@@ -345,7 +392,7 @@ void BrowserPanel::draw_instruments_tab() {
         if (status == "unavailable") {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         }
-        if (ImGui::Selectable(label.c_str(), id == selected_entry_id_)) {
+        if (ImGui::Selectable(fit_label(label).c_str(), id == selected_entry_id_)) {
             selected_entry_id_ = id;
         }
         if (status == "unavailable") {
@@ -575,7 +622,7 @@ void BrowserPanel::draw_samples_tab() {
         ++shown;
         ImGui::PushID(static_cast<int>(i));
         const bool is_selected = (selected_sample_idx_.has_value() && *selected_sample_idx_ == i);
-        if (ImGui::Selectable(entry.filename.c_str(), is_selected,
+        if (ImGui::Selectable(fit_label(entry.filename).c_str(), is_selected,
                               ImGuiSelectableFlags_AllowDoubleClick)) {
             selected_sample_idx_ = i;
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -627,7 +674,7 @@ void BrowserPanel::draw_plugins_tab() {
         const std::string label = std::string(badge) + " " + pd.name;
         ImGui::PushID(static_cast<int>(i));
         const bool is_selected = (selected_plugin_idx_.has_value() && *selected_plugin_idx_ == i);
-        if (ImGui::Selectable(label.c_str(), is_selected,
+        if (ImGui::Selectable(fit_label(label).c_str(), is_selected,
                               ImGuiSelectableFlags_AllowDoubleClick)) {
             selected_plugin_idx_ = i;
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -673,7 +720,7 @@ void BrowserPanel::draw_presets_tab() {
         const std::string label = entry.plugin_name + " :: " + entry.preset_name;
         ImGui::PushID(static_cast<int>(i));
         const bool is_selected = (selected_preset_idx_.has_value() && *selected_preset_idx_ == i);
-        if (ImGui::Selectable(label.c_str(), is_selected,
+        if (ImGui::Selectable(fit_label(label).c_str(), is_selected,
                               ImGuiSelectableFlags_AllowDoubleClick)) {
             selected_preset_idx_ = i;
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {

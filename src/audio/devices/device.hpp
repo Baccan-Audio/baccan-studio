@@ -147,6 +147,9 @@ public:
     [[nodiscard]] virtual std::uint32_t latency_samples() const noexcept { return 0; }
     /// Main thread: re-reads the latency from the plugin if it announced a change.
     virtual void refresh_latency() noexcept {}
+    /// Main thread: re-reads the parameter values (and names) of a plugin that changes them itself,
+    /// as a sampler does when it loads an instrument. Without `force`, only after it said so.
+    virtual void refresh_parameters(bool /*force*/) noexcept {}
 
     /// M24: true if the device reads `ProcessContext::sidechain_l/r` (an external key input). The
     /// engine only passes key buffers to such devices.
@@ -228,6 +231,9 @@ public:
     /// M26, main (UI) thread: the user closed the device's editor window (a hidden docked tab is
     /// still open). Analysis that only serves the picture can stop.
     virtual void editor_closed() {}
+    /// Main thread, on every project sync: the insert is bypassed (the host skips `process()`), so
+    /// a device that shows its activity can show none.
+    virtual void set_bypassed(bool /*bypassed*/) noexcept {}
 
     [[nodiscard]] virtual bool has_gui() const noexcept { return false; }
     virtual bool attach_gui_x11(unsigned long /*parent_x11_window_id*/,

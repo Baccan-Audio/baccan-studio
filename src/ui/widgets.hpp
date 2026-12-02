@@ -34,6 +34,11 @@ struct KnobExtras {
     /// Set to true when the last change was a discrete edit (double-click reset, menu reset or
     /// typed value) rather than a drag; the caller then records a separate undo step.
     bool committed = false;
+    /// Width of the control (knob centred in it, label elided to it); 0 = the knob's diameter
+    /// plus the item spacing. Give the grid cell's width so longer labels fit.
+    float width = 0.0F;
+    /// No label line under the knob (the label is still its tooltip and ID).
+    bool no_label = false;
 };
 
 /// Rotary knob. Drag vertically to change; double-click or the right-click menu resets to

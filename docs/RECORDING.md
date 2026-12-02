@@ -48,13 +48,13 @@ recorded that way, right-click the clip and choose **Convert to mono → Left / 
 
 ## Recording
 
-- **Rec** (transport bar) records **every armed Audio track at the same time**, each from its own
+- **Record** (the circle in the Transport) records **every armed Audio track at the same time**, each from its own
   input. If nothing is armed, the first Audio track is armed (or an "Audio 1" track is created).
-- **Count** — count-in: one bar of metronome clicks before the transport starts (works from the
+- **Count-in** (the timer icon; in a narrow window in the ⋮ menu) — one bar of metronome clicks before the transport starts (works from the
   very beginning of the song; nothing is recorded during the count-in).
-- **Punch** — keeps only what is recorded inside the loop region; while punch-recording the
+- **Punch** (the arrow-to-a-line icon; in a narrow window in the ⋮ menu) — keeps only what is recorded inside the loop region; while punch-recording the
   transport plays straight through the region instead of looping.
-- **Stop** / Rec again → each take becomes a WAV file and an audio clip at the position where the
+- **Stop** / Record again → each take becomes a WAV file and an audio clip at the position where the
   recording started (one undo step per take).
 - Takes are written to `<project folder>/<project name> Recordings/` (or
   `~/.config/baccan-studio/recordings/` for an unsaved project).

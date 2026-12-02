@@ -1,6 +1,9 @@
 #include "ui/widgets.hpp"
 
+#include "ui/kit.hpp"
 #include "ui/theme.hpp"
+
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <array>
@@ -8,6 +11,7 @@
 #include <cstdio>
 #include <numbers>
 #include <string>
+#include <string_view>
 
 #include "core/param_text.hpp"
 
@@ -133,12 +137,14 @@ bool knob(const char* label, float* value, float min_value, float max_value, flo
     const ImGuiIO& io = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float radius = diameter * 0.5F;
+    const float item_w = extras != nullptr && extras->width > diameter ? extras->width : diameter;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const ImVec2 center(pos.x + radius, pos.y + radius);
-    const float line_h = ImGui::GetTextLineHeight();
+    const ImVec2 center(pos.x + item_w * 0.5F, pos.y + radius);
+    const bool show_label = extras == nullptr || !extras->no_label;
+    const float line_h = show_label ? ImGui::GetTextLineHeight() : 0.0F;
 
     ImGui::PushID(label);
-    ImGui::InvisibleButton("##knob", ImVec2(diameter, diameter + line_h));
+    ImGui::InvisibleButton("##knob", ImVec2(item_w, diameter + line_h));
     const bool active = ImGui::IsItemActive();
     const bool hovered = ImGui::IsItemHovered();
     bool changed = false;
@@ -170,22 +176,50 @@ bool knob(const char* label, float* value, float min_value, float max_value, flo
     const float t = (*value - min_value) / (max_value - min_value);
     const float angle = kAngleMin + (kAngleMax - kAngleMin) * t;
 
-    dl->AddCircleFilled(center, radius, IM_COL32(36, 38, 44, 255), 32);
-    dl->PathArcTo(center, radius - 3.0F, kAngleMin, kAngleMax, 32);
-    dl->PathStroke(IM_COL32(70, 74, 84, 255), 3.0F);
-    dl->PathArcTo(center, radius - 3.0F, kAngleMin, angle, 32);
-    dl->PathStroke(palette::kAccent, 3.0F);
-    dl->AddLine(center,
-                ImVec2(center.x + std::cos(angle) * (radius - 6.0F),
-                       center.y + std::sin(angle) * (radius - 6.0F)),
-                IM_COL32(235, 235, 240, 255), 2.0F);
+    const Tokens tk = live_tokens();
+    const float s = std::max(1.0F, diameter / 36.0F);
+    // Body with a soft shadow, a value arc around it and a pointer (docs/UI_DESIGN.md).
+    dl->AddCircleFilled(ImVec2(center.x, center.y + 1.5F * s), radius - 2.0F, tk.shadow, 32);
+    dl->AddCircleFilled(center, radius - 4.0F * s, hovered || active ? tk.raised_hi : tk.raised, 32);
+    dl->PathArcTo(center, radius - 1.5F * s, kAngleMin, kAngleMax, 32);
+    dl->PathStroke(tk.meter_bg, 3.0F * s);
+    // Bipolar ranges (e.g. pan) fill from the centre.
+    const bool bipolar = min_value < 0.0F && max_value > 0.0F;
+    const float zero_angle =
+        bipolar ? kAngleMin + (kAngleMax - kAngleMin) * (-min_value / (max_value - min_value)) : kAngleMin;
+    if (std::fabs(angle - zero_angle) > 0.001F) {
+        dl->PathArcTo(center, radius - 1.5F * s, std::min(zero_angle, angle), std::max(zero_angle, angle), 32);
+        dl->PathStroke(active ? tk.accent_hi : tk.accent, 3.0F * s);
+    }
+    dl->AddLine(ImVec2(center.x + std::cos(angle) * (radius * 0.25F), center.y + std::sin(angle) * (radius * 0.25F)),
+                ImVec2(center.x + std::cos(angle) * (radius - 6.0F * s), center.y + std::sin(angle) * (radius - 6.0F * s)),
+                tk.text, 2.0F * s);
 
-    const ImVec2 text_size = ImGui::CalcTextSize(label);
-    dl->AddText(ImVec2(center.x - text_size.x * 0.5F, pos.y + diameter),
-                ImGui::GetColorU32(ImGuiCol_TextDisabled), label);
+    // The label never runs into the neighbours: elided to the knob's room, full text on hover.
+    const char* label_end = ImGui::FindRenderedTextEnd(label);
+    const std::string_view label_text(label, static_cast<std::size_t>(label_end - label));
+    const float label_room = item_w > diameter ? item_w : diameter + ImGui::GetStyle().ItemSpacing.x;
+    const std::string shown = kit::elide(label_text, label_room);
+    const ImVec2 text_size = ImGui::CalcTextSize(shown.c_str());
+    if (show_label) {
+        dl->AddText(ImVec2(std::floor(center.x - text_size.x * 0.5F), pos.y + diameter), tk.text_dim, shown.c_str());
+    }
 
     if (active || hovered) {
-        ImGui::SetTooltip(format, static_cast<double>(*value));
+        char value_text[64];
+        if (extras != nullptr && extras->hooks.format) {
+            extras->hooks.format(*value, value_text, sizeof value_text);
+        } else {
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+            std::snprintf(value_text, sizeof value_text, format, static_cast<double>(*value));
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+        }
+        ImGui::SetTooltip("%.*s: %s", static_cast<int>(label_text.size()), label_text.data(), value_text);
     }
     ImGui::PopID();
     return changed;
@@ -198,7 +232,7 @@ void level_meter(const char* id, float peak, float rms, ImVec2 size) {
     ImGui::Dummy(size);
     ImGui::PushID(id);
 
-    dl->AddRectFilled(p0, p1, IM_COL32(10, 10, 12, 255), 2.0F);
+    dl->AddRectFilled(p0, p1, tokens().meter_bg, 2.0F);
 
     const auto fill = [&](float pos01, float x0, float x1, int alpha) {
         const float y_top = p1.y - size.y * pos01;
@@ -208,25 +242,25 @@ void level_meter(const char* id, float peak, float rms, ImVec2 size) {
             return (c & 0x00FFFFFFU) | (static_cast<ImU32>(alpha) << 24U);
         };
         dl->AddRectFilled(ImVec2(x0, std::max(y_top, y_mid)), ImVec2(x1, p1.y),
-                          with_alpha(palette::kMeterLow));
+                          with_alpha(tokens().meter_low));
         if (y_top < y_mid) {
             dl->AddRectFilled(ImVec2(x0, std::max(y_top, y_high)), ImVec2(x1, y_mid),
-                              with_alpha(palette::kMeterMid));
+                              with_alpha(tokens().meter_mid));
         }
         if (y_top < y_high) {
             dl->AddRectFilled(ImVec2(x0, y_top), ImVec2(x1, y_high),
-                              with_alpha(palette::kMeterHigh));
+                              with_alpha(tokens().meter_high));
         }
     };
     fill(meter_position(rms), p0.x + 1.0F, p1.x - 1.0F, 255);
     const float peak_y = p1.y - size.y * meter_position(peak);
     if (peak > 1e-6F) {
         dl->AddLine(ImVec2(p0.x + 1.0F, peak_y), ImVec2(p1.x - 1.0F, peak_y),
-                    IM_COL32(255, 255, 255, 200), 1.0F);
+                    tokens().text, 1.0F);
     }
     // 0 dB tick
     const float zero_y = p1.y - size.y * meter_position(1.0F);
-    dl->AddLine(ImVec2(p0.x, zero_y), ImVec2(p1.x, zero_y), IM_COL32(255, 255, 255, 60), 1.0F);
+    dl->AddLine(ImVec2(p0.x, zero_y), ImVec2(p1.x, zero_y), ink(60), 1.0F);
     ImGui::PopID();
 }
 

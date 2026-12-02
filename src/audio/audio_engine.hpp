@@ -218,13 +218,15 @@ public:
 
     [[nodiscard]] Graveyard& graveyard() noexcept { return graveyard_; }
     [[nodiscard]] const EngineTelemetry& telemetry() const noexcept { return telemetry_; }
-    /// M24: loudness (LUFS, true peak, range) and spectrum of the Master output. Call
-    /// `master_analysis().pump()` on the main thread before reading it.
+    /// M24: loudness (LUFS, true peak, range) and spectrum of the Master output. Read
+    /// `master_analysis().results()` after `pump_master_analysis()` (which does the analysis
+    /// itself unless the analysis worker runs: see MasterAnalysis::start_worker).
     [[nodiscard]] MasterAnalysis& master_analysis() noexcept { return master_analysis_; }
     /// Main thread: follows the engine's sample rate and drains the analysis ring.
     void pump_master_analysis() {
-        if (master_analysis_.loudness().sample_rate() != transport_.sample_rate()) {
-            master_analysis_.set_sample_rate(transport_.sample_rate());
+        const double rate = transport_.sample_rate() > 1000.0 ? transport_.sample_rate() : 48000.0;
+        if (master_analysis_.sample_rate() != rate) {
+            master_analysis_.set_sample_rate(rate);
         }
         master_analysis_.pump();
     }
@@ -264,6 +266,26 @@ public:
         }
         return static_cast<double>(packed & 0xFFFFFFFFFFULL);
     }
+
+    // ---- Playing one clip alone (docs/USER_GUIDE.md, Piano Roll). Main thread. --------------------
+    struct ClipPlayback {
+        std::uint32_t track_id = 0;
+        std::uint32_t clip_id = 0;
+        double start_beat = 0.0;
+        double end_beat = 0.0;
+    };
+    /// From now on playback repeats that MIDI clip with nothing but its track's timeline (heard even
+    /// if muted; its sends and Groups too; live playing on other tracks stays audible), until
+    /// `clear_clip_playback`. The project's loop, mute and solo are not
+    /// touched, nothing is saved, and renders ignore it. It follows the clip when it moves or changes
+    /// length and ends when the clip is deleted or muted. Recording plays the whole song. False, with
+    /// the reason in `why`, for a clip that cannot play alone.
+    bool set_clip_playback(const core::ProjectModel& project, std::uint32_t track_id, std::uint32_t clip_id,
+                           std::string* why = nullptr);
+    void clear_clip_playback() noexcept;
+    [[nodiscard]] const std::optional<ClipPlayback>& clip_playback() const noexcept { return clip_playback_; }
+    /// Moves the playhead (main thread; applied by the audio thread).
+    void seek_to_beat(double beat) noexcept;
 
     /// UI thread: stops any active sample audition preview (M7).
     void stop_audition() noexcept;
@@ -388,6 +410,11 @@ private:
         return static_cast<std::uint32_t>(0.012 * std::max(8000.0, transport_.sample_rate()));
     }
     void mix_audition_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept;
+    /// Audio thread: while a clip plays alone, a playhead outside it jumps to its start.
+    void keep_inside_clip_rt() noexcept;
+    /// Main thread: keeps the clip playing alone in step with the project.
+    void follow_clip_playback(const core::ProjectModel& project);
+    std::optional<ClipPlayback> clip_playback_;
     /// Pushes one block of `inputs` into the capture queue while a recording runs.
     void capture_frames_rt(const float* const* inputs, std::uint32_t num_inputs,
                            std::uint32_t nframes) noexcept;

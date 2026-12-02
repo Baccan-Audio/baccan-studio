@@ -16,7 +16,7 @@
 | [ACTIVITY.md](ACTIVITY.md) | Background work and the activity indicator: what runs off the UI thread, what cannot and why, MCP / CLI |
 | [AUDIO_EDITOR.md](AUDIO_EDITOR.md) | The Audio Editor (waveform editing of a clip): operations, non-destructive model, threads, measured cost, MCP / CLI, limits |
 | [SAMPLER.md](SAMPLER.md) | Baccan Sampler and the sampling engine: zones, recording, slicing, measured quality, limits |
-| [PLAYER.md](PLAYER.md) | The preset player: sound packs, the SFZ subset, credits, MCP / CLI, measured loading |
+| [PLAYER.md](PLAYER.md) | Baciccia, the preset player: sound packs, the SFZ subset, credits, MCP / CLI, measured loading |
 | [SOUND_SOURCES.md](SOUND_SOURCES.md) | Free (CC0) sound sources, the rules for using and crediting them, what is excluded |
 | [SOUND_CATALOG.md](SOUND_CATALOG.md) | Generated: the catalogued instruments per category, their verification and the programs left out |
 | [SOUND_PACKS.md](SOUND_PACKS.md) | The libraries fetched, their size, SFZ coverage, and the proposed pack format and hosting |

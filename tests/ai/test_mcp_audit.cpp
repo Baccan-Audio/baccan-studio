@@ -2,11 +2,14 @@
 // something else, schemas a strict client accepts.
 
 #include "ai/mcp_server.hpp"
+#include "audio/channel_strip.hpp"
+#include "baccan_fx/fx_suite_dsp.hpp"
 #include "audio/audio_engine.hpp"
 #include "core/app_settings.hpp"
 #include "core/audio_codecs.hpp"
 #include "core/command_bus.hpp"
 #include "core/job_registry.hpp"
+#include "core/layout_store.hpp"
 #include "core/project_session.hpp"
 #include "core/wav_io.hpp"
 
@@ -25,6 +28,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <cmath>
@@ -47,10 +51,6 @@ struct Studio {
     std::uint32_t clip = 0;
 
     Studio() {
-        // The sweep calls every tool, the preset library ones too: never the person's own presets.
-        static const std::filesystem::path data =
-            std::filesystem::temp_directory_path() / ("baccan-audit-data-" + std::to_string(::getpid()));
-        ::setenv("BACCAN_DATA_DIR", data.c_str(), 1);
         bus.set_change_listener([this](const core::ProjectModel& p) { engine.sync_from_project(p); });
         keys = bus.create_track(core::TrackCategory::Instrument, "Keys");
         audio = bus.create_track(core::TrackCategory::Audio, "Take");
@@ -539,12 +539,133 @@ TEST_CASE("MCP: settings keep their kind and range", "[mcp][audit]") {
     CHECK(says(s.refused("settings_set", set("mcp.enabled", "no")), "true or false"));
     CHECK(says(s.refused("settings_set", set("autosave_interval_s", -5)), "whole number"));
     CHECK(says(s.refused("settings_set", set("renderer", "metal")), "does not take"));
+    CHECK(says(s.refused("settings_set", set("theme", "neon")), "does not take"));
+    CHECK(says(s.refused("settings_set", set("theme", 2)), "text"));
     CHECK(says(s.refused("settings_set", set("pitch_preview", "loud")), "does not take"));
     CHECK(says(s.refused("settings_set", set("mcp.http_port", 80)), "1024"));
     const json clamped = s.ok("settings_set", set("autosave_interval_s", 5));
     CHECK(clamped.at("clamped").at(0).at("applied") == 15);
     CHECK_FALSE(s.ok("settings_set", set("ui_scale", 1.25)).contains("clamped"));
     CHECK(settings.ui_scale == 1.25F);
+    s.ok("settings_set", set("theme", "daylight")); // the interface theme (docs/UI_DESIGN.md)
+    CHECK(settings.theme == "daylight");
+}
+
+TEST_CASE("MCP: the editor frame's bypass, A/B, randomise, presets and favourites", "[mcp][audit][frame]") {
+    Studio s;
+    core::AppSettings settings;
+    s.mcp.set_settings_handlers([&] { return core::to_json(settings); },
+                                [&](const std::string& patch, std::string& error) {
+                                    const auto next = core::apply_settings_patch(settings, patch, &error);
+                                    if (next.has_value()) {
+                                        settings = *next;
+                                    }
+                                    return next.has_value();
+                                });
+    s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "insert_fx"}, {"slot_index", 0},
+                         {"plugin_id", "baccan.compressor"}});
+    const json slot{{"track_id", s.keys}, {"slot_index", 0}};
+    const auto with = [&slot](json more) {
+        json all = slot;
+        for (auto& [k, v] : more.items()) {
+            all[k] = v;
+        }
+        return all;
+    };
+    const auto model = [&]() -> const core::DeviceInstanceModel& { return *s.bus.model().find_track(s.keys)->inserts[0]; };
+
+    // Bypass: an effect, one undo step, saved in the project; an instrument is refused with a reason.
+    CHECK(s.ok("plugin_set_bypass", with({{"bypassed", true}})).at("changed") == true);
+    CHECK(model().bypassed);
+    CHECK(s.engine.graph().find_strip(s.keys)->is_insert_bypassed(0));
+    CHECK(s.ok("analyzer_read", {{"instance_id", model().instance_id}}).at("bypassed") == true);
+    CHECK(s.ok("plugin_set_bypass", with({{"bypassed", true}})).at("changed") == false);
+    CHECK(s.resource("baccan://tracks/" + std::to_string(s.keys)).at("plugins").at(1).at("bypassed") == true);
+    s.ok("command_undo", json::object());
+    CHECK_FALSE(model().bypassed);
+    CHECK(says(s.refused("plugin_set_bypass", {{"track_id", s.keys}, {"slot_index", -1}, {"bypassed", true}}),
+               "mute"));
+    CHECK(says(s.refused("plugin_set_bypass", slot), "bypassed is required"));
+
+    // A/B: the first switch copies A; a change on B, then back to A and to B again; undo keeps both sides.
+    const std::uint32_t threshold = baccan::fx::BaccanCompressor::ThresholdDb;
+    s.ok("plugin_set_param", with({{"param_id", threshold}, {"normalized_value", 0.2}}));
+    CHECK(s.ok("plugin_compare", with({{"action", "switch"}})).at("current") == "B");
+    s.ok("plugin_set_param", with({{"param_id", threshold}, {"normalized_value", 0.9}}));
+    CHECK(s.ok("plugin_compare", with({{"action", "switch"}})).at("current") == "A");
+    const auto value = [&]() {
+        for (const auto& [id, v] : model().params) {
+            if (id == threshold) {
+                return v;
+            }
+        }
+        return -1.0F;
+    };
+    CHECK(value() == 0.2F);
+    CHECK(s.ok("plugin_compare", with({{"action", "switch"}})).at("current") == "B");
+    CHECK(value() == 0.9F);
+    s.ok("command_undo", json::object());
+    CHECK(model().compare_slot == 'A');
+    CHECK(value() == 0.2F);
+    CHECK(s.ok("plugin_compare", with({{"action", "status"}})).at("other_stored") == true);
+    CHECK(says(s.refused("plugin_compare", with({{"action", "swap"}})), "switch"));
+    s.ok("plugin_compare", with({{"action", "copy"}}));
+    CHECK(says(s.refused("plugin_compare", with({{"action", "copy"}})), "already"));
+
+    // Randomise: repeatable with a seed, one undo step, the soft-limiter switch left alone.
+    const auto limiter_before = model().params;
+    const json r1 = s.ok("plugin_randomize", with({{"amount", 0.5}, {"seed", 42}}));
+    CHECK(r1.at("seed") == 42);
+    CHECK(r1.at("parameters_changed").get<int>() == 5); // not the switch, not the makeup
+    const auto after_first = model().params;
+    s.ok("command_undo", json::object());
+    CHECK(model().params == limiter_before);
+    s.ok("plugin_randomize", with({{"amount", 0.5}, {"seed", 42}}));
+    CHECK(model().params == after_first);
+    CHECK(says(s.refused("plugin_randomize", with({{"amount", 3}})), "0.05 to 1"));
+    CHECK(says(s.refused("plugin_randomize", with({{"seed", -1}})), "whole number"));
+
+    // Presets: next and previous step through the list; the one in use is reported; favourites are a setting.
+    const json first = s.ok("plugin_load_preset", with({{"step", 1}}));
+    CHECK(first.at("preset_name") == "Gentle Master Bus Glue");
+    CHECK(s.ok("plugin_load_preset", with({{"step", 1}})).at("preset_name") == "Punchy Synth & Drum");
+    CHECK(s.ok("plugin_load_preset", with({{"step", -1}})).at("previous") == "Punchy Synth & Drum");
+    CHECK(says(s.refused("plugin_load_preset", with({{"step", 0}})), "1 (next preset)"));
+    s.ok("settings_set", {{"path", "favorite_presets"},
+                          {"value", json::array({"baccan.compressor/Gentle Master Bus Glue"})}});
+    const json listed = s.ok("plugin_list_presets", slot);
+    CHECK(listed.at("current") == "Gentle Master Bus Glue");
+    CHECK(listed.at("factory").at(0).at("favorite") == true);
+    CHECK(listed.at("factory").at(1).at("favorite") == false);
+    s.ok("settings_set", {{"path", "randomize_amount"}, {"value", 0.2}});
+    CHECK(settings.randomize_amount == 0.2F);
+    CHECK(s.ok("plugin_randomize", slot).at("amount") == 0.2F);
+}
+
+TEST_CASE("MCP: one clip plays alone, or the whole song", "[mcp][audit]") {
+    Studio s;
+    const auto scope = [&] {
+        const json r = s.request("resources/read", {{"uri", "baccan://project/summary"}});
+        return json::parse(r.at("result").at("contents").at(0).at("text").get<std::string>()).at("play_scope");
+    };
+    CHECK(scope().at("scope") == "song");
+    CHECK(says(s.refused("transport_set_play_scope", json::object()), "scope"));
+    CHECK(says(s.refused("transport_set_play_scope", {{"scope", "clip"}}), "clip_id"));
+    CHECK(says(s.refused("transport_set_play_scope", {{"scope", "clip"}, {"track_id", 999}, {"clip_id", s.clip}}),
+               "no track"));
+    CHECK(says(s.refused("transport_set_play_scope", {{"scope", "clip"}, {"track_id", s.keys}, {"clip_id", 999}}),
+               "no clip"));
+    CHECK(says(s.refused("transport_set_play_scope", {{"scope", "song"}, {"track_id", s.keys}}), "takes no"));
+    const json alone = s.ok("transport_set_play_scope",
+                            {{"scope", "clip"}, {"track_id", s.keys}, {"clip_id", s.clip}});
+    CHECK(alone.at("play_scope").at("end_beat") == 8.0);
+    CHECK(scope().at("clip_id") == s.clip);
+    s.ok("clip_set_muted",
+         {{"clips", json::array({json{{"track_id", s.keys}, {"clip_id", s.clip}}})}, {"muted", true}});
+    CHECK(scope().at("scope") == "song"); // a muted clip cannot play alone
+    CHECK(says(s.refused("transport_set_play_scope", {{"scope", "clip"}, {"track_id", s.keys}, {"clip_id", s.clip}}),
+               "muted"));
+    s.ok("transport_set_play_scope", {{"scope", "song"}});
 }
 
 TEST_CASE("MCP: panic, preview, extensions, recovery and meter readings", "[mcp][audit]") {
@@ -601,6 +722,19 @@ TEST_CASE("MCP: panic, preview, extensions, recovery and meter readings", "[mcp]
     const json reading = s.ok("analyzer_read", {{"instance_id", meter}});
     CHECK(reading.at("left").at("overs") == 0);
     CHECK(says(s.refused("analyzer_read", {{"instance_id", 987654}}), "audio_analyze"));
+    CHECK(says(s.refused("analyzer_read", {{"instance_id", meter}, {"reset", true}}), "Reset parameter"));
+
+    // The Bus Compressor's editor readings: both reductions, the detector, the output's peaks and loudness.
+    s.ok("plugin_load", {{"track_id", track}, {"slot_role", "insert_fx"}, {"slot_index", 1},
+                         {"plugin_id", "baccan.compressor"}});
+    const std::uint32_t comp = s.bus.model().find_track(track)->inserts[1]->instance_id;
+    const json dyn = s.ok("analyzer_read", {{"instance_id", comp}, {"reset", true}});
+    CHECK(dyn.at("kind") == "compressor");
+    CHECK(dyn.at("detector").at("source") == "input");
+    CHECK(dyn.at("compressor_reduction_db").at("max") == 0.0);
+    CHECK(dyn.at("soft_limiter_reduction_db").contains("on"));
+    CHECK(dyn.at("reset") == true);
+    CHECK(says(s.refused("analyzer_read", {{"instance_id", comp}, {"reset", "yes"}}), "true or false"));
 }
 
 // ---- Background activity (docs/ACTIVITY.md) -------------------------------------------------------
@@ -798,4 +932,107 @@ TEST_CASE("MCP: a slow tool answers later without holding the UI thread", "[mcp]
     }
     s.mcp.stop();
     core::JobRegistry::global().clear();
+}
+
+TEST_CASE("MCP: layouts are listed, renamed and deleted; saving and loading need the window", "[mcp][audit][layouts]") {
+    Studio s;
+    // Nothing set up (a server alone): every layout tool says so, and nothing reaches a real folder.
+    CHECK(says(s.refused("layout_list", json::object()), "not available here"));
+    CHECK(says(s.refused("layout_save", {{"name", "Mixing"}}), "not available here"));
+    CHECK(s.resource("baccan://layouts").at("available") == false);
+    CHECK(s.resource("baccan://window").at("available") == false);
+
+    // A headless session: the files of its settings folder.
+    const baccan::test::TempDir dir{"mcp-layouts"};
+    auto store = std::make_shared<core::LayoutStore>(dir.path / "layouts");
+    baccan::ai::LayoutHost headless;
+    headless.list = [store] { return store->list(); };
+    headless.rename = [store](const std::string& from, const std::string& to, std::string& why, core::SavedLayout& out) {
+        return store->rename(from, to, &why, &out);
+    };
+    headless.remove = [store](const std::string& name, std::string& why) { return store->remove(name, &why); };
+    headless.saved_window = [] { return json{{"width", 1300}, {"height", 850}}; };
+    s.mcp.set_layout_host(headless);
+    CHECK(s.ok("layout_list", json::object()).at("count") == 0);
+    CHECK(s.ok("layout_list", json::object()).at("max") == 50);
+    CHECK(says(s.refused("layout_save", {{"name", "Mixing"}}), "application window"));
+    CHECK(says(s.refused("layout_load", {{"name", "Mixing"}}), "application window"));
+    CHECK(says(s.refused("layout_reset", json::object()), "application window"));
+
+    core::SavedLayout mixing;
+    mixing.name = "Mixing";
+    mixing.imgui_ini = "[Docking][Data]\n";
+    mixing.panels["mixer"].visible = true;
+    mixing.panels["browser"].visible = false;
+    REQUIRE(store->save(mixing, false));
+    const json listed = s.ok("layout_list", json::object());
+    REQUIRE(listed.at("layouts").size() == 1);
+    CHECK(listed.at("layouts")[0].at("panels_hidden") == json::array({"browser"}));
+    const json renamed = s.ok("layout_rename", {{"name", "mixing"}, {"new_name", " Mastering "}});
+    CHECK(renamed.at("name") == "Mastering");
+    CHECK(renamed.at("file") == "mastering.json");
+    CHECK(renamed.at("previous_name") == "mixing");
+    CHECK(says(s.refused("layout_rename", {{"name", "Mastering"}, {"new_name", "a/b"}}), "/"));
+    CHECK(says(s.refused("layout_rename", {{"name", "Nothing"}, {"new_name", "Other"}}),
+               "there is no layout named \"Nothing\"; saved: \"Mastering\""));
+    CHECK(says(s.refused("layout_rename", {{"name", "Mastering"}}), "new_name"));
+    CHECK(says(s.refused("layout_delete", json::object()), "saved: \"Mastering\""));
+    CHECK(s.resource("baccan://layouts").at("layouts")[0].at("name") == "Mastering");
+    const json window = s.resource("baccan://window");
+    CHECK(window.at("available") == false);
+    CHECK(window.at("saved").at("width") == 1300);
+    s.ok("layout_delete", {{"name", "MASTERING"}});
+    CHECK(says(s.refused("layout_delete", {{"name", "Mastering"}}), "none is saved yet"));
+    CHECK(store->list().layouts.empty());
+
+    // With the window: the application's own operations; refusals pass through with their reason.
+    std::vector<std::string> calls;
+    baccan::ai::LayoutHost app = headless;
+    app.save = [&](const std::string& name, bool replace, std::string& why, core::SavedLayout& out) {
+        calls.push_back("save " + name + (replace ? " replace" : ""));
+        core::SavedLayout l = mixing;
+        l.name = name;
+        return store->save(l, replace, &why, &out);
+    };
+    app.load = [&](const std::string& name, std::string& why, core::SavedLayout& out) {
+        calls.push_back("load " + name);
+        auto found = store->find(name, &why);
+        if (found) {
+            out = *found;
+        }
+        return found.has_value();
+    };
+    app.reset = [&] { calls.push_back("reset"); };
+    app.window = [] { return json{{"available", true}, {"width", 1280}, {"height", 800}}; };
+    s.mcp.set_layout_host(app);
+    s.ok("layout_save", {{"name", "Editing"}});
+    CHECK(says(s.refused("layout_save", {{"name", "editing"}}), "replace: true"));
+    s.ok("layout_save", {{"name", "editing"}, {"replace", true}});
+    CHECK(says(s.refused("layout_save", {{"name", "x"}, {"replace", "yes"}}), "true or false"));
+    CHECK(says(s.refused("layout_save", {{"name", ""}}), "give the layout a name"));
+    CHECK(says(s.refused("layout_save", {{"name", std::string(65, 'x')}}), "at most 64"));
+    const json loaded = s.ok("layout_load", {{"name", "EDITING"}});
+    CHECK(loaded.at("name") == "editing");
+    CHECK(says(loaded.at("applies").get<std::string>(), "next frame"));
+    CHECK(says(s.refused("layout_load", {{"name", "Tracking"}}), "there is no layout named \"Tracking\""));
+    s.ok("layout_reset", json::object());
+    CHECK(calls == std::vector<std::string>{"save Editing", "save editing", "save editing replace", "save ",
+                                            "save " + std::string(65, 'x'), "load EDITING", "load Tracking", "reset"});
+    CHECK(s.resource("baccan://window").at("width") == 1280);
+
+    // Over HTTP, as settings: read only.
+    const auto over_http = [&](const char* tool, const json& args) {
+        const json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"}, {"params", {{"name", tool}, {"arguments", args}}}};
+        return json::parse(s.mcp.handle_jsonrpc_message(req.dump(), true))["result"];
+    };
+    CHECK_FALSE(over_http("layout_list", json::object()).value("isError", true));
+    const json refused = over_http("layout_delete", {{"name", "editing"}});
+    CHECK(refused.value("isError", false));
+    CHECK(says(refused["structuredContent"].value("error", std::string{}), "HTTP"));
+    CHECK(store->find("editing").has_value());
+
+    // The saved window state belongs to the application: settings_set says where it comes from.
+    s.mcp.set_settings_handlers([] { return core::to_json(core::AppSettings{}); },
+                                [](const std::string&, std::string&) { return true; });
+    CHECK(says(s.refused("settings_set", {{"path", "window.width"}, {"value", 800}}), "baccan://window"));
 }

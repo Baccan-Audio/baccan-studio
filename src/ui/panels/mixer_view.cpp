@@ -3,6 +3,11 @@
 #include "audio/port_labels.hpp"
 #include "ui/midi_learn_menu.hpp"
 
+#include "ui/fonts.hpp"
+#include <imgui_internal.h>
+#include "ui/icons.hpp"
+#include "ui/kit.hpp"
+#include "ui/panels/routing_controls.hpp"
 #include "ui/theme.hpp"
 #include "core/param_text.hpp"
 #include "ui/widgets.hpp"
@@ -23,32 +28,6 @@ ImU32 rgba_to_imu32(std::uint32_t rgba) noexcept {
     const std::uint32_t b = (rgba >> 8U) & 0xFFU;
     const std::uint32_t a = rgba & 0xFFU;
     return IM_COL32(r, g, b, a);
-}
-
-const char* kind_badge(audio::TrackKind kind) noexcept {
-    switch (kind) {
-    case audio::TrackKind::Instrument:
-        return "INST";
-    case audio::TrackKind::Audio:
-        return "AUDIO";
-    case audio::TrackKind::Aux:
-        return "AUX";
-    case audio::TrackKind::Group:
-        return "GROUP";
-    case audio::TrackKind::Master:
-        return "MASTER";
-    }
-    return "";
-}
-
-/// A button as wide as `width` whose label is cut to fit; the full text is in the tooltip.
-bool fitted_button(const char* text, const char* id, float width, float height, const char* tooltip = nullptr) {
-    const std::string shown = fit_text(text, width - 2.0F * ImGui::GetStyle().FramePadding.x);
-    const bool clicked = ImGui::Button((shown + "###" + id).c_str(), ImVec2(width, height));
-    if ((shown != text || tooltip != nullptr) && ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", tooltip != nullptr ? tooltip : text);
-    }
-    return clicked;
 }
 
 bool small_toggle(const char* label, bool active, ImU32 active_col, ImVec2 size) {
@@ -122,21 +101,68 @@ MixerView::Rows MixerView::rows_needed() const {
         rows.input = rows.input || k == audio::TrackKind::Audio;
         if (source || k == audio::TrackKind::Group) {
             rows.output = true;
-            int sends = 0;
-            for (std::uint8_t i = 0; i < 2; ++i) {
-                sends = s->send(i).target_aux_id != 0 ? static_cast<int>(i) + 1 : sends;
-            }
-            rows.sends = std::max(rows.sends, sends);
         }
+        rows.devices = std::max(rows.devices, device_rows(*s));
+    }
+    if (const audio::ChannelStrip* master = engine_.graph().master_strip(); master != nullptr) {
+        rows.devices = std::max(rows.devices, device_rows(*master));
     }
     return rows;
 }
 
+int MixerView::device_rows(const audio::ChannelStrip& strip) {
+    int rows = strip.kind() == audio::TrackKind::Instrument ? 1 : 0;
+    bool empty = false;
+    for (int i = 0; i < static_cast<int>(audio::ChannelStrip::kMaxInserts); ++i) {
+        if (strip.device_at_slot(i) != nullptr) {
+            ++rows;
+        } else {
+            empty = true;
+        }
+    }
+    return rows + (empty ? 1 : 0);
+}
+
+MixerView::Layout MixerView::layout(float strip_h) const {
+    const float s = ImGui::GetStyle().FontScaleDpi;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    Layout l;
+    l.strip_w = 112.0F * s;
+    l.row_h = ImGui::GetFrameHeight();
+    l.slot_h = std::floor(ImGui::GetFrameHeight() * 0.8F);
+    l.knob = 28.0F * s;
+    float name_h = 0.0F;
+    {
+        const fonts::Scoped strong(fonts::strong(), fonts::kBody);
+        name_h = ImGui::GetTextLineHeight();
+    }
+    // Border + padding, the colour bar (a 4 px item), the name.
+    l.head_h = style.WindowPadding.y + 4.0F * s + style.ItemSpacing.y + name_h + style.ItemSpacing.y;
+    l.devices_h = rows_.devices > 0 ? static_cast<float>(rows_.devices) * (l.slot_h + 2.0F * s) + style.ItemSpacing.y
+                                    : 0.0F;
+    l.output_h = rows_.output ? l.row_h + style.ItemSpacing.y : 0.0F;
+    l.input_h = rows_.input ? 2.0F * (l.row_h + style.ItemSpacing.y) + 10.0F * s + style.ItemSpacing.y : 0.0F;
+    l.pan_h = l.knob + style.ItemSpacing.y;
+    l.bottom_h = style.ItemSpacing.y + ImGui::GetTextLineHeight() + style.ItemSpacing.y + l.row_h + style.WindowPadding.y;
+    l.bottom_row_h = style.ItemSpacing.y + l.row_h + style.WindowPadding.y;
+    l.min_fader = 44.0F * s;
+    while (l.fold < 5 && strip_height(l, l.fold) > strip_h) {
+        ++l.fold;
+    }
+    if (strip_height(l, l.fold) > strip_h) {
+        l.min_fader = 20.0F * s; // last resort before the panel has to scroll
+    }
+    return l;
+}
+
+float MixerView::strip_height(const Layout& l, int fold) {
+    return l.head_h + (fold < 1 ? l.devices_h : 0.0F) + (fold < 2 ? l.output_h : 0.0F) + (fold < 3 ? l.pan_h : 0.0F) +
+           (fold < 4 ? l.input_h : 0.0F) + l.min_fader + (fold < 5 ? l.bottom_h : l.bottom_row_h);
+}
+
 void MixerView::draw() {
-    const float scale = ImGui::GetStyle().FontScaleDpi;
-    const float strip_w = 136.0F * scale;
-    const float avail_h = ImGui::GetContentRegionAvail().y;
-    if (avail_h <= 20.0F) {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (avail.y <= 20.0F) {
         return;
     }
 
@@ -150,20 +176,43 @@ void MixerView::draw() {
     }
     rows_ = rows_needed();
 
-    const float strip_h = avail_h - ImGui::GetStyle().ScrollbarSize; // room for the scrollbar below
+    // The strips take the panel's height (less the horizontal scrollbar): what does not fit folds
+    // into each strip's ⋯ menu, so the name, the fader with its value and M / S always show.
+    const float scrollbar = ImGui::GetStyle().ScrollbarSize;
+    float strip_h = avail.y - scrollbar;
+    Layout l = layout(strip_h);
+    strip_h = std::max(strip_h, strip_height(l, l.fold)); // only when even the last resort is too tall
+    last_fold_ = l.fold;
+    last_cut_px_ = strip_h + scrollbar - avail.y;
+    visible_bottom_ = ImGui::GetCursorScreenPos().y + avail.y - scrollbar;
+
+    // When not every strip fits across, they share the width so the last visible one is whole.
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const int count = static_cast<int>(strip_snapshot_.size()) + (engine_.graph().master_strip() != nullptr ? 1 : 0);
+    if (static_cast<float>(count) * (l.strip_w + gap) > avail.x + gap) {
+        const int fit = std::max(1, static_cast<int>((avail.x + gap) / (l.strip_w + gap)));
+        l.strip_w = std::min(l.strip_w * 1.4F, (avail.x + gap) / static_cast<float>(fit) - gap);
+    }
+
     // The Master is pinned at the left (it stays visible while the other strips scroll); the
     // Sources, Groups and Aux returns follow in their own horizontally scrolling area.
     if (audio::ChannelStrip* master = engine_.graph().master_strip(); master != nullptr) {
-        draw_strip(*master, strip_w, strip_h);
+        draw_strip(*master, l, strip_h);
         ImGui::SameLine();
     }
 
-    if (ImGui::BeginChild("##mixer_strips", ImVec2(0.0F, avail_h), ImGuiChildFlags_None,
-                          ImGuiWindowFlags_HorizontalScrollbar)) {
+    if (ImGui::BeginChild("##mixer_strips", ImVec2(0.0F, strip_h + scrollbar), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         const auto draw_kind = [&](auto pred) {
             for (audio::ChannelStrip* s : strip_snapshot_) {
                 if (pred(s->kind())) {
-                    draw_strip(*s, strip_w, strip_h);
+                    // Strips scrolled out of view take their room but draw nothing (a big
+                    // project has dozens of them).
+                    if (ImGui::IsRectVisible(ImVec2(l.strip_w, strip_h))) {
+                        draw_strip(*s, l, strip_h);
+                    } else {
+                        ImGui::Dummy(ImVec2(l.strip_w, strip_h));
+                    }
                     ImGui::SameLine();
                 }
             }
@@ -256,14 +305,14 @@ void MixerView::draw_input_block(std::uint32_t tid, float width) {
     // Record arm, input monitoring, mono / stereo
     const float gap = 2.0F * scale;
     const float small_w = 28.0F * scale;
-    if (small_toggle("R", armed, IM_COL32(190, 45, 45, 255), ImVec2(small_w, 0.0F))) {
+    if (small_toggle("R", armed, tokens().record, ImVec2(small_w, 0.0F))) {
         (void)bus_.set_track_armed(tid, !armed);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Record arm");
     }
     ImGui::SameLine(0.0F, gap);
-    if (small_toggle("IN", in.monitor, palette::kAccentDim, ImVec2(small_w, 0.0F))) {
+    if (small_toggle("IN", in.monitor, tokens().accent_lo, ImVec2(small_w, 0.0F))) {
         (void)bus_.set_track_input(tid, in.first_channel, in.stereo, !in.monitor);
     }
     if (ImGui::IsItemHovered()) {
@@ -346,10 +395,10 @@ void MixerView::draw_input_block(std::uint32_t tid, float width) {
     for (int k = 0; k < (in.stereo ? 2 : 1); ++k) {
         const float y = m0.y + static_cast<float>(k) * (bar + gap);
         const float frac = std::clamp(k == 0 ? peak_first : peak_second, 0.0F, 1.0F);
-        const ImU32 col = frac > 0.89F ? IM_COL32(230, 60, 60, 255)
-                          : armed      ? IM_COL32(230, 120, 60, 255)
-                                       : IM_COL32(80, 190, 110, 255);
-        dl->AddRectFilled(ImVec2(m0.x, y), ImVec2(m0.x + width, y + bar), IM_COL32(30, 32, 38, 255));
+        const ImU32 col = frac > 0.89F ? tokens().meter_high
+                          : armed      ? mix(tokens().meter_mid, tokens().meter_high, 0.5F)
+                                       : tokens().meter_low;
+        dl->AddRectFilled(ImVec2(m0.x, y), ImVec2(m0.x + width, y + bar), tokens().meter_bg);
         dl->AddRectFilled(ImVec2(m0.x, y), ImVec2(m0.x + width * frac, y + bar), col);
     }
     ImGui::Dummy(ImVec2(width, height));
@@ -358,212 +407,147 @@ void MixerView::draw_input_block(std::uint32_t tid, float width) {
     }
 }
 
-void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float strip_h) {
+void MixerView::draw_devices(audio::ChannelStrip& strip, float width, const Layout& l) {
+    const float scale = ImGui::GetStyle().FontScaleDpi;
+    const Tokens t = live_tokens();
+    const std::uint32_t tid = strip.track_id();
+    const audio::TrackKind kind = strip.kind();
+    const float row_gap = 2.0F * scale;
+    int toggle_slot = -1; // the effect whose power button was clicked; applied after the lines
+    const auto device_line = [&](int slot_idx, const char* text, bool placeholder) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const bool selected = device_panel_.selected_track_id() == tid && device_panel_.selected_slot_index() == slot_idx;
+        // An effect in a slot has a power button at the left, apart from the line that selects it.
+        const core::DeviceInstanceModel* effect =
+            placeholder ? nullptr : routing::insert_model(bus_.model(), tid, slot_idx);
+        const bool bypassed = effect != nullptr && effect->bypassed;
+        const float lead = std::floor(18.0F * scale);
+        const float power_w = effect != nullptr ? lead : 0.0F;
+        ImGui::PushID(slot_idx + 10);
+        const ImVec2 r0 = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(r0.x + power_w, r0.y));
+        const bool clicked = ImGui::InvisibleButton("##dev", ImVec2(width - power_w, l.slot_h));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 r1(r0.x + width, r0.y + l.slot_h);
+        const ImU32 bg = selected ? with_alpha(t.accent, 0.22F) : (hovered ? t.raised : t.frame);
+        dl->AddRectFilled(r0, r1, bg, 4.0F * scale);
+        const fonts::Scoped small(fonts::regular(), fonts::kCaption);
+        const float ty = std::floor(r0.y + (l.slot_h - ImGui::GetTextLineHeight()) * 0.5F);
+        if (placeholder) {
+            const ImVec2 ps = ImGui::CalcTextSize(text);
+            dl->AddText(ImVec2(std::floor(r0.x + (width - ps.x) * 0.5F), ty), t.text_dim, text);
+        } else {
+            if (effect == nullptr) { // the instrument, or an effect still being loaded
+                const float dot = 3.0F * scale;
+                dl->AddCircleFilled(ImVec2(r0.x + lead * 0.5F, r0.y + l.slot_h * 0.5F), dot * 0.5F + 0.5F,
+                                    slot_idx < 0 ? t.accent : t.success);
+            }
+            const std::string shown = kit::elide(text, width - lead - 3.0F * scale);
+            const ImU32 name_col = bypassed ? t.text_faint : (selected ? t.text : t.text_dim);
+            dl->AddText(ImVec2(r0.x + lead, ty), name_col, shown.c_str());
+        }
+        if (hovered) {
+            ImGui::SetTooltip("%s%s\nClick to edit it in the Inspector", text, bypassed ? " (bypassed)" : "");
+        }
+        if (effect != nullptr) {
+            ImGui::SetCursorScreenPos(r0);
+            if (routing::power_button(bus_.model(), tid, slot_idx, power_w, l.slot_h)) {
+                toggle_slot = slot_idx;
+            }
+        }
+        ImGui::PopID();
+        ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + row_gap));
+        ImGui::Dummy(ImVec2(0.0F, 0.0F));
+        ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + row_gap));
+        return clicked;
+    };
+    const auto select_device = [&](int slot_idx) {
+        device_panel_.select_slot(tid, slot_idx);
+        device_panel_.reveal_device();
+        if (kind == audio::TrackKind::Instrument) {
+            engine_.set_active_midi_track_id(tid);
+        }
+    };
+    if (kind == audio::TrackKind::Instrument) {
+        const audio::AudioDevice* inst = strip.device_at_slot(-1);
+        const bool loading = inst == nullptr && engine_.graph().is_slot_loading(tid, -1);
+        if (device_line(-1, inst != nullptr ? inst->name() : (loading ? "Loading..." : "+ Instrument"),
+                        inst == nullptr && !loading)) {
+            select_device(-1);
+        }
+    }
+    int first_free = -1;
+    for (int i = 0; i < static_cast<int>(audio::ChannelStrip::kMaxInserts); ++i) {
+        const audio::AudioDevice* dev = strip.device_at_slot(i);
+        const bool loading = dev == nullptr && engine_.graph().is_slot_loading(tid, i);
+        if (dev != nullptr || loading) {
+            if (device_line(i, dev != nullptr ? dev->name() : "Loading...", false)) {
+                select_device(i);
+            }
+        } else if (first_free < 0) {
+            first_free = i;
+        }
+    }
+    if (first_free >= 0 && device_line(first_free, "+", true)) {
+        select_device(first_free);
+    }
+    if (const core::DeviceInstanceModel* effect = routing::insert_model(bus_.model(), tid, toggle_slot)) {
+        (void)bus_.set_device_bypass(tid, toggle_slot, !effect->bypassed);
+    }
+}
+
+void MixerView::draw_output(audio::ChannelStrip& strip, float width) {
     const float scale = ImGui::GetStyle().FontScaleDpi;
     const std::uint32_t tid = strip.track_id();
     const audio::TrackKind kind = strip.kind();
-    const bool is_source =
-        (kind == audio::TrackKind::Instrument || kind == audio::TrackKind::Audio);
-    const bool can_send = is_source || kind == audio::TrackKind::Group; // M24
-    const bool is_active_midi =
-        (kind == audio::TrackKind::Instrument && engine_.active_midi_track_id() == tid);
-
-    ImGui::PushID(static_cast<int>(tid));
-    if (is_active_midi) {
-        ImGui::PushStyleColor(ImGuiCol_Border, palette::kAccent);
-    }
-    ImGui::BeginChild("##strip", ImVec2(strip_w, strip_h), ImGuiChildFlags_Borders);
-    if (is_active_midi) {
-        ImGui::PopStyleColor();
-    }
-
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const float inner_w = ImGui::GetContentRegionAvail().x;
-    const float spacing = ImGui::GetStyle().ItemSpacing.y;
-    const float row_h = ImGui::GetFrameHeight();
-    const float slot_h = row_h * 0.85F;
-    ImU32 bar_col = rgba_to_imu32(strip.color_rgba());
-    if (kind == audio::TrackKind::Aux) {
-        bar_col = palette::kAuxTrack;
-    } else if (kind == audio::TrackKind::Master) {
-        bar_col = palette::kMaster;
-    }
-    dl->AddRectFilled(p0, ImVec2(p0.x + inner_w, p0.y + 4.0F * scale), bar_col);
-    ImGui::Dummy(ImVec2(0.0F, 5.0F * scale));
-
-    // Name on its own line, the kind (and the Master's delay) under it
-    const std::string name = fit_text(strip.name(), inner_w);
-    if (ImGui::Selectable((name + "###name").c_str(), device_panel_.selected_track_id() == tid,
-                          ImGuiSelectableFlags_None, ImVec2(inner_w, ImGui::GetTextLineHeight()))) {
-        if (kind == audio::TrackKind::Instrument) {
-            engine_.set_active_midi_track_id(tid);
-            device_panel_.select_slot(tid, -1);
-        } else {
-            device_panel_.select_slot(tid, 0);
+    const bool can_send =
+        kind == audio::TrackKind::Instrument || kind == audio::TrackKind::Audio || kind == audio::TrackKind::Group;
+    if (can_send) {
+        const int sends = routing::sends_in_use(strip);
+        const float sends_w = sends > 0 ? ImGui::GetFrameHeight() : 0.0F;
+        const float out_w = width - (sends > 0 ? sends_w + 2.0F * scale : 0.0F);
+        {
+            const fonts::Scoped small(fonts::regular(), fonts::kCaption);
+            routing::output_combo(bus_, tid, out_w);
         }
-    }
-    if (name != strip.name() && ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", strip.name());
-    }
-    // Every section ends at the same height in all strips, so that knobs and faders line up.
-    float section_end = ImGui::GetCursorPosY();
-    const auto end_section = [&section_end](float height) {
-        section_end += height;
-        ImGui::SetCursorPosY(section_end);
-    };
-
-    const auto draw_slot_btn = [&](int slot_idx, const char* empty_label) {
-        const audio::AudioDevice* dev = strip.device_at_slot(slot_idx);
-        const bool selected = (device_panel_.selected_track_id() == tid &&
-                               device_panel_.selected_slot_index() == slot_idx);
-        ImGui::PushID(slot_idx + 10);
-        if (selected) {
-            ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccentDim);
-        }
-        const bool loading = dev == nullptr && engine_.graph().is_slot_loading(tid, slot_idx);
-        const char* label = dev != nullptr ? dev->name() : (loading ? "Loading..." : empty_label);
-        if (fitted_button(label, "slot", inner_w, slot_h)) {
-            device_panel_.select_slot(tid, slot_idx);
-            if (kind == audio::TrackKind::Instrument) {
-                engine_.set_active_midi_track_id(tid);
+        if (sends > 0) {
+            ImGui::SameLine(0.0F, 2.0F * scale);
+            char label[32];
+            std::snprintf(label, sizeof label, "%d###sends", sends);
+            bool any_on = false;
+            for (std::uint8_t i = 0; i < 2; ++i) {
+                any_on = any_on || (strip.send(i).target_aux_id != 0 && strip.send(i).enabled.load(std::memory_order_relaxed));
+            }
+            if (kit::toggle_pill(label, any_on, tokens().info, sends_w)) {
+                ImGui::OpenPopup("##sends");
+            }
+            ImGui::SetItemTooltip("%d send%s: click to set the levels (also in the Inspector)", sends,
+                                  sends == 1 ? "" : "s");
+            if (ImGui::BeginPopup("##sends")) {
+                ImGui::TextDisabled("Sends of %s", strip.name());
+                for (std::uint8_t i = 0; i < 2; ++i) {
+                    (void)routing::send_row(bus_, engine_, midi_learn_, strip, i, 260.0F * scale);
+                }
+                ImGui::EndPopup();
             }
         }
-        if (selected) {
-            ImGui::PopStyleColor();
-        }
-        ImGui::PopID();
-    };
-
-    // First row: the instrument, or what kind of strip this is (the Master shows its delay there)
-    if (kind == audio::TrackKind::Instrument) {
-        draw_slot_btn(-1, "+ Instrument");
     } else if (const std::uint32_t pdc =
                    kind == audio::TrackKind::Master ? engine_.graph().total_latency_samples() : 0U;
                pdc > 0U) {
         const double sr = std::max(1.0, engine_.transport().sample_rate());
         const double ms = 1000.0 * static_cast<double>(pdc) / sr;
+        ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("PDC %.1f ms", ms);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Plugin delay compensation (%u samples): the whole mix is delayed by the "
                               "slowest plugin path so every track stays in time",
                               static_cast<unsigned>(pdc));
         }
-    } else {
-        ImGui::TextDisabled("%s", kind_badge(kind));
     }
-    end_section(slot_h + spacing);
-    draw_slot_btn(0, "+ FX 1");
-    end_section(slot_h + spacing);
+}
 
-    // M24: output routing (Source and Group strips): Master or a Group (D-016)
-    if (can_send) {
-        if (const core::TrackModel* tm = bus_.model().find_track(tid); tm != nullptr) {
-            const core::ProjectModel& proj = bus_.model();
-            const core::TrackModel* cur = proj.find_track(tm->output_track_id);
-            const std::string label =
-                "Out: " + (tm->output_track_id != 0 && cur != nullptr ? cur->name : "Master");
-            const float arrow = row_h + 2.0F * ImGui::GetStyle().FramePadding.x;
-            ImGui::SetNextItemWidth(inner_w);
-            if (ImGui::BeginCombo("##output", fit_text(label, inner_w - arrow).c_str())) {
-                if (ImGui::Selectable("Master", tm->output_track_id == 0)) {
-                    (void)bus_.set_track_output(tid, 0);
-                }
-                for (const core::TrackModel& g : proj.tracks) {
-                    if (g.kind == core::TrackCategory::Group &&
-                        proj.can_route_to(tid, g.track_id)) {
-                        ImGui::PushID(static_cast<int>(g.track_id));
-                        if (ImGui::Selectable(g.name.c_str(), tm->output_track_id == g.track_id)) {
-                            (void)bus_.set_track_output(tid, g.track_id);
-                        }
-                        ImGui::PopID();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s\nWhere this strip's output goes: the Master or a Group track", label.c_str());
-            }
-        }
-    }
-    if (rows_.output) {
-        end_section(row_h + spacing);
-    }
-
-    // M17: recording input, arm, monitoring and input level (Audio tracks)
-    if (kind == audio::TrackKind::Audio) {
-        draw_input_block(tid, inner_w);
-    }
-    if (rows_.input) {
-        end_section(2.0F * (row_h + spacing) + 10.0F * scale + spacing);
-    }
-
-    if (can_send) {
-        for (std::uint8_t s_idx = 0; s_idx < 2; ++s_idx) {
-            const audio::SendSlot& slot = strip.send(s_idx);
-            if (slot.target_aux_id == 0) {
-                continue;
-            }
-            const audio::ChannelStrip* aux = engine_.graph().find_strip(slot.target_aux_id);
-            const char* aux_name = aux != nullptr ? aux->name() : "Aux";
-
-            ImGui::PushID(100 + s_idx);
-            const bool en = slot.enabled.load(std::memory_order_relaxed);
-            const bool pre = slot.pre_fader.load(std::memory_order_relaxed);
-            float send_db = slot.gain_db.load(std::memory_order_relaxed);
-
-            char en_lbl[12];
-            std::snprintf(en_lbl, sizeof(en_lbl), "S%u", static_cast<unsigned>(s_idx + 1));
-            if (small_toggle(en_lbl, en, palette::kAuxTrack, ImVec2(26.0F * scale, 0.0F))) {
-                bus_.configure_send(tid, s_idx, slot.target_aux_id, send_db, pre, !en, false);
-                engine_.submit_command(audio::EngineCommand::make_send_enabled(tid, s_idx, !en));
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Send %u -> %s (%s)", static_cast<unsigned>(s_idx + 1), aux_name,
-                                  en ? "Enabled" : "Bypassed");
-            }
-            ImGui::SameLine(0.0F, 2.0F * scale);
-            if (small_toggle(pre ? "Pre" : "Pst", pre, palette::kAccentDim,
-                             ImVec2(30.0F * scale, 0.0F))) {
-                bus_.configure_send(tid, s_idx, slot.target_aux_id, send_db, !pre, en, false);
-                engine_.submit_command(audio::EngineCommand::make_send_pre_fader(tid, s_idx, !pre));
-            }
-            ImGui::SameLine(0.0F, 2.0F * scale);
-            ImGui::SetNextItemWidth(inner_w - 60.0F * scale);
-            if (ImGui::SliderFloat("##send_db", &send_db, audio::ChannelStrip::kMinGainDb,
-                                   audio::ChannelStrip::kMaxGainDb, "%.0f")) {
-                bus_.configure_send(tid, s_idx, slot.target_aux_id, send_db, pre, en, true);
-                engine_.submit_command(
-                    audio::EngineCommand::make_send_gain_db(tid, s_idx, send_db));
-            }
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                bus_.break_coalescing();
-            }
-            {
-                auto hooks = widgets::number_hooks("%.1f dB");
-                hooks.menu_extra = midi_learn_menu(
-                    midi_learn_, bus_, {core::AutomationTargetKind::SendGain, tid, static_cast<int>(s_idx), 0});
-                if (widgets::value_context_menu("##send_ctx", &send_db,
-                                                audio::ChannelStrip::kMinGainDb,
-                                                audio::ChannelStrip::kMaxGainDb, 0.0F, &hooks)) {
-                    bus_.break_coalescing();
-                    bus_.configure_send(tid, s_idx, slot.target_aux_id, send_db, pre, en, false);
-                    engine_.submit_command(
-                        audio::EngineCommand::make_send_gain_db(tid, s_idx, send_db));
-                }
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Send to %s: %.1f dB (%s)", aux_name,
-                                  static_cast<double>(send_db), pre ? "Pre-Fader" : "Post-Fader");
-            }
-            ImGui::PopID();
-        }
-    }
-
-    if (rows_.sends > 0) {
-        end_section(static_cast<float>(rows_.sends) * (row_h + spacing));
-    }
-
+void MixerView::draw_pan(audio::ChannelStrip& strip, float width, float diameter, bool label) {
+    const std::uint32_t tid = strip.track_id();
     float pan = strip.pan();
     widgets::KnobExtras pan_extras;
     pan_extras.hooks.format = [](float v, char* buf, std::size_t size) {
@@ -590,7 +574,9 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
     };
     pan_extras.hooks.menu_extra = midi_learn_menu(
         midi_learn_, bus_, {core::AutomationTargetKind::StripPan, tid, -1, 0});
-    if (widgets::knob("Pan", &pan, -1.0F, 1.0F, 0.0F, "%.2f", 30.0F * scale, &pan_extras)) {
+    pan_extras.width = width;
+    pan_extras.no_label = !label; // in a strip: the knob alone; "Pan" and its value show on hover
+    if (widgets::knob("Pan", &pan, -1.0F, 1.0F, 0.0F, "%.2f", diameter, &pan_extras)) {
         if (pan_extras.committed) {
             bus_.break_coalescing();
         }
@@ -600,43 +586,156 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
         }
         engine_.submit_command(audio::EngineCommand::make_strip_pan(tid, pan));
     }
+}
 
-    const float knob_h = 30.0F * scale + ImGui::GetTextLineHeightWithSpacing(); // knob and label
-    ImGui::SameLine(0.0F, 10.0F * scale);
-    ImGui::BeginGroup();
-    ImGui::Dummy(ImVec2(0.0F, std::max(0.0F, 0.5F * (30.0F * scale - row_h) - spacing)));
-    const bool muted = strip.is_muted();
-    if (small_toggle("M", muted, IM_COL32(180, 55, 45, 255), ImVec2(28.0F * scale, 0.0F))) {
-        bus_.set_strip_mute(tid, !muted);
-        engine_.submit_command(audio::EngineCommand::make_strip_mute(tid, !muted));
+void MixerView::draw_strip(audio::ChannelStrip& strip, const Layout& l, float strip_h) {
+    const float scale = ImGui::GetStyle().FontScaleDpi;
+    const Tokens t = live_tokens();
+    const std::uint32_t tid = strip.track_id();
+    const audio::TrackKind kind = strip.kind();
+    const bool is_source =
+        (kind == audio::TrackKind::Instrument || kind == audio::TrackKind::Audio);
+    const bool inspected = device_panel_.selected_track_id() == tid;
+
+    // A card: rounded, a step above the panel; the track shown in the Inspector has an accent edge.
+    ImGui::PushID(static_cast<int>(tid));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, t.card);
+    ImGui::PushStyleColor(ImGuiCol_Border, inspected ? t.accent : t.hairline);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0F * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, inspected ? 1.5F * scale : 1.0F);
+    ImGui::BeginChild("##strip", ImVec2(l.strip_w, strip_h), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float inner_w = ImGui::GetContentRegionAvail().x;
+    ImU32 bar_col = rgba_to_imu32(strip.color_rgba());
+    if (kind == audio::TrackKind::Aux) {
+        bar_col = t.track_aux;
+    } else if (kind == audio::TrackKind::Master) {
+        bar_col = t.track_master;
     }
-    if (is_source) {
-        const bool soloed = strip.is_soloed();
-        ImGui::SameLine(0.0F, 4.0F * scale);
-        if (small_toggle("S", soloed, palette::kAccent, ImVec2(28.0F * scale, 0.0F))) {
-            bus_.set_strip_solo(tid, !soloed);
-            engine_.submit_command(audio::EngineCommand::make_strip_solo(tid, !soloed));
+    dl->AddRectFilled(p0, ImVec2(p0.x + inner_w, p0.y + 3.0F * scale), bar_col, 1.5F * scale);
+    ImGui::Dummy(ImVec2(0.0F, 4.0F * scale));
+
+    // What this strip has that the height left out: the ⋯ button on the name row opens it.
+    const bool has_devices = l.devices_h > 0.0F;
+    const bool has_output = l.output_h > 0.0F && (is_source || kind == audio::TrackKind::Group ||
+                                                  (kind == audio::TrackKind::Master &&
+                                                   engine_.graph().total_latency_samples() > 0U));
+    const bool has_input = kind == audio::TrackKind::Audio;
+    const bool folded_devices = l.fold >= 1 && has_devices;
+    const bool folded_output = l.fold >= 2 && has_output;
+    const bool folded_pan = l.fold >= 3;
+    const bool folded_input = l.fold >= 4 && has_input;
+    const bool more = folded_devices || folded_output || folded_pan || folded_input;
+
+    // Name: click to show the track in the Inspector
+    {
+        const fonts::Scoped strong(fonts::strong(), fonts::kBody);
+        const float line = ImGui::GetTextLineHeight();
+        const float more_w = more ? line + 2.0F * scale : 0.0F;
+        const std::string name = kit::elide(strip.name(), inner_w - more_w);
+        if (ImGui::Selectable((name + "###name").c_str(), false, ImGuiSelectableFlags_None,
+                              ImVec2(inner_w - more_w, line))) {
+            if (kind == audio::TrackKind::Instrument) {
+                engine_.set_active_midi_track_id(tid);
+                device_panel_.select_slot(tid, -1);
+            } else {
+                device_panel_.select_slot(tid, 0);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s\nClick to show it in the Inspector", strip.name());
+        }
+        if (more) {
+            ImGui::SameLine(0.0F, 2.0F * scale);
+            const ImVec2 b0 = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##more", ImVec2(line, line))) {
+                ImGui::OpenPopup("##strip_more");
+            }
+            const bool hov = ImGui::IsItemHovered();
+            if (hov) {
+                dl->AddRectFilled(b0, ImVec2(b0.x + line, b0.y + line), t.raised, 3.0F * scale);
+            }
+            const fonts::Scoped icon(fonts::regular(), fonts::kCaption);
+            const ImVec2 is = ImGui::CalcTextSize(icons::kEllipsis);
+            dl->AddText(ImVec2(std::floor(b0.x + (line - is.x) * 0.5F), std::floor(b0.y + (line - is.y) * 0.5F)),
+                        hov ? t.text : t.text_dim, icons::kEllipsis);
+            ImGui::SetItemTooltip("More of this strip (the Mixer is too short to show it all)");
+        }
+        if (ImGui::BeginPopup("##strip_more")) {
+            const float w = 240.0F * scale;
+            ImGui::TextDisabled("%s", strip.name());
+            if (folded_devices) {
+                kit::caption("Devices");
+                draw_devices(strip, w, l);
+            }
+            if (folded_output) {
+                kit::caption("Output");
+                draw_output(strip, w);
+            }
+            if (folded_input) {
+                kit::caption("Recording input");
+                draw_input_block(tid, w);
+            }
+            if (folded_pan) {
+                draw_pan(strip, w, 32.0F * scale, true);
+            }
+            ImGui::EndPopup();
         }
     }
-    ImGui::EndGroup();
-    end_section(knob_h + spacing);
+    // Every section ends at the same height in all strips, so that knobs and faders line up.
+    float section_end = ImGui::GetCursorPosY();
+    const auto end_section = [&section_end](float height) {
+        section_end += height;
+        ImGui::SetCursorPosY(section_end);
+    };
 
+    if (l.fold < 1 && has_devices) {
+        draw_devices(strip, inner_w, l);
+    }
+    if (l.fold < 1) {
+        end_section(l.devices_h);
+    }
+    if (l.fold < 2 && has_output) {
+        draw_output(strip, inner_w);
+    }
+    if (l.fold < 2) {
+        end_section(l.output_h);
+    }
+    if (l.fold < 4 && has_input) {
+        draw_input_block(tid, inner_w);
+    }
+    if (l.fold < 4) {
+        end_section(l.input_h);
+    }
+    if (l.fold < 3) {
+        draw_pan(strip, inner_w, l.knob, false);
+        end_section(l.pan_h);
+    }
+
+    // Fader with its cap and the gradient meters, centred; the dB value under them. The fader
+    // takes exactly what the sections above and the rows below leave.
     float gain_db = strip.gain_db();
-    const float fader_h = std::max(60.0F * scale, ImGui::GetContentRegionAvail().y -
-                                                      ImGui::GetTextLineHeightWithSpacing());
-    if (ImGui::VSliderFloat("##fader", ImVec2(22.0F * scale, fader_h), &gain_db,
-                            audio::ChannelStrip::kMinGainDb, audio::ChannelStrip::kMaxGainDb, "",
-                            ImGuiSliderFlags_None)) {
-        bus_.set_strip_gain_db(tid, gain_db, true);
+    const float m_w = 6.0F * scale;
+    const float f_w = 20.0F * scale;
+    const float group_w = f_w + 4.0F * scale + m_w * 2.0F + 2.0F * scale;
+    const bool one_row = l.fold >= 5;
+    const float fader_h =
+        std::max(l.min_fader, strip_h - ImGui::GetCursorPosY() - (one_row ? l.bottom_row_h : l.bottom_h));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0F, (inner_w - group_w) * 0.5F));
+    const bool reset = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    if (kit::fader("##fader", &gain_db, audio::ChannelStrip::kMinGainDb, audio::ChannelStrip::kMaxGainDb,
+                   ImVec2(f_w, fader_h))) {
+        // A double-click resets to 0 dB as its own undo step; a drag coalesces.
+        bus_.set_strip_gain_db(tid, gain_db, !reset);
         engine_.submit_command(audio::EngineCommand::make_strip_gain_db(tid, gain_db));
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         bus_.break_coalescing();
-    }
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        gain_db = 0.0F;
-        bus_.set_strip_gain_db(tid, 0.0F, false);
-        engine_.submit_command(audio::EngineCommand::make_strip_gain_db(tid, 0.0F));
     }
     {
         auto hooks = widgets::number_hooks("%.1f dB");
@@ -649,18 +748,83 @@ void MixerView::draw_strip(audio::ChannelStrip& strip, float strip_w, float stri
             engine_.submit_command(audio::EngineCommand::make_strip_gain_db(tid, gain_db));
         }
     }
-    ImGui::SetItemTooltip("%.1f dB", static_cast<double>(gain_db));
+    ImGui::SetItemTooltip("%.1f dB (drag; Shift: fine; double-click: 0 dB; right-click: more)",
+                          static_cast<double>(gain_db));
 
     const audio::MeterSnapshot meter = strip.meter_snapshot();
-    ImGui::SameLine();
-    widgets::level_meter("##meter_l", meter.peak_l, meter.rms_l, ImVec2(9.0F * scale, fader_h));
+    ImGui::SameLine(0.0F, 4.0F * scale);
+    widgets::level_meter("##meter_l", meter.peak_l, meter.rms_l, ImVec2(m_w, fader_h));
     ImGui::SameLine(0.0F, 2.0F * scale);
-    widgets::level_meter("##meter_r", meter.peak_r, meter.rms_r, ImVec2(9.0F * scale, fader_h));
+    widgets::level_meter("##meter_r", meter.peak_r, meter.rms_r, ImVec2(m_w, fader_h));
 
+    // The level in a fixed slot: its digits never move what is around it. Under the fader, or
+    // between M and S on one row when the strip is short.
+    char db_text[16];
     if (gain_db <= audio::ChannelStrip::kMinGainDb) {
-        ImGui::TextDisabled("-inf dB");
+        std::snprintf(db_text, sizeof db_text, "-inf");
     } else {
-        ImGui::Text("%.1f dB", static_cast<double>(gain_db));
+        std::snprintf(db_text, sizeof db_text, "%.1f", static_cast<double>(gain_db));
+    }
+    constexpr const char* kDbWidest = "-00.0";
+    const float slot = kit::readout_width(db_text, kDbWidest);
+    const auto draw_value = [&]() {
+        // Right-aligned in its slot, so the decimal point stays put.
+        const float pad = slot - ImGui::CalcTextSize(db_text).x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + pad);
+        kit::readout(db_text, db_text, t.text_dim);
+        ImGui::SetItemTooltip("Level %s dB", db_text);
+    };
+    const bool muted = strip.is_muted();
+    const auto draw_mute = [&](float w) {
+        if (kit::toggle_pill("M###mute", muted, t.mute, w)) {
+            bus_.set_strip_mute(tid, !muted);
+            engine_.submit_command(audio::EngineCommand::make_strip_mute(tid, !muted));
+        }
+        ImGui::SetItemTooltip(muted ? "Muted: click to hear it" : "Mute");
+    };
+    const auto draw_solo = [&](float w) {
+        const bool soloed = strip.is_soloed();
+        if (kit::toggle_pill("S###solo", soloed, t.solo, w)) {
+            bus_.set_strip_solo(tid, !soloed);
+            engine_.submit_command(audio::EngineCommand::make_strip_solo(tid, !soloed));
+        }
+        ImGui::SetItemTooltip(soloed ? "Soloed: click to unsolo" : "Solo");
+    };
+    const float gap = 4.0F * scale;
+    if (one_row) {
+        const float pill_w = std::min(
+            std::floor((inner_w - slot - gap * 2.0F) / (is_source ? 2.0F : 1.0F)), 30.0F * scale);
+        const float row_w = pill_w * (is_source ? 2.0F : 1.0F) + slot + gap * (is_source ? 2.0F : 1.0F);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0F, (inner_w - row_w) * 0.5F));
+        draw_mute(pill_w);
+        ImGui::SameLine(0.0F, gap);
+        const float row_y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(row_y + (l.row_h - ImGui::GetTextLineHeight()) * 0.5F);
+        draw_value();
+        if (is_source) {
+            ImGui::SameLine(0.0F, gap);
+            ImGui::SetCursorPosY(row_y);
+            draw_solo(pill_w);
+        }
+    } else {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0F, (inner_w - slot) * 0.5F));
+        draw_value();
+        // M / S pills, centred
+        const float pill_w =
+            std::min(is_source ? std::floor((inner_w - 4.0F * scale) * 0.5F) : inner_w, 40.0F * scale);
+        const float pills_w = is_source ? 2.0F * pill_w + gap : pill_w;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0F, (inner_w - pills_w) * 0.5F));
+        draw_mute(pill_w);
+        if (is_source) {
+            ImGui::SameLine(0.0F, gap);
+            draw_solo(pill_w);
+        }
+    }
+    // Layout check: the lowest control against the strip's own bottom and the visible area.
+    {
+        const ImGuiWindow* w = ImGui::GetCurrentWindow();
+        const float bottom = std::min(w->Pos.y + w->Size.y, visible_bottom_);
+        last_cut_px_ = std::max(last_cut_px_, ImGui::GetItemRectMax().y - bottom);
     }
 
     ImGui::EndChild();

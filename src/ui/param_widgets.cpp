@@ -66,7 +66,7 @@ void param_knob(const audio::AudioDevice& device, std::uint32_t id, const char* 
     device.format_param(id, value, text, sizeof text);
     const ImVec2 at(origin.x, ImGui::GetCursorScreenPos().y);
     const float w = ImGui::CalcTextSize(text).x;
-    ImGui::GetWindowDrawList()->AddText(ImVec2(at.x + std::max(0.0F, 0.5F * (cell - w)), at.y), palette::kAccent,
+    ImGui::GetWindowDrawList()->AddText(ImVec2(at.x + std::max(0.0F, 0.5F * (cell - w)), at.y), tokens().accent,
                                         text);
     ImGui::SetCursorScreenPos(at);
     ImGui::Dummy(ImVec2(cell, ImGui::GetTextLineHeight()));

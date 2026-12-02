@@ -41,7 +41,7 @@ It is built **for Linux first**, in C++20, rather than ported to it. It borrows 
 - Timeline with MIDI and audio clips, split / merge / trim, fades, markers and a loop region.
 - Piano Roll with velocity, glide notes, quantize, and controller lanes: pitch bend, aftertouch, mod wheel and any CC.
 - Tempo map with tempo ramps and time-signature changes; MIDI file import and export.
-- **Baccan Player:** play instruments from sound packs and SFZ libraries with one click, always with the names of the people who made them ([docs/PLAYER.md](docs/PLAYER.md)).
+- **Baciccia:** play instruments from sound packs and SFZ libraries with one click, always with the names of the people who made them ([docs/PLAYER.md](docs/PLAYER.md)).
 - **Baccan Sampler:** record or load any sound and play it: slicing, multisample zones, envelopes, filter, modulation and credits for the authors of every sample ([docs/SAMPLER.md](docs/SAMPLER.md)).
 - Built-in multi-wave synth, drum machine, EQ, compressor, reverb, delay and chorus, plus four analyzers with their own editors: spectrum and spectrogram, oscilloscope with zoom and freeze, stereo vectorscope with correlation, and peak / RMS / true-peak meters.
 - Automation you draw or record by moving a knob, and MIDI learn for hardware controllers.
@@ -99,8 +99,8 @@ Other packaging options (Flatpak, Windows plugins, yabridge) are described in [d
 
 The welcome song ("Scrapyard Orbit") loads on the first start: press **Space** to hear it. Then:
 
-1. **File → New**, then **+ MIDI Clip**, and double-click the clip to draw notes in the Piano Roll.
-2. Shape the sound in the **Device Rack** and balance it in the **Mixer**.
+1. **File → New**, then **New MIDI clip** (in the middle of the empty Timeline), and double-click the clip to draw notes in the Piano Roll.
+2. Shape the sound in the **Inspector** and balance it in the **Mixer**.
 3. `Ctrl+S` saves the project; **File → Export Audio…** (`Ctrl+E`) renders the song.
 
 The [user guide](docs/USER_GUIDE.md) goes from here to a finished track.
@@ -141,6 +141,8 @@ Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) fi
 ## License
 
 Baccan Studio is free software released under the **[GNU General Public License v3.0](LICENSE)**.
+
+The interface uses the **[Inter](https://rsms.me/inter/)** typeface by Rasmus Andersson (SIL Open Font License 1.1) and **[Lucide](https://lucide.dev)** icons (ISC; the icons derived from Feather are MIT). Both are bundled; their licences are in [assets/fonts](assets/fonts/README.md).
 
 ## Support the project
 

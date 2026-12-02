@@ -25,8 +25,10 @@ public:
     /// false: the panel starts hidden until something shows it (View menu, "Edit pitch...").
     [[nodiscard]] virtual bool visible_by_default() const { return true; }
 
-    /// Optional toolbar drawn on the same row as the host's Detach/Dock button.
+    /// Optional toolbar drawn on the same row as the host's panel buttons (pop-out and menu).
     virtual void draw_toolbar() {}
+    /// true: the toolbar is the whole panel (no separator, nothing under it).
+    [[nodiscard]] virtual bool toolbar_only() const { return false; }
 
     /// Main contents.
     virtual void draw() = 0;

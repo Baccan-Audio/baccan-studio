@@ -83,6 +83,10 @@ class Studio:
 def compose(studio: Studio, folder: Path) -> Path:
     do = studio.do
     do("settings_set", path="sample_save_dir", value=str(folder / "samples"))
+    # The interface theme, as in Settings > Interface (docs/UI_DESIGN.md).
+    do("settings_set", path="theme", value="daylight")
+    assert "does not take" in studio.refused("settings_set", path="theme", value="neon")
+    do("settings_set", path="theme", value="graphite")
     do("project_new", discard_changes=True)
     do("project_set_title", title="Made over MCP")
     do("transport_set_state", bpm=100, metronome=False, playing=False)
@@ -305,6 +309,40 @@ def presets_and_instruments(studio: Studio, folder: Path) -> None:
     assert studio.read("baccan://presets/library")["total"] == 1
 
 
+def write_layout(config: Path, name: str) -> None:
+    """A saved layout as the application writes it (View > Layouts), in a settings folder."""
+    folder = config / "layouts"
+    folder.mkdir(parents=True, exist_ok=True)
+    layout = {"format": "baccan-layout", "format_version": 1, "name": name, "saved_at": 1764670000,
+              "window": {"width": 1920, "height": 1080}, "work_area": {"width": 1920, "height": 1050},
+              "panels": {"mixer": {"visible": False}}, "imgui_ini": "[Docking][Data]\n"}
+    (folder / "from-a-file.json").write_text(json.dumps(layout))
+    (folder / "broken.json").write_text("{")
+
+
+def layouts(studio: Studio, config: Path) -> None:
+    """Named layouts in a session without a window: listed, renamed and deleted; saving, loading and
+    the reset need the window, and say so."""
+    assert studio.do("layout_list")["count"] == 0
+    write_layout(config, "From a file")
+    listed = studio.do("layout_list")
+    assert listed["count"] == 1 and listed["max"] == 50, listed
+    assert listed["layouts"][0]["panels_hidden"] == ["mixer"], listed
+    assert listed["unreadable"][0]["file"] == "broken.json", listed
+    assert "window" in studio.refused("layout_save", name="Mixing")
+    assert "window" in studio.refused("layout_load", name="From a file")
+    assert "window" in studio.refused("layout_reset")
+    assert "64" in studio.refused("layout_rename", name="From a file", new_name="x" * 65)
+    renamed = studio.do("layout_rename", name="from a FILE", new_name="Mixing")
+    assert renamed["file"] == "mixing.json", renamed
+    assert "no layout named" in studio.refused("layout_delete", name="From a file")
+    studio.do("layout_delete", name="mixing")
+    assert studio.read("baccan://layouts")["count"] == 0
+    window = studio.read("baccan://window")
+    assert window["available"] is False and "headless" in window["reason"], window
+    assert "baccan://window" in studio.refused("settings_set", path="window.width", value=800)
+
+
 def wait_edit(studio: Studio) -> None:
     for _ in range(600):
         state = studio.do("audio_edit_status", wait_ms=50)
@@ -331,6 +369,8 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
         {"id": "r", "tool": "track_create", "args": {"name": "Bounce", "kind": "audio"}},
         {"id": "m", "tool": "clip_create_audio",
          "args": {"track_id": "$r.track_id", "audio_path": str(folder / "cli.wav"), "start_beat": 0}},
+        {"tool": "plugin_load", "args": {"track_id": "$t.track_id", "slot_role": "insert_fx", "slot_index": 0,
+                                         "plugin_id": "baccan.compressor"}},
         {"tool": "project_save", "args": {"path": str(folder / "cli.baccan")}},
     ]
     script = folder / "steps.jsonl"
@@ -364,6 +404,22 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("audio", "info", bounce, clip)
     command("sampler", "add", str(folder / "cli.wav"))
     command("sampler", "add", str(folder / "cli.wav"), str(folder / "missing.wav"), fails=True)
+    command("play-scope")
+    command("play-scope", "clip", track, str(replies[4]["result"]["clip_id"]))
+    command("play-scope", "clip", track, "987654321", fails=True)
+    command("play-scope", "song")
+    command("readings", "--track", track, "--slot", "0")
+    command("readings", "--track", track, "--slot", "0", "--reset")
+    command("readings", "--track", track, "--slot", "3", fails=True)
+    command("bypass", "--track", track, "--slot", "0", "on")
+    command("bypass", "--track", track, "--slot", "-1", "on", fails=True)
+    command("compare", "--track", track, "--slot", "0", "switch")
+    command("compare", "--track", track, "--slot", "0", "status")
+    command("randomize", "--track", track, "--amount", "0.3", "--seed", "9")
+    command("randomize", "--track", track, "--amount", "7", fails=True)
+    command("preset-step", "--track", track, "next")
+    command("preset-step", "--track", track, "--slot", "0", "prev")
+    command("favorite", "baccan.compressor", "Gentle Master Bus Glue")
     command("activity")
     command("activity", "--json")
     command("activity", "--cancel", "987654321", fails=True)
@@ -371,6 +427,19 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("presets", "apply", "nothing/there", fails=True)
     command("instrument", "list", "violins", "legato")
     command("instrument", "load", "nothing/there", fails=True)
+    # Layouts from the command line: the files of a settings folder; saving needs the running app.
+    layout_config = folder / "layout-config"
+    write_layout(layout_config, "Tracking")
+    on_folder = ("--config-dir", str(layout_config), "layout")
+    command(*on_folder, "list")
+    command(*on_folder, "rename", "tracking", "Recording")
+    command(*on_folder, "rename", "nothing", "Other", fails=True)
+    command(*on_folder, "save", "Mixing", fails=True)
+    command(*on_folder, "load", "Recording", fails=True)
+    command(*on_folder, "window")
+    command(*on_folder, "delete", "Recording")
+    command(*on_folder, "delete", "Recording", fails=True)
+    assert not (layout_config / "layouts" / "recording.json").exists()
     # Without a running application and without --headless nothing is silently thrown away.
     lost = subprocess.run([sys.executable, cli[1], "--socket", str(folder / "none.sock"), "status"],
                           capture_output=True, text=True, timeout=60, check=False)
@@ -394,11 +463,13 @@ def main() -> int:
                           HOME=str(folder / "home"),
                           PIPEWIRE_REMOTE="baccan-none", PULSE_SERVER="unix:/nonexistent", JACK_NO_START_SERVER="1")
         (folder / "home").mkdir(exist_ok=True)
-        client = ctl.McpClient(None, binary)
+        config = folder / "session-config"
+        client = ctl.McpClient(None, binary, config_dir=str(config))
         studio = Studio(client)
         try:
             song = compose(studio, folder)
             presets_and_instruments(studio, folder)
+            layouts(studio, config)
             offered = set(ctl.list_tools(client))
         finally:
             client.close()

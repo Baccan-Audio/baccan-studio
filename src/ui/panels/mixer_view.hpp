@@ -50,10 +50,46 @@ private:
     struct Rows {
         bool output = false;
         bool input = false;      ///< the recording block of Audio tracks
-        int sends = 0;           ///< most sends configured on one strip
+        int devices = 0;         ///< most device lines (instrument, inserts, "+") on one strip
+    };
+    /// Sizes of a strip at the current UI scale. Every section has a fixed height, so the same
+    /// parts line up across the mixer and the fader takes exactly what is left.
+    struct Layout {
+        float strip_w = 0.0F;
+        float row_h = 0.0F;
+        float slot_h = 0.0F;    ///< a device line
+        float knob = 0.0F;      ///< pan knob diameter
+        float head_h = 0.0F;    ///< padding, colour bar, name
+        float devices_h = 0.0F; ///< the device list (0 when no strip has one)
+        float output_h = 0.0F;  ///< output and sends row (0 when no strip has one)
+        float input_h = 0.0F;   ///< the recording block of Audio tracks (0 when there is none)
+        float pan_h = 0.0F;
+        float bottom_h = 0.0F;  ///< under the fader: dB value, M / S, padding
+        float min_fader = 0.0F;
+        float bottom_row_h = 0.0F; ///< the same on one row (M, the value, S)
+        /// Sections left out to fit the height (they move to the strip's ⋯ menu), in this
+        /// order: 1 the device list, 2 output and sends, 3 the pan knob, 4 the recording block;
+        /// 5 puts the dB value between M and S on one row.
+        int fold = 0;
     };
     [[nodiscard]] Rows rows_needed() const;
-    void draw_strip(audio::ChannelStrip& strip, float strip_w, float strip_h);
+    [[nodiscard]] static int device_rows(const audio::ChannelStrip& strip);
+    /// The sizes for strips `strip_h` tall, with the sections that do not fit folded away.
+    [[nodiscard]] Layout layout(float strip_h) const;
+    [[nodiscard]] static float strip_height(const Layout& l, int fold);
+    void draw_strip(audio::ChannelStrip& strip, const Layout& layout, float strip_h);
+    /// The parts of a strip that can fold away, drawn `width` wide (in the strip or its ⋯ menu).
+    void draw_devices(audio::ChannelStrip& strip, float width, const Layout& l);
+    void draw_output(audio::ChannelStrip& strip, float width);
+    void draw_pan(audio::ChannelStrip& strip, float width, float diameter, bool label);
+
+public:
+    /// Layout check (tests): on the last frame, how far the lowest control of a strip reached
+    /// past the visible bottom of the Mixer (<= 0: everything visible), and the fold level used.
+    [[nodiscard]] float last_cut_px() const noexcept { return last_cut_px_; }
+    [[nodiscard]] int last_fold() const noexcept { return last_fold_; }
+
+private:
     void draw_input_block(std::uint32_t track_id, float width);
 
     audio::AudioEngine& engine_;
@@ -67,6 +103,9 @@ private:
     [[nodiscard]] std::string input_label(const core::TrackInputModel& in);
     [[nodiscard]] std::string input_port(int channel); ///< capture port of engine input `channel`, or empty
     Rows rows_;
+    float last_cut_px_ = 0.0F;
+    int last_fold_ = 0;
+    float visible_bottom_ = 0.0F; ///< screen y of the bottom of the visible strip area (this frame)
     std::unordered_map<std::uint32_t, std::array<float, 2>> recent_input_peaks_; ///< per track, decaying
     void refresh_capture_ports();
     std::vector<audio::ChannelStrip*> strip_snapshot_; ///< Per-frame copy, see draw()

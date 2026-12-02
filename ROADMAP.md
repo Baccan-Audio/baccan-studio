@@ -4,7 +4,7 @@
 > Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-11-25 · **Current milestone:** **M23 — Expressive editing** (`v0.4.0-alpha.4`); M22 done (`v0.4.0-alpha.2`), VST3 controllers on `main` (`v0.4.0-alpha.3`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
+**Last updated:** 2026-12-02 (window and layouts) · **Current milestone:** **M23 — Expressive editing** (`v0.4.0-alpha.4`); M22 done (`v0.4.0-alpha.2`), VST3 controllers on `main` (`v0.4.0-alpha.3`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
 
 ## Legend
 
@@ -77,9 +77,9 @@ flowchart LR
 | M23 — Expressive editing: glide (slide) notes, "Reset" and "Type value" on every control, merge clips | `v0.4.0-alpha.4` | 🟡 current (implemented, release checks pending) |
 | M27, M28 — Generative AI inside the app (ACE-Step) | — | 🔴 removed (2026-11-30, D-027) |
 | M30 — Baccan Sampler (one sampling engine, first face) | unreleased | 🟡 implemented; not tried by hand or heard |
-| M31 — Preset player (name TBD) and sound packs on the same engine | unreleased | 🟡 implemented; not heard |
+| M31 — Preset player (Baciccia) and sound packs on the same engine | unreleased | 🟡 implemented; not heard |
 | M32 — Sound catalogue, first packs and authoring tools | unreleased | 🟡 catalogue done; packs and tools planned |
-| Third-party instruments: preset library and instrument definitions (D-028) | unreleased | 🟡 implemented and tested; a Kontakt capture not yet tried by hand |
+| Third-party instruments: preset library and instrument definitions (D-028) | unreleased | 🟡 implemented and tested; a Kontakt capture to be confirmed by ear |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -600,7 +600,7 @@ The pad sample slot of the drum machine (listed in M9) had no caller, so any WAV
 - [x] **UI:** pad editor in the Device Rack (load, Browser drag and drop, clear, audition, file name)
 - [x] **MCP / CLI:** `drums_set_pad_sample`, `drums_clear_pad_sample`, `baccan://drums/pads`, `baccan_ctl.py drums`
 - [ ] Root-key detection
-- [ ] Push the `baccan-drums` commit (branch `pad-samples`, local only) before the superproject pointer is pushed
+- [x] Push the `baccan-drums` commit before the superproject pointer is pushed
 
 ### Acceptance — M29
 
@@ -696,7 +696,7 @@ slicing on a worker thread, opening the sampler window floating at a larger size
 
 ---
 
-## M31 — Preset player on the sampling engine, sound packs (unreleased; the player's name is TBD)
+## M31 — Preset player on the sampling engine, sound packs (unreleased; shown as Baciccia)
 
 The second face of the M30 engine: pick a sound, tweak a few controls, play. No zone editing. See [docs/PLAYER.md](docs/PLAYER.md), D-026.
 
@@ -708,7 +708,7 @@ The second face of the M30 engine: pick a sound, tweak a few controls, play. No 
 - [x] **SFZ subset import** (`sample`, key and velocity ranges, `pitch_keycenter`, `tune` / `transpose`, `volume`, `pan`,
   `offset` / `end`, loop opcodes, `loop_mode`, `seq_length` / `seq_position`, `group` / `off_by`, amp envelope;
   also `lorand` / `hirand`); unsupported opcodes are reported, never ignored silently
-- [x] **Player instrument** (name TBD): browse packs and instruments, a small set of self-describing macro parameters,
+- [x] **Player instrument** (shown as Baciccia, id `baccan.player`): browse packs and instruments, a small set of self-describing macro parameters,
   per-instrument defaults and presets; the project stores the pack reference and embeds the used samples in `.baccan`
 - [x] **Packs are never kept in git** (neither this repository nor the submodules); user packs live in the data folder
 - [x] MCP / CLI: list packs and instruments, load one, resource with the author, source and licence of every sample in use
@@ -749,6 +749,51 @@ project's audio off the main thread.
 - [x] Every catalogued instrument loads, and every preset renders offline without clipping or silence
 - [ ] A folder of named samples becomes a playable pack without editing any file by hand
 - [ ] Every shipped sample has a named author, a verifiable source and its licence in the manifest; a script checks all three
+
+---
+
+## Interface redesign (unreleased)
+
+Study: [docs/UI_STUDY.md](docs/UI_STUDY.md) (stay on Dear ImGui, redesign in stages); the maintainer's decisions override it (two themes from the start, nothing cut off, a panel menu instead of *Float / Detach*). Design rules: [docs/UI_DESIGN.md](docs/UI_DESIGN.md).
+
+- [x] **Stage 0, performance:** lighter drags (no project copy per mouse move, graph re-sync at most every 50 ms), Master analysis O(1) per sample on its own thread, no redraw when nothing changes, mixer culling, Vulkan buffers in 1 MiB steps; measured before / after
+- [x] **Stage 1, design system:** theme tokens, Graphite and Daylight (Settings, MCP / CLI, tests), Inter + Lucide bundled, the kit (icon button, pill, segmented, adaptive tabs, card, fader, knob, meter), every panel and the `baccan-fx` editors on tokens, overflow fixes and a layout check (`BACCAN_CHECK_OVERFLOW`)
+- [x] **Stage 2:** main window (transport, panel chrome, track headers, mixer strips, inspector instead of the floating Device Rack), responsive rules, first-run state
+- [x] **Stage 3:** first-party editors: shared header (presets, A/B, randomise, bypass), the Bus Compressor's designed editor, parameter cards for the synth, drums, reverb, delay and chorus
+- [x] **Bypass from the lists:** a power button on every effect's line in the Mixer and row in the Inspector (branch `ui-bypass`)
+- [ ] Bypass follow-ups: VST3 and sandboxed effects are not reset when turned back on (an old tail can play); bypassing a plugin that adds latency changes the delay compensation while playing (decide whether to keep it fixed)
+- [ ] Stage 3 leftovers: the Sampler and Player panels' toolbars, a drawn keyboard in the synth editor
+- [ ] Push the `baccan-fx` commits (local `main`) before the superproject pointer is pushed
+- [ ] Tried by hand: real mouse, real display, both themes, 125 / 150 % scale
+
+## Window and layouts (unreleased)
+
+Asked on 2026-12-02: restore the window's size (and the last layout) at every start, and let the
+user keep favourite layouts under names of their own. Old saved arrangements are not reset
+automatically. Details: [docs/UI_WINDOWING.md](docs/UI_WINDOWING.md#the-main-window-opens-as-it-was-left).
+
+- [x] The main window's size, maximised / full-screen state and position (not on Wayland) kept in
+  `settings.json` and restored at start, clamped to the displays there are; the scripted
+  `BACCAN_WINDOW_SIZE` and `--reset-layout` win over it
+- [x] Named layouts: save, list, load (at a frame boundary, dock sizes scaled to the window),
+  rename, delete, update with the current arrangement, reset to the default; one file each under
+  `layouts/`, written atomically, damaged files skipped with a reason, at most 50
+- [x] *View → Layouts*, the Save and Manage dialogs, links in Settings → Interface → Layout
+- [x] MCP `layout_*` tools, `baccan://layouts`, `baccan://window`; CLI `baccan_ctl.py layout ...`
+- [ ] Tried by hand on a real desktop: a compositor that maximises, several monitors, a monitor
+  unplugged between two starts, Wayland
+
+### Acceptance — window and layouts
+
+- Two starts on a private configuration folder: the second opens with the first one's window size
+  and arrangement.
+- A layout saved in a large window loads in a small one with the same proportions, nothing cut off,
+  in both themes at 1920 × 1080, 1280 × 800 and 1024 × 700 (100 / 125 / 150 %).
+- Names are validated (empty, too long, `/` `\`, control characters, duplicates ignoring case); a
+  damaged layout file never stops the others; every refusal over MCP says why.
+- `ctest` passes, including `tests/core/test_window_state.cpp`, `tests/core/test_layout_store.cpp`,
+  `tests/ui/test_layouts_ui.cpp`, the layouts case of `tests/ai/test_mcp_audit.cpp` and
+  `tools/test_mcp_song.py`.
 
 ---
 

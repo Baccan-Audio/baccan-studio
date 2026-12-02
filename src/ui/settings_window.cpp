@@ -1,5 +1,8 @@
 #include "ui/settings_window.hpp"
 
+#include "ui/icons.hpp"
+#include "ui/kit.hpp"
+
 #include "core/asset_cache.hpp"
 #include "core/job_registry.hpp"
 #include "core/sample_library.hpp"
@@ -237,7 +240,7 @@ bool SettingsWindow::draw_path_list(const char* id, std::vector<std::string>& pa
         if (exists) {
             ImGui::TextUnformatted(paths[i].c_str());
         } else {
-            ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F), "%s  (missing)",
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger), "%s  (missing)",
                                paths[i].c_str());
         }
         ImGui::PopID();
@@ -336,9 +339,9 @@ void SettingsWindow::draw_audio() {
     const bool live = tel.jack_connected.load() || host_.engine.is_alsa();
     ImGui::Text("Backend: %s", host_.engine.backend_name().c_str());
     if (live) {
-        ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "Running");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().success), "Running");
     } else {
-        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F),
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger),
                            "No audio server: Baccan runs on a simulated clock (no sound).");
         ImGui::PushTextWrapPos(0.0F);
         ImGui::TextDisabled(
@@ -516,7 +519,7 @@ void SettingsWindow::draw_audio() {
     ImGui::Spacing();
     const bool pending = !(audio_edit_ == host_.settings.audio);
     if (pending) {
-        ImGui::TextColored(ImVec4(0.95F, 0.8F, 0.35F, 1.0F), "Unapplied changes");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().warning), "Unapplied changes");
     }
     if (ImGui::Button(pending ? "Apply && restart audio engine" : "Restart audio engine")) {
         host_.settings.audio = audio_edit_;
@@ -591,7 +594,7 @@ void SettingsWindow::draw_midi() {
             }
             ImGui::TableNextColumn();
             if (p.connected) {
-                ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "connected");
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().success), "connected");
             } else {
                 ImGui::TextDisabled(p.physical ? "idle" : "software");
             }
@@ -825,7 +828,7 @@ void SettingsWindow::draw_wine() {
     if (yabridge_.installed()) {
         ImGui::Text("yabridge: %s", yabridge_.yabridgectl.c_str());
     } else {
-        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F), "yabridge not found.");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger), "yabridge not found.");
         ImGui::PushTextWrapPos(0.0F);
         ImGui::TextDisabled("Windows plugins need yabridge (https://github.com/robbert-vdh/yabridge)"
                             " to run on Linux. Install it, then press Refresh.");
@@ -876,9 +879,9 @@ void SettingsWindow::draw_wine() {
             if (!d.supported) {
                 ImGui::TextDisabled("VST2: not supported");
             } else if (d.bridged) {
-                ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "bridged");
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().success), "bridged");
             } else {
-                ImGui::TextColored(ImVec4(0.95F, 0.8F, 0.35F, 1.0F), "not bridged");
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().warning), "not bridged");
                 to_bridge.push_back(d.dir);
             }
         }
@@ -983,10 +986,10 @@ void SettingsWindow::draw_mcp() {
     ImGui::SeparatorText("Unix socket");
     const std::string effective = host_.effective_socket_path().string();
     if (host_.mcp.is_running()) {
-        ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F), "Listening on %s",
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().success), "Listening on %s",
                            host_.mcp.socket_path().c_str());
     } else {
-        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F), "Not listening (%s)",
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger), "Not listening (%s)",
                            effective.c_str());
     }
     std::array<char, 512> buf{};
@@ -1024,7 +1027,7 @@ void SettingsWindow::draw_mcp() {
         }
     }
     if (host_.mcp.is_http_running()) {
-        ImGui::TextColored(ImVec4(0.45F, 0.85F, 0.45F, 1.0F),
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().success),
                            "Listening on http://127.0.0.1:%u/mcp  (SSE: /sse)",
                            static_cast<unsigned>(host_.mcp.http_port()));
         char snippet[256];
@@ -1038,7 +1041,7 @@ void SettingsWindow::draw_mcp() {
             ImGui::SetClipboardText(snippet);
         }
     } else if (m.http_enabled) {
-        ImGui::TextColored(ImVec4(0.95F, 0.55F, 0.35F, 1.0F),
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger),
                            "Not listening (port %u busy?)", static_cast<unsigned>(m.http_port));
     }
     ImGui::EndDisabled();
@@ -1117,9 +1120,24 @@ void SettingsWindow::draw_interface() {
     if (ImGui::Checkbox("Power saving when idle", &s.idle_power_saving)) {
         host_.mark_dirty();
     }
-    help_marker("Redraw at 30 fps when nothing happens and at 10 fps in the background instead of "
-                "the monitor refresh rate. Input, playback and plugin loading restore full speed "
+    help_marker("When nothing moves on screen (stopped, silent, no input) the window is not redrawn "
+                "at all; otherwise it redraws at 30 fps (10 fps in the background) instead of the "
+                "monitor refresh rate. Input, playback and plugin loading restore full speed "
                 "immediately.");
+
+    ImGui::SeparatorText("Theme");
+    {
+        static constexpr std::array<kit::Choice, 2> kThemes = {{
+            {"Graphite", icons::kMoon, "Dark, with a warm accent"},
+            {"Daylight", icons::kSun, "Light"},
+        }};
+        int theme = s.theme == "daylight" ? 1 : 0;
+        if (kit::segmented("##theme", &theme, kThemes, ImGui::GetFontSize() * 14.0F)) {
+            s.theme = theme == 1 ? "daylight" : "graphite";
+            host_.mark_dirty();
+            host_.apply_interface();
+        }
+    }
 
     ImGui::SeparatorText("Scale");
     bool auto_scale = s.ui_scale == 0.0F;
@@ -1142,6 +1160,21 @@ void SettingsWindow::draw_interface() {
     if (ImGui::Button("Reset panel layout")) {
         host_.reset_layout();
     }
+    // Named layouts live in View > Layouts; these open the same dialogs.
+    if (host_.save_layout) {
+        kit::same_line_or_wrap(kit::button_width("Save layout as..."));
+        if (ImGui::Button("Save layout as...")) {
+            host_.save_layout();
+        }
+    }
+    if (host_.manage_layouts) {
+        kit::same_line_or_wrap(kit::button_width("Manage layouts..."));
+        if (ImGui::Button("Manage layouts...")) {
+            host_.manage_layouts();
+        }
+    }
+    help_marker("The window opens at the size and place it had, with the last arrangement of the panels. "
+                "Arrangements you like can be kept under a name: View > Layouts.");
 
     ImGui::SeparatorText("Autosave");
     if (ImGui::Checkbox("Crash-recovery autosave", &s.autosave_enabled)) {

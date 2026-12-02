@@ -16,19 +16,19 @@
 namespace baccan::ui {
 namespace {
 
-constexpr ImU32 kCanvas = IM_COL32(14, 15, 18, 255);
-constexpr ImU32 kLane = IM_COL32(22, 24, 28, 255);
-constexpr ImU32 kWave = IM_COL32(224, 160, 48, 235);
-constexpr ImU32 kOutside = IM_COL32(0, 0, 0, 150);
-constexpr ImU32 kStart = IM_COL32(110, 220, 140, 255);
-constexpr ImU32 kEnd = IM_COL32(235, 100, 90, 255);
-constexpr ImU32 kLoop = IM_COL32(110, 165, 245, 255);
-constexpr ImU32 kLoopFill = IM_COL32(90, 130, 210, 40);
-constexpr ImU32 kPlayhead = IM_COL32(235, 240, 250, 220);
-constexpr ImU32 kText = IM_COL32(200, 204, 212, 255);
-constexpr ImU32 kDimText = IM_COL32(140, 145, 155, 255);
-const ImVec4 kError{0.95F, 0.45F, 0.4F, 1.0F};
-const ImVec4 kGood{0.55F, 0.85F, 0.6F, 1.0F};
+ImU32 kCanvas() { return tokens().canvas; }
+ImU32 kLane() { return tokens().frame; }
+ImU32 kWave() { return with_alpha(tokens().accent, 235.0F / 255.0F); }
+ImU32 kOutside() { return with_alpha(tokens().canvas, 150.0F / 255.0F); }
+ImU32 kStart() { return tokens().success; }
+ImU32 kEnd() { return tokens().danger; }
+ImU32 kLoop() { return tokens().info; }
+ImU32 kLoopFill() { return with_alpha(tokens().info, 40.0F / 255.0F); }
+ImU32 kPlayhead() { return with_alpha(tokens().playhead, 220.0F / 255.0F); }
+ImU32 kText() { return tokens().text; }
+ImU32 kDimText() { return tokens().text_dim; }
+ImVec4 kError() { return ImGui::ColorConvertU32ToFloat4(tokens().danger); }
+ImVec4 kGood() { return ImGui::ColorConvertU32ToFloat4(tokens().success); }
 const char* const kDropPayload = "BACCAN_WAV_PATH"; // the Browser's
 constexpr double kZeroSearchSeconds = 0.005;
 constexpr std::uint64_t kGestureTag = 0x5350000000000000ULL; // "SP": sampler drags and sliders
@@ -68,7 +68,7 @@ void field(const char* label, float width) {
 
 bool mode_button(const char* label, bool active) {
     if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccentDim);
+        ImGui::PushStyleColor(ImGuiCol_Button, tokens().accent_lo);
     }
     const bool pressed = ImGui::Button(label);
     if (active) {
@@ -470,7 +470,7 @@ void SamplerView::draw_record_controls(const core::TrackModel& t) {
     ImGui::SameLine();
     const bool resampling = record_source_ >= 10;
     if (recording) {
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(190, 50, 45, 255));
+        ImGui::PushStyleColor(ImGuiCol_Button, tokens().record);
         if (ImGui::Button("Stop##record")) {
             stop_recording();
         }
@@ -522,7 +522,7 @@ void SamplerView::draw_empty(const core::TrackModel& t, ImVec2 size) {
     }
     accept_drop();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), kLane, 4.0F);
+    dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), kLane(), 4.0F);
     const char* lines[] = {"Drop an audio file here, or click to load one.",
                            "Record from an input or the mix, or send an audio clip from the Timeline",
                            "(right-click the clip, Send to Sampler)."};
@@ -531,7 +531,7 @@ void SamplerView::draw_empty(const core::TrackModel& t, ImVec2 size) {
     dl->PushClipRect(at, ImVec2(at.x + size.x, at.y + size.y), true);
     for (const char* text : lines) {
         const float w = ImGui::CalcTextSize(text).x;
-        dl->AddText(ImVec2(at.x + std::max(6.0F, 0.5F * (size.x - w)), y), kDimText, text);
+        dl->AddText(ImVec2(at.x + std::max(6.0F, 0.5F * (size.x - w)), y), kDimText(), text);
         y += line;
     }
     dl->PopClipRect();
@@ -593,9 +593,9 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
         wave_rect_ = {at.x, at.y, end_corner.x, end_corner.y};
         ImGui::InvisibleButton("##missing_wave", size);
         accept_drop();
-        dl->AddRectFilled(at, end_corner, kLane, 4.0F);
+        dl->AddRectFilled(at, end_corner, kLane(), 4.0F);
         const std::string text = "Missing audio: " + zone.audio_path;
-        dl->AddText(ImVec2(at.x + 8.0F * scale, at.y + 8.0F * scale), IM_COL32(235, 90, 80, 255), text.c_str());
+        dl->AddText(ImVec2(at.x + 8.0F * scale, at.y + 8.0F * scale), tokens().danger, text.c_str());
         return;
     }
     const std::uint64_t frames = zone.buffer->frame_count();
@@ -737,9 +737,9 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
     accept_drop();
 
     // ---- Picture -------------------------------------------------------------------------------
-    dl->AddRectFilled(at, end_corner, kCanvas);
+    dl->AddRectFilled(at, end_corner, kCanvas());
     dl->PushClipRect(at, end_corner, true);
-    dl->AddRectFilled(at, end_corner, kLane);
+    dl->AddRectFilled(at, end_corner, kLane());
     const float middle = at.y + 0.5F * size.y;
     const float half = 0.47F * size.y;
     for (float px = 0.0F; px < size.x; px += 1.0F) {
@@ -755,9 +755,9 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
         const float hi = std::clamp(std::max(lhi, rhi), -1.0F, 1.0F);
         const float y0 = middle - hi * half;
         dl->AddRectFilled(ImVec2(at.x + px, y0), ImVec2(at.x + px + 1.0F, std::max(middle - lo * half, y0 + 1.0F)),
-                          kWave);
+                          kWave());
     }
-    dl->AddLine(ImVec2(at.x, middle), ImVec2(end_corner.x, middle), IM_COL32(255, 255, 255, 26));
+    dl->AddLine(ImVec2(at.x, middle), ImVec2(end_corner.x, middle), ink(26));
 
     const auto upright = [&](std::uint64_t frame, ImU32 colour, const char* label, bool top) {
         const float x = x_of_frame(static_cast<double>(frame));
@@ -772,7 +772,7 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
         const float y = top ? at.y + 1.0F : end_corner.y - h - 1.0F;
         const float x0 = left ? inner - w : inner;
         dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + h), colour, 2.0F);
-        dl->AddText(ImVec2(x0 + 3.0F * scale, y), IM_COL32(10, 10, 12, 255), label);
+        dl->AddText(ImVec2(x0 + 3.0F * scale, y), text_on(colour), label);
     };
     if (mode_ == Mode::Slice) {
         for (const core::SampleSlotModel& s : t.instrument->samples) {
@@ -782,24 +782,24 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
             const core::ZonePoints p = core::resolve_zone_points(s.zone, frames);
             if (s.slot == zone.slot) {
                 dl->AddRectFilled(ImVec2(x_of_frame(static_cast<double>(p.start)), at.y),
-                                  ImVec2(x_of_frame(static_cast<double>(p.end)), end_corner.y), kLoopFill);
+                                  ImVec2(x_of_frame(static_cast<double>(p.end)), end_corner.y), kLoopFill());
             }
             const std::string name = core::note_name(s.zone.key_low);
-            upright(p.start, s.slot == zone.slot ? kStart : palette::kAccent, name.c_str(), false);
+            upright(p.start, s.slot == zone.slot ? kStart() : tokens().accent, name.c_str(), false);
         }
     } else {
         const float xs = x_of_frame(static_cast<double>(points.start));
         const float xe = x_of_frame(static_cast<double>(points.end));
         if (xs > at.x) {
-            dl->AddRectFilled(at, ImVec2(xs, end_corner.y), kOutside);
+            dl->AddRectFilled(at, ImVec2(xs, end_corner.y), kOutside());
         }
         if (xe < end_corner.x) {
-            dl->AddRectFilled(ImVec2(std::max(xe, at.x), at.y), end_corner, kOutside);
+            dl->AddRectFilled(ImVec2(std::max(xe, at.x), at.y), end_corner, kOutside());
         }
         if (looped) {
             const float ls = x_of_frame(static_cast<double>(points.loop_start));
             const float le = x_of_frame(static_cast<double>(points.loop_end));
-            dl->AddRectFilled(ImVec2(ls, at.y), ImVec2(le, end_corner.y), kLoopFill);
+            dl->AddRectFilled(ImVec2(ls, at.y), ImVec2(le, end_corner.y), kLoopFill());
             const double xf = std::min<double>(
                 {zone.zone.crossfade_ms * 0.001 * zone.buffer->sample_rate,
                  static_cast<double>(points.loop_start - points.start),
@@ -808,14 +808,14 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
                 // A shaded ramp: how the lead-in to the loop start fades in over the loop's end.
                 const float xx = x_of_frame(static_cast<double>(points.loop_end) - xf);
                 dl->AddTriangleFilled(ImVec2(xx, end_corner.y), ImVec2(le, at.y), ImVec2(le, end_corner.y),
-                                      IM_COL32(110, 165, 245, 60));
-                dl->AddLine(ImVec2(xx, end_corner.y), ImVec2(le, at.y), kLoop, 1.5F * scale);
+                                      with_alpha(tokens().info, 60.0F / 255.0F));
+                dl->AddLine(ImVec2(xx, end_corner.y), ImVec2(le, at.y), kLoop(), 1.5F * scale);
             }
-            upright(points.loop_start, kLoop, "Loop", true);
-            upright(points.loop_end, kLoop, "Loop end", true);
+            upright(points.loop_start, kLoop(), "Loop", true);
+            upright(points.loop_end, kLoop(), "Loop end", true);
         }
-        upright(points.start, kStart, zone.zone.reverse ? "End (reversed)" : "Start", false);
-        upright(points.end, kEnd, zone.zone.reverse ? "Start" : "End", false);
+        upright(points.start, kStart(), zone.zone.reverse ? "End (reversed)" : "Start", false);
+        upright(points.end, kEnd(), zone.zone.reverse ? "Start" : "End", false);
     }
     if (const audio::AudioDevice* dev = device()) {
         std::uint32_t playing = 0;
@@ -824,7 +824,7 @@ void SamplerView::draw_waveform(const core::TrackModel& t, const core::SampleSlo
             const core::SampleSlotModel* s = t.instrument->find_sample(playing);
             if (s != nullptr && s->audio_path == zone.audio_path) {
                 const float x = x_of_frame(frame);
-                dl->AddLine(ImVec2(x, at.y), ImVec2(x, end_corner.y), kPlayhead, 1.0F);
+                dl->AddLine(ImVec2(x, at.y), ImVec2(x, end_corner.y), kPlayhead(), 1.0F);
             }
         }
     }
@@ -1107,7 +1107,7 @@ void SamplerView::draw_slice_controls(const core::TrackModel& t) {
                               "fall where the slices are at the project tempo");
     }
     flow(90.0F * scale);
-    ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccentDim);
+    ImGui::PushStyleColor(ImGuiCol_Button, tokens().accent_lo);
     if (ImGui::Button("Slice")) {
         slice_now();
     }
@@ -1214,38 +1214,38 @@ void SamplerView::draw_zone_map(const core::TrackModel& t, ImVec2 size) {
         release_audition();
     }
 
-    dl->AddRectFilled(at, corner, kLane);
+    dl->AddRectFilled(at, corner, kLane());
     dl->PushClipRect(at, corner, true);
     for (int key = 0; key < 128; ++key) {
         if (black_key(key)) {
             dl->AddRectFilled(ImVec2(at.x + key * key_w, at.y), ImVec2(at.x + (key + 1) * key_w, corner.y),
-                              IM_COL32(0, 0, 0, 40));
+                              tokens().shadow);
         }
         if (key % 12 == 0) {
             dl->AddLine(ImVec2(at.x + key * key_w, at.y), ImVec2(at.x + key * key_w, corner.y),
-                        IM_COL32(255, 255, 255, 30));
+                        ink(30));
             const std::string name = core::note_name(key);
-            dl->AddText(ImVec2(at.x + key * key_w + 2.0F, corner.y - ImGui::GetTextLineHeight()), kDimText,
+            dl->AddText(ImVec2(at.x + key * key_w + 2.0F, corner.y - ImGui::GetTextLineHeight()), kDimText(),
                         name.c_str());
         }
     }
     for (const core::SampleSlotModel& s : t.instrument->samples) {
         const ImVec4 r = rect_of(s.zone);
         const bool chosen = s.slot == zone_id_;
-        const ImU32 fill = s.missing()  ? IM_COL32(235, 90, 80, 50)
-                           : chosen     ? IM_COL32(224, 160, 48, 110)
-                                        : IM_COL32(224, 160, 48, 45);
+        const ImU32 fill = s.missing()  ? with_alpha(tokens().danger, 50.0F / 255.0F)
+                           : chosen     ? with_alpha(tokens().accent, 110.0F / 255.0F)
+                                        : with_alpha(tokens().accent, 45.0F / 255.0F);
         dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z, r.w), fill);
-        dl->AddRect(ImVec2(r.x, r.y), ImVec2(r.z, r.w), chosen ? palette::kAccent : palette::kAccentDim, 0.0F,
+        dl->AddRect(ImVec2(r.x, r.y), ImVec2(r.z, r.w), chosen ? tokens().accent : tokens().accent_lo, 0.0F,
                     chosen ? 2.0F * scale : 1.0F);
         if (r.z - r.x > 24.0F * scale && r.w - r.y > ImGui::GetTextLineHeight()) {
             dl->PushClipRect(ImVec2(r.x, r.y), ImVec2(r.z, r.w), true);
-            dl->AddText(ImVec2(r.x + 3.0F * scale, r.y + 1.0F), kText, s.name.c_str());
+            dl->AddText(ImVec2(r.x + 3.0F * scale, r.y + 1.0F), kText(), s.name.c_str());
             dl->PopClipRect();
         }
         const float root_x = at.x + (s.zone.root_key + 0.5F) * key_w;
         if (chosen) {
-            dl->AddLine(ImVec2(root_x, r.y), ImVec2(root_x, r.w), kStart, 1.0F);
+            dl->AddLine(ImVec2(root_x, r.y), ImVec2(root_x, r.w), kStart(), 1.0F);
         }
     }
     dl->PopClipRect();
@@ -1317,20 +1317,20 @@ void SamplerView::draw_keyboard(const core::TrackModel& t, ImVec2 size) {
             if (black_key(note) != black || r.z <= r.x) {
                 continue;
             }
-            ImU32 colour = black ? IM_COL32(34, 35, 40, 255) : IM_COL32(205, 208, 214, 255);
+            ImU32 colour = black ? tokens().key_black : tokens().key_white;
             if (mapped(note)) {
-                colour = black ? IM_COL32(110, 80, 30, 255) : IM_COL32(238, 205, 140, 255);
+                colour = black ? mix(tokens().key_black, tokens().accent, 0.45F) : mix(tokens().key_white, tokens().accent, 0.4F);
             }
             if (chosen != nullptr && note == chosen->zone.root_key) {
-                colour = black ? IM_COL32(50, 150, 90, 255) : kStart;
+                colour = black ? mix(tokens().key_black, kStart(), 0.55F) : kStart();
             }
             if (auditioning_ == note) {
-                colour = palette::kAccent;
+                colour = tokens().accent;
             }
             dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.z - 1.0F, r.w), colour, 2.0F);
             if (!black && note % 12 == 0) {
                 const std::string name = core::note_name(note);
-                dl->AddText(ImVec2(r.x + 2.0F, r.w - ImGui::GetTextLineHeight()), IM_COL32(40, 42, 48, 255),
+                dl->AddText(ImVec2(r.x + 2.0F, r.w - ImGui::GetTextLineHeight()), text_on(colour),
                             name.c_str());
             }
         }
@@ -1367,7 +1367,7 @@ void SamplerView::draw() {
         ImGui::InvisibleButton("##nothing", size);
         accept_drop();
         if (!message_.empty()) {
-            ImGui::TextColored(message_is_error_ ? kError : kGood, "%s", message_.c_str());
+            ImGui::TextColored(message_is_error_ ? kError() : kGood(), "%s", message_.c_str());
         }
         return;
     }
@@ -1431,7 +1431,7 @@ void SamplerView::draw() {
         draw_keyboard(latest, ImVec2(width, keyboard));
     }
     if (!message_.empty()) {
-        ImGui::TextColored(message_is_error_ ? kError : kGood, "%s", message_.c_str());
+        ImGui::TextColored(message_is_error_ ? kError() : kGood(), "%s", message_.c_str());
         ImGui::SetItemTooltip("%s", message_.c_str());
     }
 }
@@ -1457,7 +1457,7 @@ void SamplerView::draw_sample_line(const core::SampleSlotModel& zone) {
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->PushClipRect(at, ImVec2(at.x + width, at.y + ImGui::GetTextLineHeight()), true);
-    dl->AddText(at, kDimText, text.c_str());
+    dl->AddText(at, kDimText(), text.c_str());
     dl->PopClipRect();
 }
 

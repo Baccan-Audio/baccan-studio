@@ -7,6 +7,127 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+### The preset player is called Baciccia
+
+- The instrument that plays sound packs and SFZ libraries is now shown as **Baciccia** (a Genoese
+  nickname, chosen by the maintainer): in the Inspector, the View menu, the Browser, the new track's
+  name, the guide and the MCP / CLI descriptions. Its id `baccan.player`, file formats and tool
+  names are unchanged, so earlier projects open as they were (their tracks keep the names they had).
+
+### Switch any effect off and on from the lists
+
+- Every effect, whatever its format, has a **power button** on its line in the Mixer strip and on its
+  row in the Inspector's effects list: bypass it and turn it back on without opening or removing it
+  (one undo step each, saved with the project; disabled on a frozen track). A bypassed effect is
+  dimmed, and the Inspector row says *Bypassed*.
+
+### Window and layouts
+
+- **The window opens as it was left:** its size, whether it was maximised or full screen, and its
+  position where the platform allows it (not on Wayland), kept in `settings.json` (`window`) and
+  brought onto a display that is there (a saved size larger than the screen, a monitor that is gone,
+  a different scale). The first start opens as before; `BACCAN_WINDOW_SIZE` and `--reset-layout`
+  ignore the saved state. Read it over MCP (`baccan://window`) or `baccan_ctl.py layout window`.
+- **Named layouts (View → Layouts):** save the arrangement of the panels under a name (dock tree and
+  sizes, which panels are shown, the ones in their own windows), load one with a click (applied
+  between two frames, scaled to the window as it is), rename, delete, update one with the current
+  arrangement, and *Reset to the default layout*. Up to 50, names up to 64 characters checked as you
+  type; one file each in `layouts/` next to the settings, written atomically; a damaged file is
+  listed with its reason and skipped. Settings → Interface → Layout opens the same dialogs. The last
+  arrangement is still restored at every start, and old arrangements are never reset automatically.
+- **MCP / CLI:** `layout_list`, `layout_save` (`replace: true` to overwrite), `layout_load`,
+  `layout_rename`, `layout_delete`, `layout_reset`, resources `baccan://layouts` and
+  `baccan://window`; `baccan_ctl.py layout list|save|load|rename|delete|reset|window`. A headless
+  session lists, renames and deletes layout files; saving, loading and the reset need the window.
+  Changes are refused over HTTP, as for `settings_set`, which now refuses `window`.
+
+### First-party plugin editors (interface stage 3)
+
+- **One header for every editor**, in the Inspector and in an editor's own window: name, previous /
+  next preset with the preset in use (*Custom* when edited) and a favourite star, **A/B compare**
+  (saved with the project), **randomise**, **bypass** (effects; skipped on the audio thread, no
+  latency) and a ⋯ menu. New MCP tools `plugin_set_bypass`, `plugin_compare`, `plugin_randomize`,
+  `plugin_load_preset` with `step`, `plugin_list_presets` with `current` and `favorite`; settings
+  `favorite_presets` and `randomize_amount`; CLI `bypass`, `compare`, `randomize`, `preset-step`,
+  `favorite`.
+- **The Bus Compressor has a designed editor:** a five-second history with the gain reduction from
+  the top (compressor and soft limiter told apart), the transfer curve with the live operating point
+  and draggable threshold and ratio, meters with peak hold and the deepest reduction, a clear mark
+  when a sidechain key drives the detector, and the output's peak, true peak and loudness. The sound
+  is unchanged bit for bit. Readings over MCP (`analyzer_read`) and the CLI (`readings`). Its labels
+  now say what it is: a compressor with a soft (tanh) limiter, not a brickwall limiter.
+- **Inspector:** the compressor, EQ, Voice and analyzers draw their display in place; other devices
+  get one card per parameter group (the Multi-Wave synth's *OSC 1* is one card again) with a picture
+  of what the group does (waveform, filter curve, envelope, reverb tail, echoes, chorus sweep),
+  reflowing 3 → 2 → 1 columns. Clicking a device line scrolls to its editor.
+- **Drum Machine:** pad names wrap onto two lines instead of being cut; Load, Clear and Audition are
+  icon buttons.
+- `baccan_ctl.py`'s headless child now ends with the script (also when a test times out).
+- **Review fixes:** a built-in or CLAP effect turned back on after a bypass starts clean (no old
+  echoes; VST3 and sandboxed ones are not reset yet); a bypassed
+  compressor shows no activity and `analyzer_read` says `bypassed`; undo of randomise, a preset or
+  A/B on a third-party plugin restores its earlier values; randomise leaves output levels alone; the
+  compressor's history has a reduction lane above the levels and the output as a continuous line.
+
+### A redesigned main window (interface stage 2)
+
+- **Transport on one row:** undo / redo, stop / play / record, one block for position, tempo (drag
+  or double-click to type) and metre, then loop, metronome, count-in, punch and automation recording
+  as icons with tooltips. The audio state and the DSP load are two chips at the right (XRuns light
+  the load chip in red; backend, sample rate, block size and frame rate on hover). The second status
+  row is gone. In a narrow window the row folds its least used parts into a menu instead of wrapping.
+- **Panels are tabs:** no triangle and no close button on the dock nodes; pop-out and the panel menu
+  appear at the top right of a panel while the pointer is over it, and a tab's close button while the
+  tab is hovered.
+- **The Inspector** replaces the Device Rack (same panel, right column): the selected track's
+  instrument, effects (with *Add effect*), output and sends, and the selected clip, then the chosen
+  device with its plugin, presets and knobs as before, and the keyboard strip on one row.
+- **Track headers** show the instrument and a small meter; R A M S appear on hover or when on.
+- **Mixer strips** are cards: a compact device list, one pan knob, the fader with its dB value, M / S
+  pills; the sends open from a pill (and are in the Inspector).
+- **Browser:** a search field and filter chips. **Timeline and Piano Roll:** snap as a magnet with
+  its step, loop and zoom as icons, the note tools as icons.
+- **Responsive default layout:** *View → Reset layout* builds it for the window's size: Browser left
+  and Inspector right in wide windows, the Browser beside the Inspector in narrower ones, and
+  everything but the Timeline as tabs under it in small ones. The Piano Roll is a tab beside the
+  Timeline. Layouts saved before are kept; the Transport takes the height of its one row.
+- **An empty song** shows how to start: *New MIDI clip*, *Instrument track*, *Audio track*, *Open a
+  project...*, *Open the demo song*.
+- **Fixed:** the tempo value and the time signature no longer overlap at the start of the Timeline.
+- Every control that moved is listed in [docs/UI_DESIGN.md](docs/UI_DESIGN.md#where-every-control-went).
+
+### Numbers that change no longer move the interface
+
+- **Fixed:** the Transport shook while playing: CPU, XRuns, frame rate and the position counter
+  pushed the controls beside them by a few pixels. All digits are now equally wide and each live
+  value has its own slot; the Master loudness readings and the progress of a background job keep
+  their place too.
+
+### Piano Roll: play one clip, move the playhead, hear the notes
+
+- **New:** *Song / Clip* in the Piano Roll repeats the clip shown there with its track alone (MCP `transport_set_play_scope`, `play_scope` in the project summary, CLI `play-scope`).
+- **New:** click or drag on the Piano Roll's ruler to move the playhead; the Timeline scrolls to it.
+- **New:** notes sound when added, clicked or dragged to another pitch in the grid.
+- **Fixed:** starting from a beat, or repeating a loop, could skip a note that begins exactly there.
+
+### A redesigned interface, stages 0 and 1: faster, two themes, nothing cut off
+
+- **Faster:** idle UI work on a 56-track project fell from about 18 % to 3 % of a core (frames that
+  would not change are no longer drawn; the Master loudness and spectrum analysis runs on its own
+  thread and no longer moves 4096 samples per sample); dragging a clip or a knob costs about a third
+  of what it did (no project copy per mouse move, the audio graph re-synced at most every 50 ms
+  during a drag); mixer strips out of view are not drawn ([docs/UI_DESIGN.md](docs/UI_DESIGN.md)).
+- **Two themes:** Graphite (dark) and Daylight (light), in Settings → Interface → Theme and over
+  MCP / CLI (`settings_set path=theme`). Every colour, including the effect editors', follows it.
+- **Fonts and icons:** Inter and Lucide icons are bundled (licences in `assets/fonts`).
+- **Nothing overflows:** toolbars wrap, long names are shortened with "…" and shown in full on
+  hover, the Browser's tabs turn into icons and then a drop-down instead of hiding behind arrows,
+  the Device Rack's *Presets...* menu moves to the next row in a narrow panel. Sizes now follow the
+  UI-scale setting everywhere (strips and canvases stayed at 100 % while the text grew).
+- **Fewer buttons:** the *Float* / *Detach* / *Dock* button became a panel menu (⋯); the Transport
+  shows icons for play, stop, record, metronome, loop, undo and redo; the Timeline's four
+  *+ Inst / + Audio / + Aux / + Group* buttons became one *+* menu.
+
 ### The window keeps responding, and says what it is doing
 
 - **Background work:** saving, autosave, opening a project, crash recovery, demo songs, Export Audio /
@@ -29,7 +150,8 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 - **New:** an instrument catalogue built from declarative **instrument definitions** (`assets/instrument-definitions/`, plus your own folder): library instruments such as Kontakt's, named from their paths (`instrument_catalog`, `instrument_load`, `instrument_capture`, Browser → *Instruments*, CLI `instrument`). The first time, a person loads the file in the plugin and Baccan captures it; afterwards it loads in one step. One definition ships, for Kontakt libraries installed by Native Access; how to write more: [docs/INSTRUMENT_DEFINITIONS.md](docs/INSTRUMENT_DEFINITIONS.md).
 - `plugin_open_editor` also opens a third-party plugin's own window.
 - **Fixed:** loading a user preset of reFX Nexus (and any VST3 plugin with MIDI controller parameters) wrote its "MIDI CC" parameters back as 0, which silenced it in renders and after reopening the project. Such parameters are no longer saved in presets and are marked `midi_controller` over MCP. `plugin_save_preset` no longer saves a plugin's defaults while it is still loading.
-- Preset files are now `format_version` 2 (parameters without controller stand-ins, optional `meta`); version 1 files still load.
+- **Fixed:** a captured Kontakt instrument came back silent: parameters read before it was loaded were written over its state. With a plugin state, a preset now keeps only the parameters set from Baccan, and applying it replaces the project's settings of that plugin; a VST3 plugin's values and names are re-read when it announces a change.
+- Preset files are now `format_version` 3 (optional `meta`); version 1 and 2 files still load, and when they hold a plugin state only the state is applied.
 
 ### Complete control over MCP and the command line
 

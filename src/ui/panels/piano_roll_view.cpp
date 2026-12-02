@@ -1,5 +1,7 @@
 #include "ui/panels/piano_roll_view.hpp"
 
+#include "ui/icons.hpp"
+#include "ui/kit.hpp"
 #include "ui/theme.hpp"
 
 #include <algorithm>
@@ -81,7 +83,12 @@ void PianoRollView::draw_toolbar() {
         std::snprintf(combo_preview, sizeof(combo_preview), "(No MIDI Clip)");
     }
 
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0F);
+    draw_play_mode_switch();
+    // The clip chooser narrows in a narrow Piano Roll, so the tools stay on fewer rows.
+    const float clip_w = std::clamp(ImGui::GetContentRegionAvail().x * 0.3F, ImGui::GetFontSize() * 8.0F,
+                                    ImGui::GetFontSize() * 14.0F);
+    kit::same_line_or_wrap(clip_w);
+    ImGui::SetNextItemWidth(std::min(clip_w, ImGui::GetContentRegionAvail().x));
     if (ImGui::BeginCombo("##pr_clip_sel", combo_preview)) {
         for (const core::TrackModel& trk : proj.tracks) {
             if (trk.kind != core::TrackCategory::Instrument) {
@@ -105,74 +112,44 @@ void PianoRollView::draw_toolbar() {
         ImGui::EndCombo();
     }
 
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.5F);
-    const char* snap_lbl = "1/4 beat";
-    if (snap_step_beats_ <= 0.0) {
-        snap_lbl = "Snap Off";
-    } else if (std::fabs(snap_step_beats_ - 0.125) < 1e-4) {
-        snap_lbl = "1/8 beat";
-    } else if (std::fabs(snap_step_beats_ - 0.5) < 1e-4) {
-        snap_lbl = "1/2 beat";
-    } else if (std::fabs(snap_step_beats_ - 1.0) < 1e-4) {
-        snap_lbl = "1 beat";
-    }
-    if (ImGui::BeginCombo("Snap", snap_lbl)) {
-        if (ImGui::Selectable("1/8 beat", std::fabs(snap_step_beats_ - 0.125) < 1e-4)) {
-            snap_step_beats_ = 0.125;
-        }
-        if (ImGui::Selectable("1/4 beat", std::fabs(snap_step_beats_ - 0.25) < 1e-4)) {
-            snap_step_beats_ = 0.25;
-        }
-        if (ImGui::Selectable("1/2 beat", std::fabs(snap_step_beats_ - 0.5) < 1e-4)) {
-            snap_step_beats_ = 0.5;
-        }
-        if (ImGui::Selectable("1 beat", std::fabs(snap_step_beats_ - 1.0) < 1e-4)) {
-            snap_step_beats_ = 1.0;
-        }
-        if (ImGui::Selectable("Snap Off", snap_step_beats_ <= 0.0)) {
-            snap_step_beats_ = 0.0;
-        }
-        ImGui::EndCombo();
-    }
+    static constexpr std::array<kit::SnapStep, 4> kSnaps = {{
+        {"1/8 beat", 0.125}, {"1/4 beat", 0.25}, {"1/2 beat", 0.5}, {"1 beat", 1.0}}};
+    kit::same_line_or_wrap(kit::snap_control_width(kSnaps), ImGui::GetStyle().ItemSpacing.x * 2.0F);
+    (void)kit::snap_control("snap", &snap_step_beats_, &last_snap_beats_, kSnaps);
 
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0F);
-    ImGui::SliderFloat("Zoom", &pixels_per_beat_, 20.0F, 240.0F, "%.0f px");
+    kit::same_line_or_wrap(kit::zoom_buttons_width(), ImGui::GetStyle().ItemSpacing.x * 2.0F);
+    (void)kit::zoom_buttons("zoom", &pixels_per_beat_, 20.0F, 240.0F, "horizontal zoom");
 
-    ImGui::SameLine();
-    if (ImGui::Button("+ Note") && cur_clp != nullptr) {
+    kit::same_line_or_wrap(kit::icon_button_width(), ImGui::GetStyle().ItemSpacing.x * 2.0F);
+    ImGui::BeginDisabled(cur_clp == nullptr);
+    if (kit::icon_button("add_note", icons::kPlus, "Add a note (A4 at the clip start); or click on the grid")) {
         const std::uint32_t nid =
             bus_.add_midi_note(track_id_, clip_id_, 69, 100, 0.0, default_note_beats_);
         if (nid != 0) {
             select_only(nid);
         }
     }
-    ImGui::SameLine();
+    ImGui::EndDisabled();
+    kit::same_line_or_wrap(kit::icon_button_width());
     ImGui::BeginDisabled(selected_notes_.empty());
-    if (ImGui::Button("Del Note")) {
+    if (kit::icon_button("del_note", icons::kTrash2, "Delete the selected notes (Del)")) {
         delete_selection();
     }
     ImGui::EndDisabled();
     // M22: quantize the selection (or every note when nothing is selected) to the snap grid.
-    ImGui::SameLine();
-    if (ImGui::Button("Quantize") && cur_clp != nullptr) {
+    kit::same_line_or_wrap(kit::icon_button_width());
+    ImGui::BeginDisabled(cur_clp == nullptr);
+    if (kit::icon_button("quantize", icons::kGrid3x3, nullptr)) {
         quantize_selection(ImGui::GetIO().KeyShift ? 0.5F : 1.0F);
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Move note starts to the snap grid (Ctrl+U); Shift+click = half way");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Quantize: move note starts to the snap grid (Ctrl+U); Shift+click = half way");
     }
     // M23: glide mode - drag a note up/down to slant its pitch (no bend events or automation).
-    ImGui::SameLine();
-    if (glide_mode_) {
-        ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccent);
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(20, 20, 24, 255));
-    }
-    if (ImGui::Button("Glide")) {
+    kit::same_line_or_wrap(kit::icon_button_width());
+    if (kit::icon_button("glide", icons::kTrendingUp, nullptr, glide_mode_)) {
         glide_mode_ = !glide_mode_;
-    }
-    if (glide_mode_) {
-        ImGui::PopStyleColor(2);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Glide mode (Ctrl+G): drag a note's left half to slant its start, the right\n"
@@ -181,11 +158,14 @@ void PianoRollView::draw_toolbar() {
                           "instrument without pitch-bend events.");
     }
     if (!selected_notes_.empty()) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("%zu selected", selected_notes_.size());
+        char count[32];
+        std::snprintf(count, sizeof count, "%zu selected", selected_notes_.size());
+        kit::same_line_or_wrap(kit::readout_width(count, "0000 selected"));
+        ImGui::AlignTextToFramePadding();
+        kit::readout(count, "0000 selected", tokens().text_dim);
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("(?)");
+    kit::same_line_or_wrap(kit::icon_button_width());
+    (void)kit::icon_button("help", icons::kCircleHelp, nullptr);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "Click: add note / select   Drag: move   Drag right edge: resize\n"
@@ -221,7 +201,8 @@ void PianoRollView::draw() {
 
     const float key_w = 52.0F * scale;
     const float ruler_h = 20.0F * scale;
-    const float vel_h = 58.0F * scale;
+    // The velocity lane gives way in a short Piano Roll, so the grid keeps most of the room.
+    const float vel_h = std::clamp(avail.y * 0.2F, 24.0F * scale, 58.0F * scale);
     const float row_h = row_height_ * scale;
     const float grid_x0 = origin.x + key_w;
     const float grid_y0 = origin.y + ruler_h;
@@ -269,8 +250,11 @@ void PianoRollView::draw() {
         return;
     }
 
+    follow_shown_clip();
+    scrub_ruler(clip->start_beat, hovered && io.MousePos.y < grid_y0 && io.MousePos.x >= grid_x0, grid_x0, end.x);
+
     dl->PushClipRect(origin, end, true);
-    dl->AddRectFilled(origin, end, palette::kPanelBg);
+    dl->AddRectFilled(origin, end, tokens().canvas);
 
     // 1. Pitch rows and left-hand piano keyboard
     int new_audition_pitch = -1;
@@ -286,9 +270,9 @@ void PianoRollView::draw() {
 
         // Grid row background
         dl->AddRectFilled(ImVec2(grid_x0, y0), ImVec2(end.x, y1),
-                          is_black ? IM_COL32(20, 21, 26, 255) : IM_COL32(27, 29, 35, 255));
+                          is_black ? tokens().window : tokens().frame);
         dl->AddLine(ImVec2(grid_x0, y1), ImVec2(end.x, y1),
-                    note_in_oct == 0 ? IM_COL32(55, 58, 68, 255) : IM_COL32(34, 36, 42, 255));
+                    note_in_oct == 0 ? tokens().grid_bar : tokens().grid_minor);
 
         // Piano key on the left
         const bool key_hovered = hovered && io.MousePos.x >= origin.x && io.MousePos.x < grid_x0 &&
@@ -296,9 +280,9 @@ void PianoRollView::draw() {
         if (key_hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             new_audition_pitch = pitch;
         }
-        ImU32 key_col = is_black ? IM_COL32(32, 34, 40, 255) : IM_COL32(205, 208, 215, 255);
+        ImU32 key_col = is_black ? tokens().key_black : tokens().key_white;
         if (audition_pitch_ == pitch) {
-            key_col = palette::kAccent;
+            key_col = tokens().accent;
         }
         dl->AddRectFilled(ImVec2(origin.x, y0), ImVec2(grid_x0 - 2.0F, y1 - 1.0F), key_col);
         if (note_in_oct == 0 || key_hovered) {
@@ -306,7 +290,7 @@ void PianoRollView::draw() {
             std::snprintf(key_lbl, sizeof(key_lbl), "%s%d", kPitchNames[note_in_oct],
                           (pitch / 12) - 1);
             dl->AddText(ImVec2(origin.x + 4.0F * scale, y0 + 1.0F),
-                        is_black ? IM_COL32(220, 220, 225, 255) : IM_COL32(20, 20, 24, 255),
+                        text_on(key_col),
                         key_lbl);
         }
     }
@@ -325,7 +309,7 @@ void PianoRollView::draw() {
 
     // 2. Time grid (beats & sub-beats) + top ruler
     dl->AddRectFilled(ImVec2(origin.x, origin.y), ImVec2(end.x, grid_y0),
-                      IM_COL32(28, 30, 36, 255));
+                      tokens().window);
     const double step = snap_step_beats_ > 0.0 ? snap_step_beats_ : 0.25;
     const int first_step = static_cast<int>(std::floor(static_cast<double>(scroll_beats_) / step));
     const int max_steps =
@@ -343,8 +327,8 @@ void PianoRollView::draw() {
         const bool is_whole_beat = std::fabs(beat - std::round(beat)) < 1e-4;
         const bool is_bar = is_whole_beat && (static_cast<int>(std::round(beat)) % 4 == 0);
         dl->AddLine(ImVec2(x, is_whole_beat ? origin.y : grid_y0), ImVec2(x, grid_y1),
-                    is_bar ? palette::kGridMajor
-                           : (is_whole_beat ? IM_COL32(255, 255, 255, 24) : palette::kGridMinor));
+                    is_bar ? tokens().grid_bar
+                           : (is_whole_beat ? tokens().grid_beat : tokens().grid_minor));
         if (is_whole_beat) {
             char b_lbl[16]{};
             std::snprintf(b_lbl, sizeof(b_lbl), "%d.%d",
@@ -360,14 +344,14 @@ void PianoRollView::draw() {
         grid_x0 + (static_cast<float>(clip->length_beats) - scroll_beats_) * pixels_per_beat_;
     if (clip_end_x >= grid_x0 && clip_end_x <= end.x) {
         dl->AddRectFilled(ImVec2(clip_end_x, grid_y0), ImVec2(end.x, grid_y1),
-                          IM_COL32(10, 10, 12, 140));
-        dl->AddLine(ImVec2(clip_end_x, origin.y), ImVec2(clip_end_x, vel_y1), palette::kAccentDim,
+                          with_alpha(tokens().canvas, 140.0F / 255.0F));
+        dl->AddLine(ImVec2(clip_end_x, origin.y), ImVec2(clip_end_x, vel_y1), tokens().accent_lo,
                     2.0F);
     }
 
     // 3. Velocity lane background
-    dl->AddRectFilled(ImVec2(origin.x, grid_y1), ImVec2(end.x, vel_y1), IM_COL32(18, 19, 23, 255));
-    dl->AddLine(ImVec2(origin.x, grid_y1), ImVec2(end.x, grid_y1), IM_COL32(60, 64, 74, 255));
+    dl->AddRectFilled(ImVec2(origin.x, grid_y1), ImVec2(end.x, vel_y1), tokens().canvas);
+    dl->AddLine(ImVec2(origin.x, grid_y1), ImVec2(end.x, grid_y1), ink(40));
     {
         // the label doubles as the lane selector (click: Velocity / Pitch bend / CC ...)
         const std::string lbl = lane_label() + " v";
@@ -375,7 +359,7 @@ void PianoRollView::draw() {
         const ImVec2 ts = ImGui::CalcTextSize(lbl.c_str());
         const bool over = hovered && io.MousePos.x >= tp.x && io.MousePos.x <= tp.x + ts.x &&
                           io.MousePos.y >= tp.y && io.MousePos.y <= tp.y + ts.y;
-        dl->AddText(tp, over ? palette::kAccent : ImGui::GetColorU32(ImGuiCol_TextDisabled), lbl.c_str());
+        dl->AddText(tp, over ? tokens().accent : ImGui::GetColorU32(ImGuiCol_TextDisabled), lbl.c_str());
         if (over) {
             ImGui::SetTooltip("Choose what this lane edits: note velocity, pitch bend or a controller curve");
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -409,7 +393,7 @@ void PianoRollView::draw() {
 
     // 4. Draw Notes + Velocity stems & handle mouse interactions
     const ImU32 note_fill = rgba_to_imu32(track->color_rgba);
-    const ImU32 note_border = IM_COL32(255, 255, 255, 220);
+    const ImU32 note_border = ink(220);
 
     std::uint32_t hovered_note_id = 0;
     float hovered_note_mid_x = 0.0F;
@@ -439,17 +423,17 @@ void PianoRollView::draw() {
                 const std::array<ImVec2, 4> poly{ImVec2(nx0, top_s), ImVec2(nx1, top_e),
                                                   ImVec2(nx1, top_e + body_h),
                                                   ImVec2(nx0, top_s + body_h)};
-                dl->AddConvexPolyFilled(poly.data(), 4, is_sel ? palette::kAccent : note_fill);
-                dl->AddPolyline(poly.data(), 4, is_sel ? note_border : IM_COL32(15, 16, 20, 200),
+                dl->AddConvexPolyFilled(poly.data(), 4, is_sel ? tokens().accent : note_fill);
+                dl->AddPolyline(poly.data(), 4, is_sel ? note_border : with_alpha(tokens().shadow, 200.0F / 255.0F),
                                 1.0F, ImDrawFlags_Closed);
                 // Small tick at the key's own row so the nominal pitch stays readable.
                 dl->AddLine(ImVec2(nx0, ny0 + body_h * 0.5F), ImVec2(nx0 + 5.0F * scale, ny0 + body_h * 0.5F),
-                            IM_COL32(255, 255, 255, 160), 2.0F);
+                            ink(160), 2.0F);
             } else {
                 dl->AddRectFilled(ImVec2(draw_x0, ny0), ImVec2(nx1, ny1),
-                                  is_sel ? palette::kAccent : note_fill, 3.0F);
+                                  is_sel ? tokens().accent : note_fill, 3.0F);
                 dl->AddRect(ImVec2(draw_x0, ny0), ImVec2(nx1, ny1),
-                            is_sel ? note_border : IM_COL32(15, 16, 20, 200), 3.0F);
+                            is_sel ? note_border : with_alpha(tokens().shadow, 200.0F / 255.0F), 3.0F);
             }
 
             // Follow the slant under the cursor (the body is a band around the pitch line).
@@ -468,7 +452,7 @@ void PianoRollView::draw() {
         if (lane_kind_ == LaneKind::Velocity && nx0 >= grid_x0 && nx0 <= end.x) {
             const float v_norm = static_cast<float>(n.velocity) / 127.0F;
             const float stem_top = vel_y1 - (vel_y1 - vel_y0 - 6.0F * scale) * v_norm;
-            const ImU32 stem_col = is_sel ? palette::kAccent : note_fill;
+            const ImU32 stem_col = is_sel ? tokens().accent : note_fill;
             dl->AddLine(ImVec2(nx0 + 2.0F, vel_y1 - 2.0F), ImVec2(nx0 + 2.0F, stem_top), stem_col,
                         3.0F * scale);
             dl->AddCircleFilled(ImVec2(nx0 + 2.0F, stem_top), 3.5F * scale, stem_col);
@@ -494,20 +478,20 @@ void PianoRollView::draw() {
             }
         }
         if (lane_kind_ == LaneKind::PitchBend) {
-            dl->AddLine(ImVec2(grid_x0, ctrl_value_to_y(0.5F)), ImVec2(end.x, ctrl_value_to_y(0.5F)), IM_COL32(60, 64, 74, 255));
+            dl->AddLine(ImVec2(grid_x0, ctrl_value_to_y(0.5F)), ImVec2(end.x, ctrl_value_to_y(0.5F)), ink(40));
         }
         if (ctrl_lane != nullptr && !ctrl_lane->points.empty()) {
-            const ImU32 col = IM_COL32(110, 190, 255, 235);
+            const ImU32 col = with_alpha(tokens().info, 235.0F / 255.0F);
             const auto& pts = ctrl_lane->points;
             dl->AddLine(ImVec2(grid_x0, ctrl_value_to_y(pts.front().value)),
                         ImVec2(std::max(grid_x0, ctrl_beat_to_x(pts.front().beat)), ctrl_value_to_y(pts.front().value)),
-                        IM_COL32(110, 190, 255, 110), 1.5F);
+                        with_alpha(tokens().info, 110.0F / 255.0F), 1.5F);
             for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
                 dl->AddLine(ImVec2(ctrl_beat_to_x(pts[i].beat), ctrl_value_to_y(pts[i].value)),
                             ImVec2(ctrl_beat_to_x(pts[i + 1].beat), ctrl_value_to_y(pts[i + 1].value)), col, 2.0F);
             }
             dl->AddLine(ImVec2(ctrl_beat_to_x(pts.back().beat), ctrl_value_to_y(pts.back().value)),
-                        ImVec2(clip_end_x, ctrl_value_to_y(pts.back().value)), IM_COL32(110, 190, 255, 110), 1.5F);
+                        ImVec2(clip_end_x, ctrl_value_to_y(pts.back().value)), with_alpha(tokens().info, 110.0F / 255.0F), 1.5F);
             for (const core::ControllerPoint& pt : pts) {
                 const float px = ctrl_beat_to_x(pt.beat);
                 const float py = ctrl_value_to_y(pt.value);
@@ -523,10 +507,10 @@ void PianoRollView::draw() {
                                       static_cast<double>(pt.value * 100.0F));
                 }
                 dl->AddCircleFilled(ImVec2(px, py), (hot || ctrl_drag_point_ == pt.point_id ? 5.0F : 4.0F) * scale,
-                                    hot || ctrl_drag_point_ == pt.point_id ? IM_COL32(255, 255, 255, 255) : palette::kAccent);
+                                    hot || ctrl_drag_point_ == pt.point_id ? tokens().text : tokens().accent);
             }
         } else {
-            dl->AddText(ImVec2(grid_x0 + 8.0F * scale, vel_y0 + 4.0F * scale), IM_COL32(110, 114, 124, 255),
+            dl->AddText(ImVec2(grid_x0 + 8.0F * scale, vel_y0 + 4.0F * scale), tokens().text_faint,
                         "Click to draw a curve");
         }
     }
@@ -776,8 +760,8 @@ void PianoRollView::draw() {
                 grid_y0 + (static_cast<float>(top_pitch_ + 1) - marquee_pitch0_) * row_h;
             const ImVec2 r_min(std::min(mx0, io.MousePos.x), std::min(my0, io.MousePos.y));
             const ImVec2 r_max(std::max(mx0, io.MousePos.x), std::max(my0, io.MousePos.y));
-            dl->AddRectFilled(r_min, r_max, IM_COL32(224, 160, 48, 40));
-            dl->AddRect(r_min, r_max, palette::kAccent, 0.0F, 1.5F);
+            dl->AddRectFilled(r_min, r_max, tokens().accent_soft);
+            dl->AddRect(r_min, r_max, tokens().accent, 0.0F, 1.5F);
         }
     } else if (drag_mode_ != DragMode::None) {
         if (drag_mode_ == DragMode::Marquee) {
@@ -810,17 +794,23 @@ void PianoRollView::draw() {
         return;
     }
 
-    // 5. Playhead relative to this clip
+    update_note_preview(*clip);
+
+    // 5. Playhead relative to this clip (also past its end, where a click on the ruler may put it)
     const double rel_play_beat = engine_.transport().beat_position() - clip->start_beat;
-    if (rel_play_beat >= 0.0 && rel_play_beat <= clip->length_beats) {
+    if (rel_play_beat >= 0.0) {
         const float px =
             grid_x0 + (static_cast<float>(rel_play_beat) - scroll_beats_) * pixels_per_beat_;
         if (px >= grid_x0 && px <= end.x) {
-            dl->AddLine(ImVec2(px, origin.y), ImVec2(px, vel_y1), palette::kAccent, 2.0F);
+            dl->AddLine(ImVec2(px, origin.y), ImVec2(px, vel_y1), tokens().accent, scrubbing_ ? 3.0F : 2.0F);
+            const float hw = 6.0F * scale; // the handle on the ruler, as on the Timeline
+            dl->AddTriangleFilled(ImVec2(px - hw, origin.y), ImVec2(px + hw, origin.y),
+                                  ImVec2(px, origin.y + ruler_h * 0.7F), tokens().accent);
         }
     }
 
     dl->PopClipRect();
+    drawn_ = true;
 }
 
 // ---- Selection helpers ---------------------------------------------------------------------------

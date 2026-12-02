@@ -312,10 +312,10 @@ void HarmonyDialog::draw(core::CommandBus& bus, const audio::TuneRenderService* 
                                           [](const ai::HarmonyVoice& v) { return !v.interval.is_parallel(); });
     const bool ready = target.edit != nullptr && !needs_choice;
     ImGui::BeginDisabled(!ready);
-    ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccent);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(240, 180, 70, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, palette::kAccentDim);
-    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(22, 18, 10, 255));
+    ImGui::PushStyleColor(ImGuiCol_Button, tokens().accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tokens().accent_hi);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, tokens().accent_lo);
+    ImGui::PushStyleColor(ImGuiCol_Text, tokens().on_accent);
     const bool create =
         ImGui::Button("Create harmony track###create_harmony", ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.35F));
     ImGui::PopStyleColor(4);

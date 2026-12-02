@@ -226,6 +226,9 @@ public:
         info.PipelineInfoMain.Subpass = 0;
         info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
         info.CheckVkResultFn = &log_vk_result;
+        // Vertex / index buffers grow in big steps: without a floor each small growth of the
+        // draw data reallocated device memory (a frame-time spike) for every frame in flight.
+        info.MinAllocationSize = 1024U * 1024U;
         imgui_ready_ = ImGui_ImplVulkan_Init(&info);
         return imgui_ready_;
     }

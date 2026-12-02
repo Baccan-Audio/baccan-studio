@@ -14,7 +14,7 @@
 
 namespace baccan::ui::panels {
 
-/// Pad editor of the drum machine in the Device Rack (ROADMAP M29): a 4 x 4 grid
+/// Pad editor of the drum machine in the Inspector (ROADMAP M29): a 4 x 4 grid
 /// (click or hold to audition, drop a Browser sample on a pad) and, for the selected pad, loading,
 /// clearing, clean-up and the sample playback knobs. Every change goes through the `CommandBus`.
 class DrumPadView {
@@ -22,7 +22,7 @@ public:
     DrumPadView(audio::AudioEngine& engine, core::CommandBus& command_bus);
 
     /// Draws the editor for the sample slots of `device`, the instrument of `track_id`.
-    /// `draw_knob` draws one parameter control the way the Device Rack does.
+    /// `draw_knob` draws one parameter control the way the Inspector does.
     void draw(std::uint32_t track_id, audio::AudioDevice& device,
               const std::function<void(const audio::ParamInfo&)>& draw_knob);
 

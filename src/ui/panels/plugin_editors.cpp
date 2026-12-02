@@ -72,11 +72,21 @@ void PluginEditors::draw() {
         const std::string title = std::string(dev->name()) + " — " + (strip != nullptr ? strip->name() : "") + "###editor_" +
                                   std::to_string(e.track_id) + "_" + std::to_string(e.slot_index + 1);
         const ImVec2 first = fx::analyzer_editor_default_size(*dev);
-        ImGui::SetNextWindowSize(ImVec2(first.x * scale, first.y * scale), ImGuiCond_FirstUseEver);
+        // The first size suits the editor, but never more than most of the main window (small screens).
+        const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+        ImGui::SetNextWindowSize(ImVec2(std::min(first.x * scale, work.x * 0.9F), std::min(first.y * scale, work.y * 0.85F)),
+                                 ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSizeConstraints(ImVec2(400.0F * scale, 280.0F * scale), ImVec2(FLT_MAX, FLT_MAX));
         bool open = true;
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0F * scale, 10.0F * scale));
         if (ImGui::Begin(title.c_str(), &open, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            // The frame every first-party editor shares: presets, A/B, randomise, bypass, menu.
+            const EditorFrame::Request req =
+                frame_.draw_header(e.track_id, e.slot_index, *dev, EditorFrame::Place::Window, true, true);
+            if (req.dock) {
+                open = false;
+            }
+            ImGui::Spacing();
             const auto to_engine = [this, e](std::uint32_t param_id, float value) {
                 engine_.submit_command(
                     audio::EngineCommand::make_device_param(e.track_id, static_cast<std::int8_t>(e.slot_index), param_id, value));
@@ -95,7 +105,11 @@ void PluginEditors::draw() {
                     }
                 }
             };
-            (void)fx::draw_analyzer_editor(*dev, ImGui::GetContentRegionAvail(), setter, batch);
+            // The body scrolls only when the window is smaller than the editor's own minimum.
+            if (ImGui::BeginChild("##editor_body", ImVec2(0.0F, 0.0F), ImGuiChildFlags_None)) {
+                (void)fx::draw_analyzer_editor(*dev, ImGui::GetContentRegionAvail(), setter, batch);
+            }
+            ImGui::EndChild();
             // One mouse gesture (a slider drag, a button, a pan) is one undo step.
             if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                 bus_.break_coalescing();

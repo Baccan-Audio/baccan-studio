@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baccan Multi-Wave · editor mockup</title>
+<!--
+  UI study mockup (proposal, not a spec) of a first-party instrument editor. Self-contained.
+  Directions: #graphite (default), #console, #daylight. Sections reflow from 3 columns to 1.
+  Knob values appear under the label; hovering a knob would swap label and value (see the ImGui prototype).
+-->
+<style>
+:root { --font: "Inter", "Lato", "Noto Sans", system-ui, sans-serif; --mono: "JetBrains Mono", "Noto Sans Mono", ui-monospace, monospace; }
+body[data-dir="graphite"] { --bg0:#0c0d10; --bg1:#131418; --bg2:#1b1d22; --bg3:#2a2d35; --line:rgba(255,255,255,.06); --text:#e6e8ec; --dim:#868c98; --faint:#555a65; --accent:#f0a830; --hdr:linear-gradient(90deg,#221b12,#131418 60%); --r:12px; --shadow:0 8px 22px rgba(0,0,0,.35); }
+body[data-dir="console"]  { --bg0:#050506; --bg1:#0a0a0c; --bg2:#101013; --bg3:#1f1f25; --line:rgba(255,255,255,.10); --text:#f2f2f2; --dim:#8f8f99; --faint:#4b4b55; --accent:#39e0c0; --hdr:#0a0a0c; --r:3px; --shadow:none; }
+body[data-dir="daylight"] { --bg0:#e9ebf0; --bg1:#f4f5f8; --bg2:#ffffff; --bg3:#e3e6ee; --line:rgba(20,24,40,.09); --text:#1c2030; --dim:#6a7183; --faint:#a3a9b8; --accent:#5b5bf0; --hdr:linear-gradient(90deg,#ecebff,#f4f5f8 60%); --r:14px; --shadow:0 6px 18px rgba(30,40,80,.10); }
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg0); color: var(--text); font: 13px/1.35 var(--font); min-height: 100vh; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ed { max-width: 1120px; margin: 0 auto; }
+.hdr { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: 12px 18px; background: var(--hdr); border-bottom: 1px solid var(--line); }
+.id b { font-size: 19px; font-weight: 600; letter-spacing: .2px; }
+.id small { display: block; color: var(--dim); font-size: 11px; letter-spacing: 1.2px; text-transform: uppercase; }
+.preset { display: flex; align-items: center; gap: 4px; padding: 3px; border-radius: 10px; background: var(--bg0); border: 1px solid var(--line); min-width: 300px; }
+.preset .nm { flex: 1; text-align: center; }
+.preset .nm b { display: block; font-weight: 600; }
+.preset .nm small { color: var(--dim); font-size: 11px; }
+.ib { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: var(--dim); }
+.ib:hover { background: var(--bg3); color: var(--text); }
+.right { justify-self: end; display: flex; align-items: center; gap: 4px; }
+.ab { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--bg0); border: 1px solid var(--line); }
+.ab button { width: 26px; height: 24px; border-radius: 6px; color: var(--dim); font-weight: 600; }
+.ab button.on { background: var(--bg3); color: var(--text); }
+.pwr { color: #4fd08a; background: color-mix(in srgb, #4fd08a 15%, transparent); }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 16px 18px; }
+.card { background: var(--bg2); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); padding: 10px 12px 12px; }
+.card h3 { margin: 0 0 8px; font-size: 11px; letter-spacing: 1px; color: var(--dim); font-weight: 600; display: flex; align-items: center; gap: 7px; }
+.card h3::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--c); }
+.card h3 .mod { margin-left: auto; font-weight: 500; letter-spacing: 0; color: var(--faint); }
+.viz { height: 70px; border-radius: calc(var(--r) - 5px); background: var(--bg0); display: block; width: 100%; }
+.knobs { display: flex; justify-content: space-around; margin-top: 10px; }
+.k { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 70px; }
+.k svg { width: 50px; height: 50px; overflow: visible; }
+.k b { font-weight: 500; font-size: 12px; }
+.k small { font: 11px var(--mono); color: var(--c); }
+.keys { margin: 0 18px 16px; height: 54px; display: flex; position: relative; }
+.keys i { flex: 1; margin-right: 1px; background: #d6d8de; border-radius: 0 0 4px 4px; }
+.keys i.on { background: var(--accent); }
+.keys u { position: absolute; top: 0; width: 2.2%; height: 60%; background: #18191e; border-radius: 0 0 3px 3px; }
+.foot { display: flex; justify-content: space-between; padding: 0 18px 18px; color: var(--faint); font-size: 11px; }
+body[data-dir="console"] .k small, body[data-dir="console"] .preset .nm b { font-family: var(--mono); }
+body[data-dir="daylight"] .keys i { background: #fff; border: 1px solid #d4d8e2; }
+.switch { position: fixed; right: 12px; bottom: 12px; display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: rgba(0,0,0,.65); }
+.switch button { color: #ddd; padding: 4px 10px; border-radius: 7px; font-size: 12px; }
+.switch button.on { background: #fff; color: #111; }
+@media (max-width: 980px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 640px) {
+  .grid { grid-template-columns: 1fr; }
+  .hdr { grid-template-columns: 1fr auto; }
+  .preset { grid-column: 1 / 3; grid-row: 2; min-width: 0; }
+  .id small, .ab, .rnd { display: none; }
+}
+</style>
+</head>
+<body data-dir="graphite">
+<svg width="0" height="0" style="position:absolute"><defs>
+  <symbol id="l" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></symbol>
+  <symbol id="r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="pw" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 7a8 8 0 1011.4 0"/></symbol>
+  <symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="19" cy="12" r="1.2" fill="currentColor"/></symbol>
+  <symbol id="rnd" viewBox="0 0 24 24"><path d="M3 7h4l10 10h4M3 17h4l3-3M14 10l3-3h4M18 4l3 3-3 3M18 14l3 3-3 3"/></symbol>
+  <symbol id="heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 017-2.6A4 4 0 0119 10c0 5.6-7 10-7 10z"/></symbol>
+</defs></svg>
+
+<div class="ed">
+  <header class="hdr">
+    <div class="id"><b>Multi-Wave</b><small>Baccan · Acid Bass</small></div>
+    <div class="preset">
+      <button class="ib" title="Previous preset"><svg class="i"><use href="#l"/></svg></button>
+      <div class="nm"><b>Squelch Acid 303</b><small>Bass · Factory</small></div>
+      <button class="ib" title="Favourite"><svg class="i"><use href="#heart"/></svg></button>
+      <button class="ib" title="Next preset"><svg class="i"><use href="#r"/></svg></button>
+    </div>
+    <div class="right">
+      <span class="ab" title="Compare two settings"><button class="on">A</button><button>B</button></span>
+      <button class="ib rnd" title="Randomise (undoable)"><svg class="i"><use href="#rnd"/></svg></button>
+      <button class="ib pwr" title="Bypass"><svg class="i"><use href="#pw"/></svg></button>
+      <button class="ib" title="Copy · paste · save preset · MIDI learn · open in own window"><svg class="i"><use href="#more"/></svg></button>
+    </div>
+  </header>
+
+  <main class="grid" id="grid"></main>
+  <div class="keys" id="keys"></div>
+  <div class="foot"><span>C3</span><span>Computer keyboard Z…M plays · Oct −/+ · right-click a knob: MIDI learn, automate, reset</span></div>
+</div>
+
+<nav class="switch"><button data-d="graphite">Graphite</button><button data-d="console">Console</button><button data-d="daylight">Daylight</button></nav>
+
+<script>
+// Static markup generated once (no framework); every section shows what its knobs do.
+const S = [
+  { t: 'OSCILLATOR 1', c: '#f0a830', viz: 'saw', k: [['Wave', 'Saw', .3], ['Octave', '+0 oct', .5], ['Fine', '+0 ct', .5]] },
+  { t: 'OSCILLATOR 2', c: '#f0a830', viz: 'square', k: [['Wave', 'Square', .6], ['Octave', '−1 oct', .4], ['Fine', '+7 ct', .58], ['Mix', '35 %', .35]] },
+  { t: 'FILTER', c: '#50bee6', viz: 'filter', mod: 'Env · Key', k: [['Cutoff', '535 Hz', .42], ['Reso', '58 %', .58], ['Env', '+60 %', .8], ['Key', '50 %', .5]] },
+  { t: 'AMP ENVELOPE', c: '#6ed28c', viz: 'adsr', k: [['Attack', '2 ms', .05], ['Decay', '180 ms', .4], ['Sustain', '40 %', .4], ['Release', '120 ms', .3]] },
+  { t: 'FILTER ENVELOPE', c: '#50bee6', viz: 'adsr2', k: [['Attack', '1 ms', .02], ['Decay', '240 ms', .5], ['Sustain', '0 %', 0], ['Release', '90 ms', .25]] },
+  { t: 'LFO', c: '#be82f0', viz: 'sine', mod: '→ Cutoff', k: [['Rate', '1/8', .55], ['Depth', '20 %', .2], ['Shape', 'Sine', 0]] },
+];
+const viz = (v, c) => {
+  const W = 300, H = 70, p = [];
+  const line = pts => `<polyline points="${pts.map(q => q.join(',')).join(' ')}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round"/>`;
+  const area = pts => `<polygon points="${[...pts, [pts[pts.length - 1][0], H - 4], [pts[0][0], H - 4]].map(q => q.join(',')).join(' ')}" fill="${c}" fill-opacity=".12"/>`;
+  if (v === 'saw') for (let i = 0; i <= 60; i++) { const x = i / 60; p.push([8 + x * (W - 16), H / 2 - (1 - 2 * ((x * 2) % 1)) * 22]); }
+  if (v === 'square') for (let i = 0; i <= 60; i++) { const x = i / 60; p.push([8 + x * (W - 16), H / 2 - (((x * 2) % 1) < .5 ? 20 : -20)]); }
+  if (v === 'sine') for (let i = 0; i <= 60; i++) { const x = i / 60; p.push([8 + x * (W - 16), H / 2 - Math.sin(x * Math.PI * 4) * 20]); }
+  if (v === 'filter') for (let i = 0; i <= 60; i++) { const x = i / 60, d = (x - .45) * 9; let g = d < 0 ? 0 : -d * d * .35; g += .6 * Math.exp(-d * d * 3); p.push([8 + x * (W - 16), Math.min(H - 4, Math.max(4, H * .42 - g * 20))]); }
+  if (v.startsWith('adsr')) { const s = v === 'adsr' ? .45 : .05; p.push([6, H - 4], [v === 'adsr' ? 20 : 12, 8], [v === 'adsr' ? 70 : 60, 8 + (H - 12) * (1 - s)], [230, 8 + (H - 12) * (1 - s)], [292, H - 4]); }
+  const dots = v.startsWith('adsr') ? p.map(q => `<circle cx="${q[0]}" cy="${q[1]}" r="3" fill="currentColor"/>`).join('') : '';
+  return `<svg class="viz" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${area(p)}${line(p)}${dots}</svg>`;
+};
+const knob = (lbl, val, v, c) => {
+  const a0 = 135, a = a0 + 270 * v, r = 20, cx = 25, cy = 25;
+  const pt = (deg, rr) => [cx + rr * Math.cos(deg * Math.PI / 180), cy + rr * Math.sin(deg * Math.PI / 180)];
+  const arc = (from, to) => { const [x0, y0] = pt(from, r), [x1, y1] = pt(to, r); return `M${x0} ${y0}A${r} ${r} 0 ${to - from > 180 ? 1 : 0} 1 ${x1} ${y1}`; };
+  const [px, py] = pt(a, 11), [qx, qy] = pt(a, 4);
+  return `<div class="k" style="--c:${c}"><svg viewBox="0 0 50 50">
+    <path d="${arc(135, 405)}" stroke="var(--bg3)" stroke-width="4" fill="none" stroke-linecap="round"/>
+    ${v > 0.005 ? `<path d="${arc(135, a)}" stroke="${c}" stroke-width="4" fill="none" stroke-linecap="round"/>` : ''}
+    <circle cx="25" cy="25" r="14" fill="var(--bg1)" stroke="var(--line)"/>
+    <line x1="${qx}" y1="${qy}" x2="${px}" y2="${py}" stroke="var(--text)" stroke-width="2.2" stroke-linecap="round"/></svg>
+    <b>${lbl}</b><small>${val}</small></div>`;
+};
+document.getElementById('grid').innerHTML = S.map(s => `<section class="card" style="--c:${s.c}"><h3>${s.t}${s.mod ? `<span class="mod">${s.mod}</span>` : ''}</h3>${viz(s.viz, s.c)}<div class="knobs">${s.k.map(k => knob(k[0], k[1], k[2], s.c)).join('')}</div></section>`).join('');
+const keys = document.getElementById('keys'); let html = '';
+for (let i = 0; i < 36; i++) html += `<i class="${i === 9 ? 'on' : ''}"></i>`;
+for (let i = 0; i < 35; i++) { const n = i % 7; if (n === 2 || n === 6) continue; html += `<u style="left:calc(${(i + 1) / 36 * 100}% - 1.1%)"></u>`; }
+keys.innerHTML = html;
+const pick = d => { document.body.dataset.dir = d; document.querySelectorAll('.switch button').forEach(b => b.classList.toggle('on', b.dataset.d === d)); };
+document.querySelectorAll('.switch button').forEach(b => b.onclick = () => { pick(b.dataset.d); history.replaceState(null, '', '#' + b.dataset.d); });
+pick(['graphite', 'console', 'daylight'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'graphite');
+</script>
+</body>
+</html>

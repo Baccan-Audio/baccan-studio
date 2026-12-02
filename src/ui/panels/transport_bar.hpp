@@ -19,12 +19,22 @@ public:
 
     [[nodiscard]] const char* id() const override { return "transport"; }
     [[nodiscard]] const char* title() const override { return "Transport"; }
-    [[nodiscard]] ImVec2 default_detached_size() const override { return {900.0F, 90.0F}; }
+    [[nodiscard]] ImVec2 default_detached_size() const override { return {900.0F, 64.0F}; }
     [[nodiscard]] ImGuiWindowFlags window_flags() const override {
-        return ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        return ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar;
     }
+    /// One row: the panel has no content under its toolbar.
+    [[nodiscard]] bool toolbar_only() const override { return true; }
     void draw_toolbar() override;
     void draw() override;
+
+    /// Height of the Transport's one row at the current UI scale (the readout block).
+    [[nodiscard]] static float row_height();
+    /// How much of the row was folded on the last frame to keep it on one line: 0 = nothing,
+    /// 1 = count-in / punch / automation in a menu, 2 = the two status chips merged into one,
+    /// 3 = undo / redo hidden too (they stay in the Edit menu and on Ctrl+Z / Ctrl+Y), 4 = loop and
+    /// metronome in the menu too, 5 = the status chip in the menu, 6 = the clip name shortened.
+    [[nodiscard]] int folded() const noexcept { return fold_; }
 
     /// M17: shared recording session (also used by MCP) and where takes are written.
     void set_recording_context(audio::RecordingSession* session,
@@ -32,7 +42,7 @@ public:
         session_ = session;
         recordings_dir_ = std::move(recordings_dir);
     }
-    /// M25: automation recording (the "Auto" button cycles Off / Write / Touch).
+    /// M25: automation recording (the automation icon cycles Off / Write / Touch).
     void set_automation_recorder(audio::AutomationRecorder* recorder) { automation_ = recorder; }
     /// Space bar: play / pause, but while a take is being recorded it stops the recording and
     /// puts the take on the timeline (pausing alone would leave the capture running).
@@ -44,6 +54,9 @@ public:
 private:
     void toggle_record();
     void stop_and_commit();
+    void cycle_automation_mode();
+    [[nodiscard]] static float readout_block_width();
+    void draw_readout_block();
 
     audio::AudioEngine& engine_;
     core::CommandBus& bus_;
@@ -51,6 +64,7 @@ private:
     audio::AutomationRecorder* automation_ = nullptr;
     audio::RecordingSession* session_ = &own_session_;
     std::function<std::filesystem::path()> recordings_dir_;
+    int fold_ = 0;
 };
 
 } // namespace baccan::ui

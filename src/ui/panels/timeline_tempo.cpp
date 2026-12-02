@@ -4,6 +4,7 @@
 
 #include "audio/tempo_stretch.hpp"
 #include "core/clip_tempo.hpp"
+#include "ui/theme.hpp"
 
 #include <imgui.h>
 
@@ -122,8 +123,8 @@ void TimelineView::draw_tempo_badge(ImDrawList& draw, std::uint32_t track_id, co
         return; // too narrow
     }
     draw.AddRectFilled(ImVec2(pos.x - 3.0F * scale, pos.y), ImVec2(pos.x + size.x + 3.0F * scale, pos.y + size.y),
-                       busy ? IM_COL32(40, 30, 10, 235) : IM_COL32(12, 16, 14, 170), 3.0F);
-    draw.AddText(pos, busy ? IM_COL32(255, 206, 116, 255) : IM_COL32(215, 232, 220, 235), text);
+                       busy ? with_alpha(mix(tokens().canvas, tokens().accent, 0.18F), 0.92F) : with_alpha(tokens().canvas, 0.67F), 3.0F);
+    draw.AddText(pos, busy ? tokens().accent : with_alpha(tokens().text, 0.92F), text);
 }
 
 } // namespace baccan::ui

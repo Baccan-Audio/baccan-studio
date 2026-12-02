@@ -2,8 +2,9 @@
 
 Pick a sound, shape it with a few controls, play. The preset player (`baccan.player`) is the second
 instrument on the [sampling engine](SAMPLER.md): it plays instruments from **sound packs** and from
-**SFZ** files. Its shown name (*Baccan Player*) is a placeholder, kept in one constant
-(`core::kPlayerName`); ids, file formats, MCP and CLI names do not contain it.
+**SFZ** files. Its shown name is **Baciccia** (a Genoese nickname; chosen by the maintainer on
+2026-12-02), kept in one constant (`core::kPlayerName`); ids, file formats, MCP and CLI names do not
+contain it, so projects saved earlier open unchanged.
 
 ## Code map
 
@@ -19,7 +20,7 @@ instrument on the [sampling engine](SAMPLER.md): it plays instruments from **sou
 
 ## Using it
 
-Load *Baccan Player* on an instrument track (Device Rack ▸ **Open Player**), or open it from the View
+Load *Baciccia* on an instrument track (Inspector ▸ **Open Baciccia**), or open it from the View
 menu and pick a sound: a track is created. The browser on the left opens on the **categories** (Piano,
 Drums, Strings...) when [the sound catalogue](#the-sound-catalogue) knows some of the sounds; sounds it
 does not know are under *Other sounds*, as a tree of libraries (without any catalogued sound the browser

@@ -1,6 +1,7 @@
 #include "ai/mcp_app.hpp"
 
 #include "ai/mcp_refusals.hpp"
+#include "baccan_fx/fx_suite_dsp.hpp"
 #include "baccan_fx/meter.hpp"
 #include "core/audio_edit.hpp"
 #include "core/clip_channels.hpp"
@@ -20,9 +21,9 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::array<std::string_view, 7> kTools{"transport_panic",  "audio_preview",        "autosave_recover",
+constexpr std::array<std::string_view, 8> kTools{"transport_panic",  "audio_preview",        "autosave_recover",
                                                  "autosave_discard", "extension_action_run", "plugin_scan",
-                                                 "analyzer_read"};
+                                                 "analyzer_read",    "transport_set_play_scope"};
 
 AppReply fail(std::string why) {
     return {json{{"ok", false}, {"error", std::move(why)}}, true};
@@ -34,6 +35,39 @@ std::optional<std::uint64_t> whole(const json& args, const char* key) {
         return std::nullopt;
     }
     return it->get<std::uint64_t>();
+}
+
+AppReply play_scope(const json& args, AppContext& ctx) {
+    const auto it = args.find("scope");
+    const std::string scope = it != args.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    if (scope != "song" && scope != "clip") {
+        return fail("scope must be \"song\" (everything) or \"clip\" (one MIDI clip alone)");
+    }
+    const bool named = args.contains("track_id") || args.contains("clip_id");
+    if (scope == "song") {
+        if (named) {
+            return fail("scope \"song\" takes no track_id or clip_id");
+        }
+        ctx.engine.clear_clip_playback();
+    } else {
+        const auto track = whole(args, "track_id");
+        const auto clip = whole(args, "clip_id");
+        if (!track || !clip || *track > 0xFFFFFFFFULL || *clip > 0xFFFFFFFFULL) {
+            return fail("scope \"clip\" needs track_id and clip_id of a MIDI clip");
+        }
+        std::string why;
+        if (!ctx.engine.set_clip_playback(ctx.bus.model(), static_cast<std::uint32_t>(*track),
+                                          static_cast<std::uint32_t>(*clip), &why)) {
+            return fail(why);
+        }
+    }
+    json out{{"ok", true},
+             {"play_scope", build_play_scope(ctx.engine)},
+             {"playing", ctx.engine.transport().is_playing()}};
+    if (ctx.engine.transport().is_recording() && scope == "clip") {
+        out["note"] = "recording plays the whole song; the clip plays alone once recording stops";
+    }
+    return {std::move(out), false};
 }
 
 AppReply panic(const json& args, AppContext& ctx) {
@@ -299,19 +333,68 @@ double rounded_db(float value) {
     return std::round(static_cast<double>(value) * 100.0) / 100.0;
 }
 
+json finite_or_null(double value) {
+    return std::isfinite(value) ? json(std::round(value * 100.0) / 100.0) : json(nullptr);
+}
+
+/// The live readings of a Bus Compressor, as its editor shows them.
+AppReply read_compressor(const fx::BaccanCompressor& comp, std::uint64_t id, bool clear) {
+    comp.update_analysis();
+    const fx::DynamicsAnalyzer::Readings& r = comp.analyzer().readings();
+    json out{{"ok", true},
+             {"instance_id", id},
+             {"kind", "compressor"},
+             {"bypassed", r.bypassed},
+             {"input", {{"peak_db", rounded_db(r.input.db)}, {"hold_db", rounded_db(r.input.hold_db)}}},
+             {"output", {{"peak_db", rounded_db(r.output.db)}, {"hold_db", rounded_db(r.output.hold_db)}}},
+             {"compressor_reduction_db", {{"now", rounded_db(r.compressor.db)},
+                                          {"hold", rounded_db(r.compressor.hold_db)},
+                                          {"max", rounded_db(r.max_compressor_db)}}},
+             {"soft_limiter_reduction_db", {{"on", r.limiter_on},
+                                            {"now", rounded_db(r.limiter.db)},
+                                            {"hold", rounded_db(r.limiter.hold_db)},
+                                            {"max", rounded_db(r.max_limiter_db)}}},
+             {"detector", {{"source", r.keyed ? "sidechain" : "input"}, {"envelope_db", rounded_db(r.envelope_db)}}},
+             {"output_max_peak_db", rounded_db(r.max_output_peak_db)},
+             {"output_max_true_peak_db", rounded_db(r.max_output_true_peak_db)},
+             {"output_momentary_lufs", finite_or_null(r.momentary_lufs)},
+             {"output_short_term_lufs", finite_or_null(r.short_term_lufs)},
+             {"output_integrated_lufs", finite_or_null(r.integrated_lufs)},
+             {"loudness_note", "the output loudness and true peak are measured while the editor is shown and for a few seconds after each analyzer_read; after a pause their windows start again (momentary needs 0.4 s, short-term 3 s)"},
+             {"slices_seen", r.slices},
+             {"since", "maxima: since the last reset (reset: true); integrated loudness: since measuring last (re)started"},
+             {"note", "the soft limiter is a tanh saturation, not a look-ahead brickwall: no ceiling, no latency"}};
+    if (clear) {
+        comp.request_reset();
+        out["reset"] = true;
+    }
+    return {std::move(out), false};
+}
+
 AppReply read_analyzer(const json& args, AppContext& ctx) {
     const auto id = whole(args, "instance_id");
     if (!id || !ctx.device) {
         return fail("instance_id is required (project summary and baccan://tracks/{id} give it)");
     }
     const audio::AudioDevice* device = ctx.device(static_cast<std::uint32_t>(*id));
+    const auto reset = args.find("reset");
+    if (reset != args.end() && !reset->is_boolean()) {
+        return fail("reset is true or false");
+    }
+    const bool clear = reset != args.end() && reset->get<bool>();
     // No RTTI: the id says which class it is (a CLAP build of the effects ids itself differently).
+    if (device != nullptr && std::string_view(device->id()) == "baccan.compressor") {
+        return read_compressor(*static_cast<const fx::BaccanCompressor*>(device), *id, clear);
+    }
     const auto* meter = device != nullptr && std::string_view(device->id()) == "baccan.meter"
                             ? static_cast<const fx::BaccanMeter*>(device)
                             : nullptr;
     if (meter == nullptr) {
-        return fail("only a running Baccan Meter has readings to report; audio_analyze measures loudness, peaks, "
-                    "spectrum and stereo correlation of any track");
+        return fail("only a running Baccan Meter or Baccan Bus Compressor has readings to report; audio_analyze "
+                    "measures loudness, peaks, spectrum and stereo correlation of any track");
+    }
+    if (clear) {
+        return fail("a Meter is reset by flipping its Reset parameter (plugin_set_param), not here");
     }
     meter->update_analysis();
     const auto channel = [meter](std::size_t c) {
@@ -347,6 +430,18 @@ void append_app_tools(json& tools) {
              {{"type", "object"}, {"required", std::move(required)}, {"properties", std::move(properties)}}},
         });
     };
+    tool("transport_set_play_scope",
+         "What playback plays, as the Song / Clip switch of the Piano Roll: \"clip\" repeats one MIDI clip "
+         "(track_id, clip_id) and nothing else of the timeline, its track heard even if muted (live playing on other "
+         "tracks stays audible); \"song\" plays everything again. "
+         "It does not start or stop playback, is not saved with the project and exports ignore it. While a clip "
+         "plays alone a position outside it moves to its start when playing; recording plays the whole song. It ends "
+         "when the clip is deleted or muted, or another project is opened.",
+         {{"scope",
+           {{"type", "string"}, {"enum", json::array({"song", "clip"})},
+            {"description", "clip: one MIDI clip alone; song: everything"}}},
+          {"track_id", integer}, {"clip_id", integer}},
+         json::array({"scope"}));
     tool("transport_panic",
          "Panic: releases every note held on an instrument track (omit track_id: on all of them) and stops any "
          "preview. Changes nothing in the project.",
@@ -375,9 +470,15 @@ void append_app_tools(json& tools) {
          "scan (action status, the default). Needs the application window.",
          {{"action", {{"type", "string"}, {"enum", json::array({"start", "status"})}}}}, json::array());
     tool("analyzer_read",
-         "The readings of a running Baccan Meter (instance_id): peak, hold, RMS, highest sample and true peak and "
-         "overs per channel since the last reset. They follow the audio as it plays; audio_analyze measures offline.",
-         {{"instance_id", integer}}, json::array({"instance_id"}));
+         "The live readings of a running Baccan Meter or Baccan Bus Compressor (instance_id). Meter: peak, hold, "
+         "RMS, highest sample and true peak and overs per channel since the last reset. Compressor: input and "
+         "output levels, the compressor's and the soft limiter's gain reduction (now, held, deepest since the "
+         "reset), whether the detector follows a sidechain key, and the output's peak, true peak and loudness; "
+         "reset: true clears its maxima after reading them (nothing in the project changes). They follow the audio "
+         "as it plays; audio_analyze measures offline.",
+         {{"instance_id", integer},
+          {"reset", {{"type", "boolean"}, {"description", "Compressor only: clear the maxima after this reading"}}}},
+         json::array({"instance_id"}));
 }
 
 bool is_app_tool(std::string_view name) noexcept {
@@ -386,6 +487,9 @@ bool is_app_tool(std::string_view name) noexcept {
 
 AppReply call_app_tool(const std::string& name, const json& arguments, AppContext& ctx) {
     const json args = arguments.is_object() ? arguments : json::object();
+    if (name == "transport_set_play_scope") {
+        return play_scope(args, ctx);
+    }
     if (name == "transport_panic") {
         return panic(args, ctx);
     }
@@ -405,6 +509,18 @@ AppReply call_app_tool(const std::string& name, const json& arguments, AppContex
         return scan(args, ctx);
     }
     return read_analyzer(args, ctx);
+}
+
+json build_play_scope(const audio::AudioEngine& engine) {
+    const auto& alone = engine.clip_playback();
+    if (!alone.has_value()) {
+        return json{{"scope", "song"}};
+    }
+    return json{{"scope", "clip"},
+                {"track_id", alone->track_id},
+                {"clip_id", alone->clip_id},
+                {"start_beat", alone->start_beat},
+                {"end_beat", alone->end_beat}};
 }
 
 json build_resource_autosaves(const AppHost& host) {

@@ -281,6 +281,11 @@ public:
     /// RT thread: schedules timeline MIDI notes and RAM audio clips for the current block when
     /// `transport.is_playing()` is true.
     void schedule_timeline_rt(const Transport& transport, std::uint32_t nframes) noexcept;
+    /// Audio thread, before scheduling a block: the only track whose timeline plays (0: all of them).
+    void set_focus_track_rt(std::uint32_t track_id) noexcept {
+        release_pending_rt_ = release_pending_rt_ || track_id != focus_track_rt_;
+        focus_track_rt_ = track_id;
+    }
     /// RT (M17): adds monitored engine inputs into their tracks before Stage 1 processing.
     void mix_monitor_inputs_rt(const float* const* inputs, std::uint32_t num_inputs,
                                std::uint32_t nframes) noexcept;
@@ -363,6 +368,9 @@ private:
                                bool newly_created);
     /// Parameter ids the model listed for a device at its last sync (see `apply_model_to_device`).
     std::map<const AudioDevice*, std::vector<std::uint32_t>> listed_params_;
+    /// Third-party plugins: the value a parameter had before the project first set it (restored when
+    /// the project stops setting it, e.g. on undo). Main thread.
+    std::map<const AudioDevice*, std::map<std::uint32_t, float>> origin_params_;
     void retire_device(std::unique_ptr<AudioDevice> dev);
     [[nodiscard]] static bool should_load_async(std::string_view plugin_id);
 
@@ -385,6 +393,8 @@ private:
     std::atomic<GraphPlan*> pending_plan_{nullptr};
     std::array<std::atomic<std::uint32_t>, kMaxOverrides> lane_overrides_{};
     bool was_playing_rt_ = false;
+    std::uint32_t focus_track_rt_ = 0;
+    bool release_pending_rt_ = false;
     std::uint64_t expected_sample_pos_rt_ = 0;
 };
 

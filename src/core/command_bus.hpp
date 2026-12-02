@@ -65,6 +65,9 @@ public:
 
     /// Breaks any active drag-coalescing chain (call on mouse button release).
     void break_coalescing() noexcept { last_coalesce_key_ = 0; }
+    /// True while the latest step came from a coalescing command (a drag in progress): a change
+    /// listener may then defer expensive work for a few milliseconds.
+    [[nodiscard]] bool coalescing() const noexcept { return last_coalesce_key_ != 0; }
 
     /// Any thread (e.g. MCP server): queues a command to be executed on the main thread (CB-3).
     void enqueue_async(std::string description, ProjectMutation mutate);
@@ -182,12 +185,33 @@ public:
     /// A new instrument track with a player holding that instrument. Returns its id, 0 on failure.
     std::uint32_t create_player_track(std::string name, std::vector<SampleSlotModel> zones, SoundReference sound,
                                       const std::vector<std::pair<std::uint32_t, float>>& params);
+    /// The parameters the project sets on the device in that slot (-1 = instrument; track 0: the
+    /// Master's inserts). Empty if there is no device.
+    [[nodiscard]] std::vector<std::pair<std::uint32_t, float>> device_params(std::uint32_t track_id,
+                                                                             int slot_index) const;
+    /// Replaces them: whatever is not listed is no longer set by the project. One undo step; false if
+    /// there is no device.
+    bool replace_device_params(std::uint32_t track_id, int slot_index,
+                               std::vector<std::pair<std::uint32_t, float>> params, std::string description);
     bool set_device_param(std::uint32_t track_id, int slot_index, std::uint32_t param_id,
                           float normalized_value, bool coalesce = false);
     bool set_device_params_batch(
         std::uint32_t track_id, int slot_index,
         const std::vector<std::pair<std::uint32_t, float>>& params_batch,
         std::string description = "Batch Change Device Parameters");
+
+    // ---- Editor frame: bypass and A/B compare (command_bus_editor.cpp) -----------------------
+    /// Bypasses an effect insert (or turns it back on): one undo step. False for an instrument, an
+    /// empty slot, a frozen track or no change.
+    bool set_device_bypass(std::uint32_t track_id, int slot_index, bool bypassed);
+    /// A/B compare: makes the other setting the current one, one undo step. `current_full` is every
+    /// parameter the device holds now (the project lists only those it set); the first switch makes
+    /// the other setting a copy of this one, so nothing changes until it is edited.
+    bool compare_switch(std::uint32_t track_id, int slot_index,
+                        const std::vector<std::pair<std::uint32_t, float>>& current_full);
+    /// A/B compare: copies the current setting over the other one, one undo step.
+    bool compare_copy(std::uint32_t track_id, int slot_index,
+                      const std::vector<std::pair<std::uint32_t, float>>& current_full);
 
     // ---- Sample slots (drum pads, ROADMAP M29) ----------------------------------
     /// Assigns (or replaces) the audio of one pad of the drum machine on `track_id`, one undo step.
@@ -516,11 +540,16 @@ private:
         std::uint64_t coalesce_key = 0;
         ProjectModel before;
         ProjectModel after;
+        /// True while this step is the top of the undo history and `after` was not copied yet:
+        /// the step's end state is then `model_` itself (drag coalescing, see execute()).
+        bool after_is_model = false;
         /// Audio held by `before` or by `after` but not both, sorted: anything only the history
         /// holds is in one of these lists.
         std::vector<const AudioClipBuffer*> changed_audio;
     };
     static std::vector<const AudioClipBuffer*> changed_audio(const ProjectModel& before, const ProjectModel& after);
+    /// Copies the model into the top undo step's `after` if that step still shares it.
+    void settle_top_entry();
     /// Recounts `history_audio_bytes_` and drops the oldest undo steps above the budget.
     void trim_history_audio();
 

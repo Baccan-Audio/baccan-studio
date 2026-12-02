@@ -173,6 +173,16 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
 
     for (std::size_t slot = 0; slot < kMaxInserts; ++slot) {
         AudioDevice* ins = inserts_[slot].get();
+        if (ins != nullptr && bypassed_[slot].load(std::memory_order_acquire)) {
+            was_bypassed_[slot] = true; // skipped: its input passes through untouched
+            continue;
+        }
+        if (ins != nullptr && was_bypassed_[slot]) {
+            // Turned back on: what it held from before the bypass (delay lines, reverb tails,
+            // envelopes) must not play again. reset() is real-time safe by contract.
+            ins->reset();
+            was_bypassed_[slot] = false;
+        }
         if (ins != nullptr) {
             ProcessContext ctx;
             ctx.out_l = pre_fader_l_.data();

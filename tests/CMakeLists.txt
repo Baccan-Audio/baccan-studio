@@ -69,6 +69,8 @@ set_target_properties(baccan_test_crash PROPERTIES
 
 add_executable(baccan_tests
     core/test_app_settings.cpp
+    core/test_window_state.cpp
+    core/test_layout_store.cpp
     core/test_demo_projects.cpp
     core/test_sample_library.cpp
     core/test_pad_samples.cpp
@@ -132,6 +134,7 @@ add_executable(baccan_tests
     audio/test_glide_m23.cpp
     audio/test_groups_m24.cpp
     audio/test_sidechain_m24.cpp
+    audio/test_compressor_telemetry.cpp
     audio/test_pdc_m24.cpp
     audio/test_render_m24.cpp
     audio/test_render_in_place.cpp
@@ -154,6 +157,8 @@ add_executable(baccan_tests
     ai/test_mcp_tune.cpp
     ai/test_mcp_audio_edit.cpp
     ai/test_hostile_input.cpp
+    isolated_user_dirs.cpp
+    audio/test_clip_playback.cpp
 )
 target_compile_definitions(baccan_tests PRIVATE
     BACCAN_TEST_PLUGINS_DIR="${BACCAN_TEST_PLUGINS_OUTPUT_DIR}"
@@ -197,6 +202,7 @@ add_executable(baccan_tune_tests
     tune/test_edit.cpp
     tune/test_render.cpp
     tune/test_harmony.cpp
+    isolated_user_dirs.cpp
 )
 target_include_directories(baccan_tune_tests PRIVATE tune)
 target_link_libraries(baccan_tune_tests PRIVATE baccan_tune Catch2::Catch2WithMain baccan::warnings)
@@ -213,7 +219,7 @@ target_link_libraries(baccan_tune_report PRIVATE baccan_tune baccan::warnings)
 
 # ---- UI panels: Dear ImGui driven headless (no window, no renderer), synthetic input -----------------
 add_executable(baccan_ui_tests ui/test_pitch_editor_ui.cpp ui/test_timeline_menus_ui.cpp ui/test_mixer_ui.cpp
-                               ui/test_audio_editor_ui.cpp)
+                               ui/test_audio_editor_ui.cpp isolated_user_dirs.cpp)
 target_link_libraries(baccan_ui_tests PRIVATE baccan_ui baccan::imgui Catch2::Catch2WithMain baccan::warnings)
 if(TARGET baccan::fx_ui) # M26: the analyzer editors, in the same binary
     target_sources(baccan_ui_tests PRIVATE ui/test_analyzer_editors_ui.cpp ui/test_effect_editors_ui.cpp)
@@ -222,5 +228,10 @@ endif()
 target_sources(baccan_ui_tests PRIVATE ui/test_timeline_tempo_ui.cpp) # D-022
 target_sources(baccan_ui_tests PRIVATE ui/test_sampler_ui.cpp) # M30
 target_sources(baccan_ui_tests PRIVATE ui/test_player_ui.cpp) # M31
+target_sources(baccan_ui_tests PRIVATE ui/test_piano_roll_playback_ui.cpp)
 target_sources(baccan_ui_tests PRIVATE ui/test_activity_indicator_ui.cpp ui/test_project_workflow_async.cpp) # docs/ACTIVITY.md
+target_sources(baccan_ui_tests PRIVATE ui/test_kit_ui.cpp) # docs/UI_DESIGN.md
+target_sources(baccan_ui_tests PRIVATE ui/test_readouts_ui.cpp)
+target_sources(baccan_ui_tests PRIVATE ui/test_main_window_ui.cpp) # stage 2: layout classes, panel chrome
+target_sources(baccan_ui_tests PRIVATE ui/test_layouts_ui.cpp) # named layouts (docs/UI_WINDOWING.md)
 catch_discover_tests(baccan_ui_tests PROPERTIES LABELS "ui")

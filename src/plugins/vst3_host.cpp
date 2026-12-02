@@ -406,9 +406,18 @@ struct Vst3Host::HostFrameAndRunLoop final : public vst3::IPlugFrame,
     vst3::tresult endEdit(vst3::ParamID /*id*/) override { return vst3::kResultOk; }
     vst3::tresult restartComponent(vst3::int32 flags) override {
         constexpr vst3::int32 kReloadComponent = 1;
+        constexpr vst3::int32 kParamValuesChanged = 4;
         constexpr vst3::int32 kLatencyChanged = 8;
+        constexpr vst3::int32 kParamTitlesChanged = 16;
         if (owner != nullptr && (flags & (kReloadComponent | kLatencyChanged)) != 0) {
             owner->latency_dirty_.store(true, std::memory_order_release);
+        }
+        // Read later, on the main thread's poll: the plugin may still be in the middle of the change.
+        if (owner != nullptr && (flags & kParamTitlesChanged) != 0) {
+            owner->param_titles_dirty_.store(true, std::memory_order_release);
+        }
+        if (owner != nullptr && (flags & (kReloadComponent | kParamValuesChanged | kParamTitlesChanged)) != 0) {
+            owner->param_values_dirty_.store(true, std::memory_order_release);
         }
         return vst3::kResultOk;
     }
@@ -784,6 +793,45 @@ void Vst3Host::refresh_latency() noexcept {
     }
 }
 
+void Vst3Host::refresh_parameters(bool force) noexcept {
+    if (controller_ == nullptr || !on_main_thread_outside_audio()) {
+        return;
+    }
+    const bool announced = param_values_dirty_.exchange(false, std::memory_order_acq_rel);
+    if (!announced && !force) {
+        return;
+    }
+    sync_controller(); // what the host set and has not told the controller yet
+    // Names first. Only the cached entries are rewritten: the audio thread reads their ids, so the
+    // list itself never changes here.
+    if (param_titles_dirty_.exchange(false, std::memory_order_acq_rel)) {
+        const vst3::int32 total = controller_->getParameterCount();
+        for (vst3::int32 i = 0; i < total; ++i) {
+            vst3::ParameterInfo pinfo{};
+            if (controller_->getParameterInfo(i, pinfo) != vst3::kResultOk) {
+                continue;
+            }
+            for (std::uint32_t k = 0; k < param_count_; ++k) {
+                if (params_[k].vst_id == pinfo.id) {
+                    utf16_to_ascii(params_[k].name.data(), params_[k].name.size(), pinfo.title);
+                    utf16_to_ascii(params_[k].unit.data(), params_[k].unit.size(), pinfo.units);
+                    break;
+                }
+            }
+        }
+    }
+    for (std::uint32_t i = 0; i < param_count_; ++i) {
+        CachedParam& cp = params_[i];
+        if (cp.pending.load(std::memory_order_acquire)) {
+            continue; // set by the host and not processed yet: newer than the plugin's
+        }
+        cp.current_norm.store(
+            std::clamp(static_cast<float>(controller_->getParamNormalized(cp.vst_id)), 0.0F, 1.0F),
+            std::memory_order_release);
+        cp.formatted_norm = -1.0F;
+    }
+}
+
 void Vst3Host::cache_parameters() noexcept {
     param_count_ = 0;
     if (controller_ == nullptr) {
@@ -1145,7 +1193,7 @@ bool Vst3Host::load_state_from_buffer(const std::uint8_t* src, std::size_t size)
 }
 
 bool Vst3Host::has_gui() const noexcept {
-    // Called every UI frame by the Device Rack: probing creates (and destroys) a full plugin
+    // Called every UI frame by the Inspector: probing creates (and destroys) a full plugin
     // editor, which for yabridge plugins means spawning the Windows GUI. Probe once.
     if (has_gui_cached_ >= 0) {
         return has_gui_cached_ == 1;

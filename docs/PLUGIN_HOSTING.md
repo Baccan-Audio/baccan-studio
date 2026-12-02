@@ -27,7 +27,7 @@ Built-in devices (`builtin.*`) use the same slot abstraction.
   - VST3: `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`
   - including yabridge wrappers living in those paths (`~/.vst3/yabridge`, `~/.clap/yabridge`)
   - plus custom folders from **Settings → Plugins** (`settings.json` → `plugins.extra_paths`)
-- Rescans run in the background with progress and cancel (Settings → Plugins, Device Rack *Scan Plugins*).
+- Rescans run in the background with progress and cancel (Settings → Plugins, the Inspector's rescan button).
 - **Windows plugins:** Settings → Plugins detects plugins installed in Wine prefixes and can register them with yabridge (`yabridgectl add` + `sync`) — see [SETTINGS.md](SETTINGS.md#windows-plugins-wine--yabridge).
 - Output: on-disk cache (`~/.config/baccan-studio/plugins_cache.json`) with id, name, vendor, format, categories, scan result.
 - Plugins that crash or time out are flagged and skipped on subsequent scans.
@@ -182,15 +182,24 @@ yabridge `7529c2d` on Wine 10.0:
 
 - **Kontakt 8** loads in about 7 s; an empty instance's state (about 3.7–3.9 KB) saves and loads, also into a new
   process. Its bytes differ on every save (something like a time stamp), so states are compared by size, not by
-  hash. No instrument could be loaded without a person, so **whether a captured state brings back its instrument
-  and samples is not verified**.
+  hash.
+- **A captured Kontakt instrument comes back** (a Nucleus patch captured by a person, 2.2 MB of state): applied in
+  a new process it loads instrument and samples and plays (measured on the track: peaks around -10 dBFS), both on
+  a new track and into the same plugin. Restoring it holds the window for about 4 s.
+- **Found and fixed: that instrument was silent at first.** The capture had saved, beside the state, 128 host
+  parameter slots as Baccan last read them, from before the instrument was loaded: 127 zeros. Written back after
+  the state they set *Mixes Volume*, *Dynamics*, *Expression* and *Sustain* to 0 (Kontakt showed the instrument;
+  nothing sounded until another was loaded). Now the state decides: a preset keeps beside it only the parameters
+  set from Baccan, older files' parameters are ignored when there is a state, and the values and names are
+  re-read when the plugin announces a change (`restartComponent`) and before a capture.
 - **Nexus** loads in about 3 s; its state (1680 bytes) saves and loads without error, also into a new process. This
   shows the mechanism, not that a sound comes back: every state taken was the same (only the default preset could
   be selected without a person), and the "main filter" / "main cutoff" parameters changed nothing audible on it.
   Parameters set by the host headless did not appear in the state saved afterwards (the transport did not advance
-  there, so probably no audio block delivered them): presets therefore also keep the parameters and apply them
-  after the state (format 2). Checked with a test plugin and with Nexus: a preset saved with "main cutoff" at 0.1
-  gives 0.1 again in a new process (before this change: 1.0, the state's value).
+  there, so probably no audio block delivered them): presets therefore also keep the parameters set from Baccan
+  and apply them after the state (format 3). Checked with a test plugin and, with an earlier form of this rule,
+  with Nexus: a preset saved with "main cutoff" at 0.1 gave 0.1 again in a new process (without it: 1.0, the
+  state's value).
 - **Found and fixed:** Nexus lists 82 parameters "MIDI CC 0|n" (its `IMidiMapping` targets). They report 0, so a
   preset that wrote every parameter back after loading the state set channel volume (CC 7) to 0 and **silenced the
   plugin** in renders, project reloads and the next preset load. They are now marked `midi_controller` and never

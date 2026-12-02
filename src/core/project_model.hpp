@@ -85,7 +85,7 @@ enum class ZoneLoop : std::uint8_t {
 
 /// The preset player (`baccan.player`, docs/PLAYER.md). The id stays whatever it is called.
 inline constexpr std::string_view kPlayerId = "baccan.player";
-inline constexpr const char* kPlayerName = "Baccan Player"; ///< the shown name, in one place
+inline constexpr const char* kPlayerName = "Baciccia"; ///< the shown name, in one place
 /// Zones of one player instrument: the largest SFZ programs met have about 9000 regions.
 inline constexpr std::uint32_t kPlayerMaxZones = 16384;
 
@@ -219,6 +219,13 @@ struct DeviceInstanceModel {
     /// The preset player only: the instrument its zones belong to.
     std::optional<SoundReference> sound{};
     SoundBank bank{}; ///< the preset player only: its zones, sorted by id (`samples` stays empty)
+    /// An effect insert that passes its input through untouched (the editor frame's power button,
+    /// `plugin_set_bypass`). Instruments are never bypassed: a track is muted instead.
+    bool bypassed = false;
+    /// A/B compare (the editor frame): the parameters of the other setting, empty until the first
+    /// switch, and which of the two `params` holds ('A' or 'B'). A switch swaps them in one undo step.
+    std::vector<std::pair<std::uint32_t, float>> compare_params{};
+    char compare_slot = 'A';
 
     /// The device's sample slots wherever they are kept.
     [[nodiscard]] const std::vector<SampleSlotModel>& slots() const noexcept {
@@ -236,7 +243,9 @@ struct DeviceInstanceModel {
     bool operator==(const DeviceInstanceModel& other) const noexcept {
         return instance_id == other.instance_id && plugin_id == other.plugin_id && params == other.params &&
                state_b64 == other.state_b64 && sidechain_track_id == other.sidechain_track_id && sound == other.sound &&
-               (bank == other.bank || slots() == other.slots()) && samples == other.samples;
+               (bank == other.bank || slots() == other.slots()) && samples == other.samples &&
+               bypassed == other.bypassed && compare_params == other.compare_params &&
+               compare_slot == other.compare_slot;
     }
 };
 

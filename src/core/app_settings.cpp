@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -73,6 +74,36 @@ PanelState panel_from_json(const json& j) {
     return p;
 }
 
+json window_to_json(const WindowSettings& w) {
+    json j = {
+        {"width", w.width},
+        {"height", w.height},
+        {"maximized", w.maximized},
+        {"fullscreen", w.fullscreen},
+    };
+    if (w.has_position) {
+        j["x"] = w.x;
+        j["y"] = w.y;
+    }
+    return j;
+}
+
+WindowSettings window_from_json(const json& j) {
+    WindowSettings w;
+    read_if(j, "width", w.width);
+    read_if(j, "height", w.height);
+    read_if(j, "maximized", w.maximized);
+    read_if(j, "fullscreen", w.fullscreen);
+    if (j.is_object() && j.contains("x") && j.contains("y") && j["x"].is_number_integer() &&
+        j["y"].is_number_integer()) {
+        read_if(j, "x", w.x);
+        read_if(j, "y", w.y);
+        w.has_position = true;
+    }
+    sanitize(w);
+    return w;
+}
+
 void read_strings(const json& obj, const char* key, std::vector<std::string>& out,
                   bool keep_empty = false) {
     if (!obj.is_object()) {
@@ -108,6 +139,9 @@ void sanitize(AppSettings& s) {
     if (s.ui_scale != 0.0F) {
         s.ui_scale = std::clamp(s.ui_scale, 0.75F, 2.5F);
     }
+    if (s.theme != "graphite" && s.theme != "daylight") {
+        s.theme = "graphite";
+    }
     auto& a = s.audio;
     if (a.requested_buffer_size != 0U) {
         // Power of two between 32 and 4096 (the engine prepares at most 4096 frames).
@@ -129,9 +163,12 @@ void sanitize(AppSettings& s) {
         s.pitch_preview = "voice";
     }
     s.autosave_interval_s = std::clamp(s.autosave_interval_s, 15U, 3600U);
+    s.randomize_amount = std::isfinite(s.randomize_amount) ? std::clamp(s.randomize_amount, 0.05F, 1.0F) : 0.35F;
+    std::erase_if(s.favorite_presets, [](const std::string& f) { return f.find('/') == std::string::npos; });
     if (s.recent_projects.size() > AppSettings::kMaxRecentProjects) {
         s.recent_projects.resize(AppSettings::kMaxRecentProjects);
     }
+    sanitize(s.window);
     if (s.mcp.http_port < 1024U) {
         s.mcp.http_port = McpSettings{}.http_port;
     }
@@ -147,10 +184,12 @@ std::string to_json(const AppSettings& settings) {
         {"video_driver", std::string(to_string(settings.video_driver))},
         {"vsync", settings.vsync},
         {"ui_scale", settings.ui_scale},
+        {"theme", settings.theme},
         {"renderer", settings.renderer},
         {"vulkan_gpu", settings.vulkan_gpu},
         {"idle_power_saving", settings.idle_power_saving},
         {"panels", panels},
+        {"window", window_to_json(settings.window)},
         {"flp_sample_dirs", settings.flp_sample_dirs},
         {"browser_dirs", settings.browser_dirs},
         {"sound_dirs", settings.sound_dirs},
@@ -162,6 +201,8 @@ std::string to_json(const AppSettings& settings) {
         {"pitch_preview", settings.pitch_preview},
         {"autosave_enabled", settings.autosave_enabled},
         {"autosave_interval_s", settings.autosave_interval_s},
+        {"favorite_presets", settings.favorite_presets},
+        {"randomize_amount", settings.randomize_amount},
         {"audio",
          {
              {"backend", settings.audio.backend},
@@ -210,6 +251,7 @@ AppSettings settings_from_json(std::string_view text) {
     read_if(doc, "vsync", settings.vsync);
 
     read_if(doc, "ui_scale", settings.ui_scale);
+    read_if(doc, "theme", settings.theme);
     read_if(doc, "renderer", settings.renderer);
     read_if(doc, "vulkan_gpu", settings.vulkan_gpu);
     read_if(doc, "idle_power_saving", settings.idle_power_saving);
@@ -224,6 +266,8 @@ AppSettings settings_from_json(std::string_view text) {
     read_if(doc, "pitch_preview", settings.pitch_preview);
     read_if(doc, "autosave_enabled", settings.autosave_enabled);
     read_if(doc, "autosave_interval_s", settings.autosave_interval_s);
+    read_strings(doc, "favorite_presets", settings.favorite_presets);
+    read_if(doc, "randomize_amount", settings.randomize_amount);
 
     const json& audio = section(doc, "audio");
     read_if(audio, "backend", settings.audio.backend);
@@ -252,6 +296,7 @@ AppSettings settings_from_json(std::string_view text) {
     read_if(mcp, "socket_path", settings.mcp.socket_path);
     read_if(mcp, "http_enabled", settings.mcp.http_enabled);
     read_if(mcp, "http_port", settings.mcp.http_port);
+    settings.window = window_from_json(section(doc, "window"));
     if (const auto it = doc.find("panels"); it != doc.end() && it->is_object()) {
         for (const auto& [id, value] : it->items()) {
             settings.panels[id] = panel_from_json(value);

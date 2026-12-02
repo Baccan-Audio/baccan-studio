@@ -34,6 +34,8 @@ struct SettingsHost {
     std::function<void()> apply_mcp{};           ///< Start/stop socket + HTTP per settings.mcp
     std::function<void()> apply_interface{};     ///< VSync + UI scale
     std::function<void()> reset_layout{};
+    std::function<void()> save_layout{};         ///< View → Layouts → Save current layout as...
+    std::function<void()> manage_layouts{};      ///< View → Layouts → Manage layouts...
     std::function<void()> library_changed{};     ///< Browser folders changed → rescan
     std::function<std::filesystem::path()> effective_socket_path{};
     std::function<std::string()> renderer_description{}; ///< Active renderer, e.g. "Vulkan 1.4 · …"

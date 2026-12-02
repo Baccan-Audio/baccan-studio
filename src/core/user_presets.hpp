@@ -63,9 +63,12 @@ struct UserPresetData {
     std::vector<std::pair<std::uint32_t, float>> params; ///< (parameter id, normalized value)
     std::string state_b64;                               ///< opaque plugin state (third-party)
     PresetMeta meta;                                     ///< optional
-    /// 1: written before 2026-11-30 (its parameters may include MIDI controller stand-ins, which are
-    /// not trusted beside a plugin state); 2: parameters without them, optional `meta`.
-    int format_version = 2;
+    /// 1 and 2 list every parameter (1 even the MIDI controller stand-ins); 3: beside a plugin state,
+    /// only the parameters set from Baccan. `meta` is optional from 2 on.
+    int format_version = kFormatVersion;
+    static constexpr int kFormatVersion = 3;
+    /// With a plugin state: whether `params` may be written after it (see `capture_user_preset`).
+    [[nodiscard]] bool state_decides_params() const noexcept { return format_version >= 3; }
 };
 
 struct UserPresetInfo {

@@ -1,8 +1,13 @@
 #include "ui/panel_host.hpp"
 
 #include "core/frame_profiler.hpp"
+#include "ui/icons.hpp"
+#include "ui/kit.hpp"
+
+#include <imgui_internal.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 
 namespace baccan::ui {
@@ -112,6 +117,25 @@ void PanelHost::reset_states() {
     dirty_ = true;
 }
 
+void PanelHost::apply_states(const std::map<std::string, core::PanelState>& states) {
+    for (Entry& entry : entries_) {
+        const auto it = states.find(entry.panel->id());
+        if (it == states.end()) {
+            continue;
+        }
+        const bool was_detached = entry.state->detached;
+        *entry.state = it->second; // the map node stays: entries point into it
+        // One in its own window is placed there again; one that was in its own window goes back to its
+        // dock node (the layout's dock tree names it).
+        entry.pending_detach = entry.state->detached;
+        entry.pending_attach = was_detached && !entry.state->detached;
+        entry.focus_frames = 0;
+        entry.dock_beside.clear();
+        entry.sync_grace_frames = kSyncGraceFrames;
+    }
+    dirty_ = true;
+}
+
 bool PanelHost::consume_dirty() {
     const bool was_dirty = dirty_;
     dirty_ = false;
@@ -122,6 +146,9 @@ void PanelHost::draw_all(ImGuiID dockspace_id) {
     for (Entry& entry : entries_) {
         const core::FrameProfiler::ScopedSection timed(entry.panel->title()); // slow-frame logger
         draw_entry(entry, dockspace_id);
+    }
+    if (frames_drawn_ < kStartFrames) {
+        ++frames_drawn_;
     }
 }
 
@@ -182,7 +209,12 @@ void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
 
     bool open = true;
     const bool expanded =
-        ImGui::Begin(entry.window_name.c_str(), &open, entry.panel->window_flags());
+        ImGui::Begin(entry.window_name.c_str(), &open,
+                     entry.panel->window_flags() |
+                         // At start every panel appears at once: none takes the front of its dock node, so
+                         // the tabs in front are the ones saved (imgui.ini). Later a panel that appears comes
+                         // to the front, as before.
+                         (frames_drawn_ < kStartFrames ? ImGuiWindowFlags_NoFocusOnAppearing : ImGuiWindowFlags_None));
 
     // --- Sync persisted state with what ImGui actually did (user drags, docking, …) ---------
     const bool docked = ImGui::IsWindowDocked();
@@ -220,7 +252,10 @@ void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
 
     if (expanded) {
         draw_header(entry);
-        entry.panel->draw();
+        if (!entry.panel->toolbar_only()) {
+            entry.panel->draw();
+        }
+        draw_corner_buttons(entry);
     }
     ImGui::End();
 
@@ -230,35 +265,158 @@ void PanelHost::draw_entry(Entry& entry, ImGuiID dockspace_id) {
     }
 }
 
+float PanelHost::header_buttons_width() {
+    return 2.0F * kit::icon_button_width() + ImGui::GetStyle().ItemSpacing.x * 0.5F;
+}
+
+bool PanelHost::header_buttons_shown(const Entry& entry) {
+    // Shown while the pointer is over the panel, while its menu is open, or when a test asks.
+    return ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByPopup |
+                                  ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
+           ImGui::IsPopupOpen("##panel_menu_popup") || entry.menu_open;
+}
+
+void PanelHost::draw_header_buttons(Entry& entry) {
+    const bool detached = entry.state->detached;
+    const bool os_windows = supports_os_windows();
+    const char* pop_tip = detached ? "Dock back into the main window"
+                          : os_windows ? "Open in its own window"
+                                       : "Float over the main window";
+    if (kit::icon_button("##panel_popout", detached ? icons::kLayoutPanelLeft : icons::kSquareArrowOutUpRight,
+                         pop_tip)) {
+        set_detached(entry.panel->id(), !detached);
+    }
+    ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 0.5F);
+    if (kit::icon_button("##panel_menu", icons::kEllipsis, "Panel menu")) {
+        ImGui::OpenPopup("##panel_menu_popup");
+    }
+    if (ImGui::BeginPopup("##panel_menu_popup")) {
+        entry.menu_open = true;
+        draw_panel_menu_items(entry);
+        ImGui::EndPopup();
+    }
+}
+
+bool PanelHost::has_toolbar(const Entry& entry) {
+    // Known from the last frame: a panel whose toolbar drew nothing gets no toolbar row.
+    return entry.panel->toolbar_only() || !entry.toolbar_measured || entry.toolbar_height > 0.5F;
+}
+
 void PanelHost::draw_header(Entry& entry) {
-    const core::PanelState& state = *entry.state;
-    const ImGuiStyle& style = ImGui::GetStyle();
-
     ImGui::PushID("##panel_header");
-    const float start_x = ImGui::GetCursorPosX();
+    // Pop-out and the panel menu sit at the right end of the first toolbar row and appear only
+    // while the pointer is over the panel. Their room is always kept: the toolbar wraps before it
+    // (kit::same_line_or_wrap), so nothing moves when they appear and nothing is drawn under them.
+    // A panel without a toolbar gets them over its top-right corner instead (draw_entry).
+    const ImVec2 start = ImGui::GetCursorPos();
+    const float buttons_w = header_buttons_width();
     const float avail = ImGui::GetContentRegionAvail().x;
+    const bool toolbar_only = entry.panel->toolbar_only();
+    const bool toolbar = has_toolbar(entry);
+    entry.buttons_shown = header_buttons_shown(entry); // reads last frame's menu_open
+    entry.menu_open = false;
+    if (toolbar && entry.buttons_shown) {
+        // A one-row panel centres the buttons on its row; others put them on the first toolbar line.
+        const float row_h = toolbar_only ? std::max(entry.toolbar_height, ImGui::GetFrameHeight())
+                                         : ImGui::GetFrameHeight();
+        const float y = start.y + std::floor((row_h - ImGui::GetFrameHeight()) * 0.5F);
+        ImGui::SetCursorPos(ImVec2(start.x + std::max(0.0F, avail - buttons_w), y));
+        draw_header_buttons(entry);
+        ImGui::SetCursorPos(start);
+    }
 
+    // Keep the toolbar clear of the buttons.
+    const float reserve = buttons_w + ImGui::GetStyle().ItemSpacing.x;
+    ImGui::PushClipRect(ImGui::GetCursorScreenPos(),
+                        ImVec2(ImGui::GetCursorScreenPos().x + std::max(0.0F, avail - reserve),
+                               ImGui::GetWindowPos().y + ImGui::GetWindowSize().y),
+                        true);
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const float saved_work = window->WorkRect.Max.x;
+    const float saved_content = window->ContentRegionRect.Max.x;
+    window->WorkRect.Max.x = std::max(window->WorkRect.Min.x, saved_work - reserve);
+    window->ContentRegionRect.Max.x = std::max(window->ContentRegionRect.Min.x, saved_content - reserve);
     ImGui::BeginGroup();
     entry.panel->draw_toolbar();
+    // For the layout check: how far the toolbar reaches past its room (under the panel buttons).
+    entry.toolbar_overflow = window->DC.CursorMaxPos.x - window->WorkRect.Max.x;
     ImGui::EndGroup();
-
-    const bool os_windows = supports_os_windows();
-    const char* label     = state.detached ? "Dock" : (os_windows ? "Detach" : "Float");
-    const float button_w = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0F;
-    ImGui::SameLine();
-    const float target_x = start_x + avail - button_w;
-    if (ImGui::GetCursorPosX() < target_x) {
-        ImGui::SetCursorPosX(target_x);
+    entry.toolbar_height = ImGui::GetItemRectSize().y;
+    entry.toolbar_measured = true;
+    window->WorkRect.Max.x = saved_work;
+    window->ContentRegionRect.Max.x = saved_content;
+    ImGui::PopClipRect();
+    if (!toolbar) {
+        ImGui::SetCursorPos(start); // no toolbar row: the panel starts at the top
+    } else {
+        // At least the height of the buttons.
+        if (ImGui::GetCursorPosY() < start.y + ImGui::GetFrameHeightWithSpacing()) {
+            ImGui::SetCursorPosY(start.y + ImGui::GetFrameHeightWithSpacing());
+        }
+        if (!toolbar_only) {
+            ImGui::Separator();
+        }
     }
-    if (ImGui::Button(label)) {
-        set_detached(entry.panel->id(), !state.detached);
-    }
-    ImGui::SetItemTooltip(state.detached ? "Dock back into the main window"
-                          : os_windows   ? "Detached (Independent Window)"
-                                         : "Floating window (this video driver cannot create "
-                                           "independent OS windows)");
-    ImGui::Separator();
     ImGui::PopID();
+}
+
+void PanelHost::draw_corner_buttons(Entry& entry) {
+    // Over the panel's top-right corner, in a small child submitted last so it is on top of
+    // the panel's own content and child windows (and gets the clicks there).
+    if (has_toolbar(entry) || !entry.buttons_shown) {
+        return;
+    }
+    ImGui::PushID("##panel_header");
+    const float h = ImGui::GetFrameHeight();
+    const float w = header_buttons_width();
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const ImVec2 pos(window->WorkRect.Max.x - w, window->WorkRect.Min.y);
+    const ImVec2 backup = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0F, 0.0F));
+    if (ImGui::BeginChild("##panel_corner", ImVec2(w, h), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground |
+                              ImGuiWindowFlags_NoSavedSettings)) {
+        draw_header_buttons(entry);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::SetCursorScreenPos(backup);
+    ImGui::Dummy(ImVec2(0.0F, 0.0F));
+    ImGui::PopID();
+}
+
+int PanelHost::report_toolbar_overflow() const {
+    int found = 0;
+    for (const Entry& entry : entries_) {
+        if (entry.state->visible && entry.toolbar_overflow > 1.5F) {
+            std::fprintf(stderr, "baccan: overflow: toolbar of \"%s\" by %.0f px\n", entry.panel->title(),
+                         entry.toolbar_overflow);
+            ++found;
+        }
+    }
+    return found;
+}
+
+void PanelHost::draw_panel_menu_items(Entry& entry) {
+    core::PanelState& state = *entry.state;
+    const bool os_windows = supports_os_windows();
+    const char* float_label = os_windows ? "Open in its own window" : "Float over the main window";
+    if (state.detached) {
+        if (ImGui::MenuItem("Dock back into the main window")) {
+            set_detached(entry.panel->id(), false);
+        }
+    } else if (ImGui::MenuItem(float_label)) {
+        set_detached(entry.panel->id(), true);
+    }
+    if (!os_windows) {
+        ImGui::SetItemTooltip("This video driver cannot create independent windows");
+    }
+    ImGui::TextDisabled("Tip: drag the panel's tab to move or float it");
+    ImGui::Separator();
+    if (ImGui::MenuItem("Hide panel")) {
+        hide(entry.panel->id());
+    }
 }
 
 void PanelHost::draw_view_menu_items() {
@@ -268,7 +426,7 @@ void PanelHost::draw_view_menu_items() {
             if (ImGui::MenuItem("Visible", nullptr, &state.visible)) {
                 dirty_ = true;
             }
-            if (ImGui::MenuItem("Detached (Independent Window)", nullptr, state.detached)) {
+            if (ImGui::MenuItem(supports_os_windows() ? "In its own window" : "Floating", nullptr, state.detached)) {
                 set_detached(entry.panel->id(), !state.detached);
             }
             ImGui::EndMenu();

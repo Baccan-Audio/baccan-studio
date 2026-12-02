@@ -166,7 +166,7 @@ TEST_CASE("Preset files: old ones still load, metadata is read without the plugi
     CHECK(back.state_b64.size() == p.state_b64.size());
     CHECK(back.meta.description == "soft");
     CHECK(back.meta.keyswitches.front().name == "Legato");
-    CHECK(back.format_version == 2);
+    CHECK(back.format_version == core::UserPresetData::kFormatVersion);
 
     const auto library = core::scan_preset_library();
     CHECK(library.size() == 3U);
@@ -373,6 +373,16 @@ TEST_CASE("Instrument catalogue: definitions, names from paths, load, capture, r
     CHECK(s.call("instrument_load", {{"entry_id", unavailable["entry_id"]}})["error"].get<std::string>().find(
               "No Such Plugin") != std::string::npos);
 
+    // Another project reuses the track ids: what instrument_load left behind is not compared with.
+    const json choir_load = s.call("instrument_load", {{"entry_id", choir_entry["entry_id"]}});
+    REQUIRE(choir_load["status"] == "needs_capture");
+    const json again{{"entry_id", choir_entry["entry_id"]}, {"track_id", choir_load["track_id"]}};
+    CHECK(s.call("instrument_capture", again)["ok"] == false);
+    s.bus.reset_model(core::ProjectModel{s.bus.model()}); // as opening a project that holds the same track
+    const json blind = s.call("instrument_capture", again);
+    REQUIRE(blind["ok"] == true);
+    CHECK(blind["warning"].is_string());
+
     // The resource summarises; without definitions the catalogue is simply empty.
     CHECK(s.resource("baccan://instruments/catalog")["definitions"].size() == 2U);
     s.instruments.configure({}, {}, {});
@@ -418,7 +428,7 @@ TEST_CASE("Instrument catalogue: Wine paths and plugin matching", "[catalogue]")
     CHECK(why.find("scan failed") != std::string::npos);
 }
 
-TEST_CASE("Presets: saved parameters follow the state (format 2), older files trust the state", "[mcp][presets]") {
+TEST_CASE("Presets: parameters set from Baccan follow the state, older files trust the state", "[mcp][presets]") {
     if (!synth_registered()) {
         SKIP("the test CLAP synth was not built");
     }
@@ -441,16 +451,55 @@ TEST_CASE("Presets: saved parameters follow the state (format 2), older files tr
     REQUIRE(s.call("preset_apply", {{"preset_id", two}, {"track_id", track}})["ok"] == true);
     CHECK(s.param(inst, 0) == Approx(0.6F)); // the same device: likewise
 
-    // A format 1 file: its parameters may be controller stand-ins, so only the state counts.
-    write(core::user_presets_root() / kSynth / "Old.json",
-          json{{"format", "baccan-preset"}, {"format_version", 1}, {"name", "Old"}, {"plugin_id", kSynth},
-               {"params", json::array({{{"id", 0}, {"value", 0.6}}})}, {"state_b64", synth_state(0.25, 0.5)}}.dump());
-    const std::string old = std::string(kSynth) + "/Old";
-    const json fresh_old = s.call("preset_apply", {{"preset_id", old}});
-    REQUIRE(fresh_old["ok"] == true);
-    CHECK(s.param(fresh_old["instance_id"].get<std::uint32_t>(), 0) == Approx(0.25F));
-    REQUIRE(s.call("preset_apply", {{"preset_id", old}, {"track_id", track}})["ok"] == true);
-    CHECK(s.param(inst, 0) == Approx(0.25F));
+    // Files of formats 1 and 2 list every parameter, whatever the state holds: writing them silenced
+    // a Kontakt instrument whose values had not been read yet. Only the state counts.
+    for (const int version : {1, 2}) {
+        const std::string name = "Old " + std::to_string(version);
+        write(core::user_presets_root() / kSynth / (name + ".json"),
+              json{{"format", "baccan-preset"}, {"format_version", version}, {"name", name}, {"plugin_id", kSynth},
+                   {"params", json::array({{{"id", 0}, {"value", 0.0}}})}, {"state_b64", synth_state(0.25, 0.5)}}
+                  .dump());
+        const std::string old = std::string(kSynth) + "/" + name;
+        const json fresh_old = s.call("preset_apply", {{"preset_id", old}});
+        REQUIRE(fresh_old["ok"] == true);
+        CHECK(s.param(fresh_old["instance_id"].get<std::uint32_t>(), 0) == Approx(0.25F));
+        // Into the plugin already there: the project's setting of the previous sound goes away too,
+        // and one undo brings it back.
+        REQUIRE(s.call("plugin_set_param", {{"instance_id", inst}, {"param_id", 0}, {"normalized_value", 0.9}})["ok"] ==
+                true);
+        REQUIRE(s.call("preset_apply", {{"preset_id", old}, {"track_id", track}})["ok"] == true);
+        CHECK(s.param(inst, 0) == Approx(0.25F));
+        CHECK(s.bus.device_params(track, -1).empty());
+        REQUIRE(s.bus.undo());
+        CHECK(s.bus.device_params(track, -1).size() == 1U);
+    }
+}
+
+TEST_CASE("Presets: with a plugin state, only parameters set from Baccan are saved", "[mcp][presets]") {
+    if (!synth_registered()) {
+        SKIP("the test CLAP synth was not built");
+    }
+    Studio s("overrides");
+    const json track = s.call("track_create", {{"name", "T"}, {"kind", "instrument"}});
+    const json loaded = s.call("plugin_load", {{"track_id", track["track_id"]}, {"slot_role", "instrument"},
+                                               {"plugin_id", kSynth}});
+    REQUIRE(loaded["ok"] == true);
+    const auto save = [&](const char* name) {
+        const json r = s.call("plugin_save_preset", {{"track_id", track["track_id"]}, {"slot_index", -1},
+                                                     {"name", name}});
+        REQUIRE(r["ok"] == true);
+        core::UserPresetData data;
+        REQUIRE(core::load_user_preset(r["path"].get<std::string>(), data));
+        CHECK_FALSE(data.state_b64.empty());
+        return data.params;
+    };
+    CHECK(save("Untouched").empty()); // as after loading an instrument in the plugin's own window
+    REQUIRE(s.call("plugin_set_param", {{"instance_id", loaded["instance_id"]}, {"param_id", 0},
+                                        {"normalized_value", 0.3}})["ok"] == true);
+    const auto set = save("One Set");
+    REQUIRE(set.size() == 1U);
+    CHECK(set.front().first == 0U);
+    CHECK(set.front().second == Approx(0.3F));
 }
 
 #if defined(BACCAN_TEST_PLUGINS_DIR)
@@ -485,6 +534,12 @@ TEST_CASE("Presets: a VST3 plugin's MIDI controller parameters are marked and ne
         }
     }
     REQUIRE(marked == 1U);
+    // Both set from Baccan: the ordinary one is saved, the controller stand-in is not.
+    const auto instance = loaded["instance_id"].get<std::uint32_t>();
+    for (const std::uint32_t id : {color, color == 0U ? 1U : 0U}) {
+        REQUIRE(s.call("plugin_set_param", {{"instance_id", instance}, {"param_id", id}, {"normalized_value", 0.4}})
+                    ["ok"] == true);
+    }
     const json saved = s.call("plugin_save_preset", {{"track_id", track["track_id"]}, {"slot_index", -1},
                                                      {"name", "No CC"}});
     REQUIRE(saved["ok"] == true);

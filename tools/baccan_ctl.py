@@ -29,6 +29,14 @@ Examples:
   # Show the editor of an analyzer on FX insert 0 of track 1, and reset a Baccan Meter:
   python3 tools/baccan_ctl.py open-editor --track 1 --slot 0
   python3 tools/baccan_ctl.py set-param --track 1 --slot 0 reset 1
+  # What a Bus Compressor on FX insert 1 of track 2 is doing (gain reduction, loudness):
+  python3 tools/baccan_ctl.py readings --track 2 --slot 1
+  # The editor frame: bypass an effect, compare A/B, randomise, step presets, star one:
+  python3 tools/baccan_ctl.py bypass --track 2 --slot 1 on
+  python3 tools/baccan_ctl.py compare --track 2 --slot 1 switch
+  python3 tools/baccan_ctl.py randomize --track 1 --amount 0.2 --seed 7
+  python3 tools/baccan_ctl.py preset-step --track 1 next
+  python3 tools/baccan_ctl.py favorite baccan.compressor "Gentle Master Bus Glue"
 
   # Audio Editor: measure audio clip 1 on track 3, then normalize its first two seconds:
   python3 tools/baccan_ctl.py audio info 3 1
@@ -44,9 +52,11 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -61,6 +71,15 @@ def default_socket_path() -> str:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
     return str(base / "baccan-studio" / "mcp.sock")
+
+
+def _die_with_parent() -> None:
+    """In the child, before exec: the kernel kills the headless application when this script ends, even
+    when it is killed itself (a test timeout), so no `--mcp-stdio` process is left behind."""
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
 
 
 class McpClient:
@@ -106,6 +125,7 @@ class McpClient:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,  # a full pipe would stall a long session
                 text=True,
+                preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None,
             )
 
         self.request("initialize", {"protocolVersion": "2024-11-05"})
@@ -161,6 +181,15 @@ class McpClient:
                 self._proc.wait()
         if self._temp is not None:
             self._temp.cleanup()
+
+
+def slot_instance(client: "McpClient", track: int, slot: int) -> int:
+    """The instance_id of the plugin in a slot (-1 instrument, 0..3 inserts) of a track, 0 when empty."""
+    info = client.read_resource(f"baccan://tracks/{track}")
+    for plugin in info.get("plugins", []):
+        if plugin.get("slot_index") == slot:
+            return int(plugin.get("instance_id", 0))
+    return 0
 
 
 def run_harmony(client: "McpClient", args: argparse.Namespace) -> int:
@@ -780,7 +809,7 @@ def add_sampler_parser(sub: Any) -> None:
 
 
 def add_player_parser(sub: Any) -> None:
-    p = sub.add_parser("player", help="Preset player: sound packs and SFZ instruments, credits")
+    p = sub.add_parser("player", help="Baciccia, the preset player: sound packs and SFZ instruments, credits")
     p.add_argument("--json", action="store_true", help="Print the raw reply")
     s = p.add_subparsers(dest="player_cmd", required=True)
     q = s.add_parser("list", help="Instruments of the sound folders: list [WORDS]")
@@ -799,7 +828,7 @@ def add_player_parser(sub: Any) -> None:
     q.add_argument("track", type=int)
     q.add_argument("name")
     s.add_parser("credits", help="Who made the loaded sounds, under which licence, and what they ask")
-    q = s.add_parser("open", help="Show the player window (running app): open TRACK [sound|map|about|CATEGORY]")
+    q = s.add_parser("open", help="Show the Baciccia window (running app): open TRACK [sound|map|about|CATEGORY]")
     q.add_argument("track", type=int)
     q.add_argument("view", nargs="?", default="", help="sound, map, about, or a category such as Piano")
 
@@ -989,6 +1018,79 @@ def run_preset(client: "McpClient", args: Any) -> int:
     else:
         res = client.call_tool("preset_delete", {"preset_id": args.preset_id})
     print(json.dumps(res, indent=2 if args.json else None))
+    return 0 if res.get("ok") else 1
+
+
+def add_layout_parser(sub: Any) -> None:
+    p = sub.add_parser("layout", help="Named layouts of the panels (View > Layouts) and the main window")
+    p.add_argument("--json", action="store_true", help="Print the raw reply")
+    s = p.add_subparsers(dest="layout_cmd", required=True)
+    s.add_parser("list", help="Saved layouts, and files that could not be read")
+    q = s.add_parser("save", help="Save the current arrangement: save NAME [--replace] (running app)")
+    q.add_argument("name")
+    q.add_argument("--replace", action="store_true", help="Overwrite a layout of that name")
+    q = s.add_parser("load", help="Arrange the panels as a saved layout: load NAME (running app)")
+    q.add_argument("name")
+    q = s.add_parser("rename", help="Rename a saved layout: rename NAME NEW_NAME")
+    q.add_argument("name")
+    q.add_argument("new_name")
+    q = s.add_parser("delete", help="Delete a saved layout: delete NAME (cannot be undone)")
+    q.add_argument("name")
+    s.add_parser("reset", help="The default layout for the window's size (running app)")
+    s.add_parser("window", help="The main window's size and state, and what is kept for the next start")
+
+
+def run_layout(client: "McpClient", args: Any) -> int:
+    cmd = args.layout_cmd
+    if cmd == "window":
+        data = client.read_resource("baccan://window")
+        if args.json:
+            print(json.dumps(data, indent=2))
+            return 0
+        if data.get("available"):
+            state = "full screen" if data.get("fullscreen") else "maximised" if data.get("maximized") else "normal"
+            where = f" at {data['x']},{data['y']}" if "x" in data else ""
+            print(f"Window: {data['width']} x {data['height']}{where}, {state} ({data.get('video_driver', '')})")
+        else:
+            print(f"No window: {data.get('reason', 'not available')}")
+        saved = data.get("saved", {})
+        if saved.get("width"):
+            print(f"Kept for the next start: {saved['width']} x {saved['height']}"
+                  f"{', maximised' if saved.get('maximized') else ''}{', full screen' if saved.get('fullscreen') else ''}")
+        else:
+            print("Nothing kept yet: the next start uses the default size")
+        return 0
+    if cmd == "list":
+        res = client.call_tool("layout_list", {})
+        if args.json or not res.get("ok"):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        for item in res["layouts"]:
+            mark = "*" if item["name"] == res.get("current") else " "
+            size = f"  ({item['window_width']} x {item['window_height']})" if item.get("window_width") else ""
+            print(f"{mark} {item['name']}{size}")
+        print(f"{res['count']} of at most {res['max']} layouts")
+        for bad in res["unreadable"]:
+            print(f"Unreadable: {bad['reason']}")
+        return 0
+    if cmd == "save":
+        res = client.call_tool("layout_save", {"name": args.name, "replace": args.replace})
+    elif cmd == "load":
+        res = client.call_tool("layout_load", {"name": args.name})
+    elif cmd == "rename":
+        res = client.call_tool("layout_rename", {"name": args.name, "new_name": args.new_name})
+    elif cmd == "delete":
+        res = client.call_tool("layout_delete", {"name": args.name})
+    else:
+        res = client.call_tool("layout_reset", {})
+    if args.json or not res.get("ok"):
+        print(json.dumps(res, indent=2 if args.json else None))
+    elif cmd == "delete":
+        print(f"Deleted {res['deleted']}")
+    elif cmd == "reset":
+        print("The default layout applies on the next frame")
+    else:
+        print(f"{cmd.capitalize()}: {res['name']} ({res['file']})")
     return 0 if res.get("ok") else 1
 
 
@@ -1475,6 +1577,42 @@ def main() -> int:
     p_editor.add_argument("--slot", type=int, default=0, help="FX insert 0..3")
     p_editor.add_argument("--close", action="store_true", help="Hide the editor instead")
 
+    p_read = sub.add_parser(
+        "readings",
+        help="Live readings of a Baccan Meter or Bus Compressor (levels, gain reduction, loudness)",
+    )
+    p_read.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")
+    p_read.add_argument("--track", type=int, default=1, help="Target track_id (if --instance not set)")
+    p_read.add_argument("--slot", type=int, default=0, help="FX insert 0..3")
+    p_read.add_argument("--reset", action="store_true", help="Compressor: clear its maxima after reading")
+
+    def slot_target(parser: argparse.ArgumentParser, default_slot: int = 0) -> None:
+        parser.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")
+        parser.add_argument("--track", type=int, default=1, help="Target track_id (if --instance not set)")
+        parser.add_argument("--slot", type=int, default=default_slot, help="-1 for Instrument, 0..3 for FX insert")
+
+    p_bypass = sub.add_parser("bypass", help="Bypass an effect insert or turn it back on: bypass on|off (one undo step)")
+    slot_target(p_bypass)
+    p_bypass.add_argument("state", choices=["on", "off"], help="on: bypass the effect; off: turn it back on")
+
+    p_compare = sub.add_parser("compare", help="A/B compare of a plugin's settings: compare switch|copy|status")
+    slot_target(p_compare, -1)
+    p_compare.add_argument("action", choices=["switch", "copy", "status"])
+
+    p_rand = sub.add_parser("randomize", help="Move every parameter of a plugin a random amount (one undo step)")
+    slot_target(p_rand, -1)
+    p_rand.add_argument("--amount", type=float, default=None, help="0.05..1 of each range (default: the setting)")
+    p_rand.add_argument("--seed", type=int, default=None, help="Repeatable randomness")
+
+    p_step = sub.add_parser("preset-step", help="Load the next or previous preset of a plugin: preset-step next|prev")
+    slot_target(p_step, -1)
+    p_step.add_argument("direction", choices=["next", "prev"])
+
+    p_fav = sub.add_parser("favorite", help="Star a preset (listed first in the editor): favorite PLUGIN_ID PRESET [--off]")
+    p_fav.add_argument("plugin_id", help="e.g. baccan.compressor")
+    p_fav.add_argument("preset", help="The preset's name")
+    p_fav.add_argument("--off", action="store_true", help="Remove the star instead")
+
     p_set_auto = sub.add_parser(
         "set-automation",
         help="Create or replace a piecewise-linear automation lane on a track",
@@ -1570,6 +1708,12 @@ def main() -> int:
     p_loop.add_argument("state", nargs="?", choices=["on", "off"], help="Enable / disable looping")
     p_loop.add_argument("start", nargs="?", type=float, help="Loop start (beats)")
     p_loop.add_argument("end", nargs="?", type=float, help="Loop end (beats)")
+
+    p_scope = sub.add_parser(
+        "play-scope", help="Play the whole song or one MIDI clip alone: play-scope [song | clip TRACK CLIP]")
+    p_scope.add_argument("scope", nargs="?", choices=["song", "clip"], help="Omit to show it")
+    p_scope.add_argument("track", nargs="?", type=int, help="clip: the track id")
+    p_scope.add_argument("clip", nargs="?", type=int, help="clip: the clip id")
 
     p_markers = sub.add_parser(
         "markers", help="List / add / rename / move / delete Timeline markers"
@@ -1749,6 +1893,7 @@ def main() -> int:
     add_sampler_parser(sub)
     add_player_parser(sub)
     add_preset_parser(sub)
+    add_layout_parser(sub)
     add_instrument_parser(sub)
 
     sub.add_parser("undo", help="Undo the last CommandBus action")
@@ -1886,6 +2031,56 @@ def main() -> int:
                 call_args["track_id"] = args.track
                 call_args["slot_index"] = args.slot
             res = client.call_tool("plugin_open_editor", call_args)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd in ("bypass", "compare", "randomize", "preset-step"):
+            call_args: dict[str, Any] = {}
+            if args.instance > 0:
+                call_args["instance_id"] = args.instance
+            else:
+                call_args["track_id"] = args.track
+                call_args["slot_index"] = args.slot
+            if args.cmd == "bypass":
+                call_args["bypassed"] = args.state == "on"
+                res = client.call_tool("plugin_set_bypass", call_args)
+            elif args.cmd == "compare":
+                call_args["action"] = args.action
+                res = client.call_tool("plugin_compare", call_args)
+            elif args.cmd == "randomize":
+                if args.amount is not None:
+                    call_args["amount"] = args.amount
+                if args.seed is not None:
+                    call_args["seed"] = args.seed
+                res = client.call_tool("plugin_randomize", call_args)
+            else:
+                call_args["step"] = 1 if args.direction == "next" else -1
+                res = client.call_tool("plugin_load_preset", call_args)
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'refused')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "favorite":
+            current = client.read_resource("baccan://settings").get("favorite_presets", [])
+            key = f"{args.plugin_id}/{args.preset}"
+            wanted = [f for f in current if f != key] if args.off else (current if key in current else current + [key])
+            res = client.call_tool("settings_set", {"path": "favorite_presets", "value": wanted})
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'settings_set failed')}", file=sys.stderr)
+                return 1
+            print(json.dumps({"favorite_presets": wanted}, indent=2))
+            return 0
+
+        if args.cmd == "readings":
+            instance = args.instance or slot_instance(client, args.track, args.slot)
+            if instance <= 0:
+                print(f"No plugin on track {args.track} slot {args.slot}", file=sys.stderr)
+                return 1
+            call_args = {"instance_id": instance}
+            if args.reset:
+                call_args["reset"] = True
+            res = client.call_tool("analyzer_read", call_args)
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
 
@@ -2058,6 +2253,28 @@ def main() -> int:
             print(f"Loop {'on' if res.get('enabled') else 'off'}: "
                   f"{res.get('start_beat', 0):g} - {res.get('end_beat', 0):g} beats")
             return 0 if res.get("ok") else 1
+
+        if args.cmd == "play-scope":
+            if args.scope is None:
+                shown = client.read_resource("baccan://project/summary").get("play_scope", {})
+                res = {"ok": True, "play_scope": shown}
+            else:
+                scope_args: dict[str, Any] = {"scope": args.scope}
+                if args.track is not None:
+                    scope_args["track_id"] = args.track
+                if args.clip is not None:
+                    scope_args["clip_id"] = args.clip
+                res = client.call_tool("transport_set_play_scope", scope_args)
+            if not res.get("ok"):
+                print(res.get("error", "refused"), file=sys.stderr)
+                return 1
+            shown = res.get("play_scope", {})
+            if shown.get("scope") == "clip":
+                print(f"Playing clip {shown['clip_id']} of track {shown['track_id']} alone: "
+                      f"{shown['start_beat']:g} - {shown['end_beat']:g} beats")
+            else:
+                print("Playing the whole song")
+            return 0
 
         if args.cmd == "markers":
             a = args.args
@@ -2308,6 +2525,9 @@ def main() -> int:
 
         if args.cmd == "presets":
             return run_preset(client, args)
+
+        if args.cmd == "layout":
+            return run_layout(client, args)
 
         if args.cmd == "instrument":
             return run_instrument(client, args)

@@ -66,7 +66,7 @@ cmake --build build
 |--------|---------|
 | `baccan_core` | Platform-independent code (settings, paths, video-driver policy, `SpscQueue<T>`); no SDL/ImGui, unit-tested |
 | `baccan_audio` | Real-time PipeWire/JACK audio engine, `AudioGraph` (Sources → Groups → Aux → Master), `Transport`, `ChannelStrip`, `Graveyard` and built-in devices (`-fno-exceptions -fno-rtti`) |
-| `baccan_ui` | SDL3 + Vulkan/OpenGL renderer + ImGui shell, theme, panels (Transport, Timeline, Mixer, Device Rack) |
+| `baccan_ui` | SDL3 + Vulkan/OpenGL renderer + ImGui shell, theme, panels (Transport, Timeline, Mixer, Inspector) |
 | `baccan-studio` | The application |
 | `baccan_tests` | Catch2 tests, registered with CTest |
 
@@ -104,6 +104,12 @@ ctest --preset debug
 ```
 
 Catch2 v3 ([D-003](DECISIONS.md#d-003--test-framework)). Tests live in `tests/`, mirroring `src/`.
+
+Tests never touch your own settings, presets or recordings: every test binary points the XDG config,
+data and cache folders into a temporary directory before the first test
+(`tests/isolated_user_dirs.cpp`), also when it is started by hand. Link that file into any new test
+binary, and give a test that starts the application its own folders (as `tools/test_mcp_song.py`
+does).
 
 ## CI
 

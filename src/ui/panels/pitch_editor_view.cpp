@@ -43,7 +43,7 @@ std::shared_ptr<const core::AudioClipBuffer> reference_tone(double midi) {
 
 struct PitchEditorView::Context {
     std::string track_name;
-    ImU32 track_color = palette::kAccent;
+    ImU32 track_color = tokens().accent;
     bool frozen = false;
     core::ClipModel clip; ///< a copy: commands replace the model while the frame is drawn
     core::TempoMap tempo{120.0};
@@ -81,41 +81,7 @@ struct Rect {
 constexpr std::size_t kPeakBlock = 64;
 constexpr float kDragThreshold = 3.0F;
 
-// Palette: ink background, amber notes, sea blue for the selection (the app's colours).
-constexpr ImU32 kCanvasBg = IM_COL32(16, 17, 21, 255);
-constexpr ImU32 kRowInScale = IM_COL32(30, 32, 40, 255);
-constexpr ImU32 kRowOutScale = IM_COL32(20, 21, 26, 255);
-constexpr ImU32 kRowRoot = IM_COL32(40, 35, 28, 255);
-constexpr ImU32 kRowLine = IM_COL32(0, 0, 0, 95);
-constexpr ImU32 kOctaveLine = IM_COL32(255, 255, 255, 34);
-constexpr ImU32 kBarLine = IM_COL32(255, 255, 255, 40);
-constexpr ImU32 kBeatLine = IM_COL32(255, 255, 255, 15);
-constexpr ImU32 kSubLine = IM_COL32(255, 255, 255, 7);
-constexpr ImU32 kOutsideClip = IM_COL32(0, 0, 0, 125);
-
-struct BlobColors {
-    ImU32 top;
-    ImU32 middle;
-    ImU32 bottom;
-    ImU32 rim;
-};
-constexpr BlobColors kBlobNormal{IM_COL32(250, 192, 86, 235), IM_COL32(224, 156, 44, 235),
-                                 IM_COL32(168, 108, 26, 235), IM_COL32(255, 216, 138, 255)};
-constexpr BlobColors kBlobSelected{IM_COL32(122, 204, 246, 245), IM_COL32(58, 132, 214, 245),
-                                   IM_COL32(34, 82, 154, 245), IM_COL32(214, 240, 255, 255)};
-constexpr BlobColors kBlobMuted{IM_COL32(104, 108, 118, 150), IM_COL32(82, 85, 94, 150),
-                                IM_COL32(60, 62, 70, 150), IM_COL32(150, 154, 164, 200)};
-constexpr ImU32 kGhostFill = IM_COL32(255, 255, 255, 16);
-constexpr ImU32 kGhostRim = IM_COL32(255, 255, 255, 62);
-constexpr ImU32 kCurveEdited = IM_COL32(255, 249, 232, 245);
-constexpr ImU32 kCurveShadow = IM_COL32(20, 12, 0, 120);
-constexpr ImU32 kCurveOriginal = IM_COL32(255, 255, 255, 105);
-constexpr ImU32 kCurveBetween = IM_COL32(255, 232, 190, 75);
-constexpr ImU32 kPlayhead = IM_COL32(244, 96, 72, 255);
-constexpr ImU32 kTextBright = IM_COL32(236, 238, 244, 255);
-constexpr ImU32 kTextDim = IM_COL32(146, 151, 164, 255);
-constexpr ImU32 kSea = IM_COL32(88, 164, 236, 255);
-
+/// `col` with its alpha replaced by `alpha` (0..255). (The theme's `with_alpha` takes 0..1.)
 ImU32 with_alpha(ImU32 col, int alpha) {
     return (col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(std::clamp(alpha, 0, 255)) << IM_COL32_A_SHIFT);
 }
@@ -128,6 +94,54 @@ ImU32 lighten(ImU32 col, float amount) {
     return channel(IM_COL32_R_SHIFT) | channel(IM_COL32_G_SHIFT) | channel(IM_COL32_B_SHIFT) |
            (col & IM_COL32_A_MASK);
 }
+
+/// `col` shaded towards black by `amount` (a lighting effect, the same in both themes).
+ImU32 darken(ImU32 col, float amount) {
+    return (mix(col | IM_COL32_A_MASK, IM_COL32_BLACK, amount) & ~IM_COL32_A_MASK) | (col & IM_COL32_A_MASK);
+}
+
+/// A dark edge or separator line: black at `alpha` on the dark theme, a softer dark line on the
+/// light one.
+ImU32 edge(int alpha) { return with_alpha(tokens().shadow, tokens().dark ? alpha : alpha / 3); }
+
+// Palette, read from the theme at draw time: canvas background, amber (accent) notes, the
+// secondary hue (info) for the selection.
+ImU32 kCanvasBg() { return tokens().canvas; }
+ImU32 kRowInScale() { return tokens().frame; }
+ImU32 kRowOutScale() { return tokens().window; }
+ImU32 kRowRoot() { return mix(tokens().frame, tokens().accent, 0.08F); }
+ImU32 kRowLine() { return edge(95); }
+ImU32 kOctaveLine() { return ink(34); }
+ImU32 kBarLine() { return tokens().grid_bar; }
+ImU32 kBeatLine() { return tokens().grid_beat; }
+ImU32 kSubLine() { return tokens().grid_minor; }
+ImU32 kOutsideClip() { return with_alpha(tokens().canvas, 125); }
+
+struct BlobColors {
+    ImU32 top;
+    ImU32 middle;
+    ImU32 bottom;
+    ImU32 rim;
+};
+/// A vertically shaded blob around `base`: lit top, base middle, shaded bottom, a rim that
+/// stands out on the theme's background.
+BlobColors blob_colors(ImU32 base, int alpha, int rim_alpha) {
+    return {with_alpha(lighten(base, 0.2F), alpha), with_alpha(base, alpha), with_alpha(darken(base, 0.28F), alpha),
+            with_alpha(mix(lighten(base, 0.15F), tokens().text, 0.35F), rim_alpha)};
+}
+BlobColors kBlobNormal() { return blob_colors(tokens().accent, 235, 255); }
+BlobColors kBlobSelected() { return blob_colors(tokens().info, 245, 255); }
+BlobColors kBlobMuted() { return blob_colors(tokens().text_faint, 150, 200); }
+ImU32 kGhostFill() { return ink(16); }
+ImU32 kGhostRim() { return ink(62); }
+ImU32 kCurveEdited() { return with_alpha(mix(tokens().text, tokens().accent_hi, 0.12F), 245); }
+ImU32 kCurveShadow() { return with_alpha(tokens().canvas, 120); }
+ImU32 kCurveOriginal() { return ink(105); }
+ImU32 kCurveBetween() { return with_alpha(mix(tokens().text, tokens().accent_hi, 0.3F), 75); }
+ImU32 kPlayhead() { return tokens().playhead; }
+ImU32 kTextBright() { return tokens().text; }
+ImU32 kTextDim() { return tokens().text_dim; }
+ImU32 kSea() { return tokens().info; }
 
 bool is_black_key(int midi) {
     const int pc = ((midi % 12) + 12) % 12;
@@ -194,9 +208,9 @@ bool segmented(const char* id, const char* const* labels, const char* const* tip
         }
         const bool on = value == i;
         if (on) {
-            ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccent);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, palette::kAccent);
-            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(22, 18, 10, 255));
+            ImGui::PushStyleColor(ImGuiCol_Button, tokens().accent);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tokens().accent);
+            ImGui::PushStyleColor(ImGuiCol_Text, tokens().on_accent);
         }
         if (ImGui::Button(labels[i])) {
             value = i;
@@ -231,7 +245,7 @@ bool transport_button(const char* id, const char* label, bool stop, bool active)
     const float label_w = label[0] != '\0' ? ImGui::CalcTextSize(label).x + 6.0F * scale : 0.0F;
     const ImVec2 size(icon + label_w + ImGui::GetStyle().FramePadding.x * 2.0F, ImGui::GetFrameHeight());
     if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccentDim);
+        ImGui::PushStyleColor(ImGuiCol_Button, tokens().accent_lo);
     }
     const bool pressed = ImGui::Button(id, size);
     if (active) {
@@ -242,13 +256,13 @@ bool transport_button(const char* id, const char* label, bool stop, bool active)
     const float x = a.x + ImGui::GetStyle().FramePadding.x;
     const float cy = a.y + size.y * 0.5F;
     if (stop) {
-        dl->AddRectFilled(ImVec2(x, cy - icon * 0.45F), ImVec2(x + icon * 0.9F, cy + icon * 0.45F), kTextBright, 1.0F);
+        dl->AddRectFilled(ImVec2(x, cy - icon * 0.45F), ImVec2(x + icon * 0.9F, cy + icon * 0.45F), kTextBright(), 1.0F);
     } else {
         dl->AddTriangleFilled(ImVec2(x, cy - icon * 0.55F), ImVec2(x + icon, cy), ImVec2(x, cy + icon * 0.55F),
-                              kTextBright);
+                              kTextBright());
     }
     if (label_w > 0.0F) {
-        dl->AddText(ImVec2(x + icon + 6.0F * scale, a.y + ImGui::GetStyle().FramePadding.y), kTextBright, label);
+        dl->AddText(ImVec2(x + icon + 6.0F * scale, a.y + ImGui::GetStyle().FramePadding.y), kTextBright(), label);
     }
     return pressed;
 }
@@ -649,8 +663,7 @@ void PitchEditorView::play_in_mix(const Context& ctx) {
         from = std::clamp(first - 0.15, 0.0, ctx.length_s);
     }
     const double beat = ctx.tempo.beat_at_seconds(ctx.map.clip_start_s + from);
-    engine_.submit_command(
-        audio::EngineCommand::make_seek_samples(engine_.transport().beats_to_samples(std::max(0.0, beat))));
+    engine_.seek_to_beat(beat);
     engine_.submit_command(audio::EngineCommand::make_play(true));
     own_transport_ = true;
     own_transport_seen_ = false;
@@ -999,8 +1012,7 @@ void PitchEditorView::update_drag(Context& ctx, const Layout& l) {
         if (std::fabs(t - last_seek_s_) > 1e-4) {
             last_seek_s_ = t;
             const double beat = ctx.tempo.beat_at_seconds(ctx.map.clip_start_s + t);
-            engine_.submit_command(audio::EngineCommand::make_seek_samples(
-                engine_.transport().beats_to_samples(std::max(0.0, beat))));
+            engine_.seek_to_beat(beat);
         }
         return;
     }
@@ -1430,7 +1442,7 @@ void for_each_grid_beat(const core::TempoMap& tempo, double beat_from, double be
 
 void PitchEditorView::draw_ruler(const Context& ctx, const Layout& l) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(l.ruler.min(), l.ruler.max(), IM_COL32(26, 28, 34, 255));
+    dl->AddRectFilled(l.ruler.min(), l.ruler.max(), tokens().window);
     dl->PushClipRect(l.ruler.min(), l.ruler.max(), true);
     const double beat_from = ctx.tempo.beat_at_seconds(std::max(0.0, ctx.map.clip_start_s + t_of_x(l, l.grid.x0)));
     const double beat_to = ctx.tempo.beat_at_seconds(std::max(0.0, ctx.map.clip_start_s + t_of_x(l, l.grid.x1)));
@@ -1438,21 +1450,21 @@ void PitchEditorView::draw_ruler(const Context& ctx, const Layout& l) {
     for_each_grid_beat(ctx.tempo, beat_from - 8.0, beat_to, px_per_beat, [&](double beat, int level) {
         const float x = std::floor(x_of_t(l, ctx.tempo.seconds_at(beat) - ctx.map.clip_start_s)) + 0.5F;
         if (level == 2) {
-            dl->AddLine(ImVec2(x, l.ruler.y0 + 3.0F * l.scale), ImVec2(x, l.ruler.y1), IM_COL32(255, 255, 255, 110));
+            dl->AddLine(ImVec2(x, l.ruler.y0 + 3.0F * l.scale), ImVec2(x, l.ruler.y1), ink(110));
             char text[16];
             std::snprintf(text, sizeof text, "%d", ctx.tempo.bar_at(beat + 1e-6).bar);
-            text_at(dl, ImVec2(x + 4.0F * l.scale, l.ruler.y0 + 3.0F * l.scale), kTextBright, text, 0.88F);
+            text_at(dl, ImVec2(x + 4.0F * l.scale, l.ruler.y0 + 3.0F * l.scale), kTextBright(), text, 0.88F);
         } else if (level == 1) {
-            dl->AddLine(ImVec2(x, l.ruler.y1 - 7.0F * l.scale), ImVec2(x, l.ruler.y1), IM_COL32(255, 255, 255, 60));
+            dl->AddLine(ImVec2(x, l.ruler.y1 - 7.0F * l.scale), ImVec2(x, l.ruler.y1), ink(60));
             if (px_per_beat > 52.0) {
                 const auto pos = ctx.tempo.bar_at(beat + 1e-6);
                 char text[16];
                 std::snprintf(text, sizeof text, "%d.%d", pos.bar,
                               static_cast<int>(pos.beat_in_bar * pos.den / 4.0 + 1e-6) + 1);
-                text_at(dl, ImVec2(x + 4.0F * l.scale, l.ruler.y0 + 4.0F * l.scale), kTextDim, text, 0.78F);
+                text_at(dl, ImVec2(x + 4.0F * l.scale, l.ruler.y0 + 4.0F * l.scale), kTextDim(), text, 0.78F);
             }
         } else {
-            dl->AddLine(ImVec2(x, l.ruler.y1 - 4.0F * l.scale), ImVec2(x, l.ruler.y1), IM_COL32(255, 255, 255, 30));
+            dl->AddLine(ImVec2(x, l.ruler.y1 - 4.0F * l.scale), ImVec2(x, l.ruler.y1), ink(30));
         }
     });
     // The clip on the timeline.
@@ -1466,25 +1478,25 @@ void PitchEditorView::draw_grid(const Context& ctx, const Layout& l) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const tune::Scale scale = ctx.edit != nullptr ? ctx.edit->scale : tune::Scale{};
     const bool chromatic = scale.type == tune::ScaleType::Chromatic;
-    dl->AddRectFilled(l.grid.min(), l.grid.max(), kCanvasBg);
+    dl->AddRectFilled(l.grid.min(), l.grid.max(), kCanvasBg());
     dl->PushClipRect(l.grid.min(), l.grid.max(), true);
     const int top = static_cast<int>(std::ceil(view_.top)) + 1;
     const int bottom = static_cast<int>(std::floor(midi_of_y(l, l.grid.y1))) - 1;
     for (int midi = std::max(0, bottom); midi <= std::min(127, top); ++midi) {
         const float y0 = y_of_midi(l, midi + 0.5);
         const float y1 = y_of_midi(l, midi - 0.5);
-        ImU32 col = kRowInScale;
+        ImU32 col = kRowInScale();
         if (chromatic) {
-            col = is_black_key(midi) ? kRowOutScale : kRowInScale;
+            col = is_black_key(midi) ? kRowOutScale() : kRowInScale();
         } else if (((midi - scale.key) % 12 + 12) % 12 == 0) {
-            col = kRowRoot;
+            col = kRowRoot();
         } else if (!scale.contains(midi)) {
-            col = kRowOutScale;
+            col = kRowOutScale();
         }
         dl->AddRectFilled(ImVec2(l.grid.x0, y0), ImVec2(l.grid.x1, y1), col);
         const bool octave = midi % 12 == 0;
         dl->AddLine(ImVec2(l.grid.x0, std::floor(y1) + 0.5F), ImVec2(l.grid.x1, std::floor(y1) + 0.5F),
-                    octave ? kOctaveLine : kRowLine);
+                    octave ? kOctaveLine() : kRowLine());
     }
     const double beat_from = ctx.tempo.beat_at_seconds(std::max(0.0, ctx.map.clip_start_s + t_of_x(l, l.grid.x0)));
     const double beat_to = ctx.tempo.beat_at_seconds(std::max(0.0, ctx.map.clip_start_s + t_of_x(l, l.grid.x1)));
@@ -1492,7 +1504,7 @@ void PitchEditorView::draw_grid(const Context& ctx, const Layout& l) {
     for_each_grid_beat(ctx.tempo, beat_from, beat_to, px_per_beat, [&](double beat, int level) {
         const float x = std::floor(x_of_t(l, ctx.tempo.seconds_at(beat) - ctx.map.clip_start_s)) + 0.5F;
         dl->AddLine(ImVec2(x, l.grid.y0), ImVec2(x, l.grid.y1),
-                    level == 2 ? kBarLine : (level == 1 ? kBeatLine : kSubLine));
+                    level == 2 ? kBarLine() : (level == 1 ? kBeatLine() : kSubLine()));
     });
     dl->PopClipRect();
 }
@@ -1504,11 +1516,11 @@ void PitchEditorView::draw_clip_edges(const Context& ctx, const Layout& l) {
     const float a = x_of_t(l, 0.0);
     const float b = x_of_t(l, ctx.length_s);
     if (a > l.grid.x0) {
-        dl->AddRectFilled(l.grid.min(), ImVec2(a, l.grid.y1), kOutsideClip);
+        dl->AddRectFilled(l.grid.min(), ImVec2(a, l.grid.y1), kOutsideClip());
         dl->AddLine(ImVec2(a, l.grid.y0), ImVec2(a, l.grid.y1), with_alpha(ctx.track_color, 170));
     }
     if (b < l.grid.x1) {
-        dl->AddRectFilled(ImVec2(b, l.grid.y0), l.grid.max(), kOutsideClip);
+        dl->AddRectFilled(ImVec2(b, l.grid.y0), l.grid.max(), kOutsideClip());
         dl->AddLine(ImVec2(b, l.grid.y0), ImVec2(b, l.grid.y1), with_alpha(ctx.track_color, 170));
     }
     dl->PopClipRect();
@@ -1529,7 +1541,7 @@ void PitchEditorView::draw_keys(const Context& ctx, const Layout& l) {
         focus = static_cast<int>(std::lround(midi_of_y(l, mouse.y)));
     }
     dl->PushClipRect(l.keys.min(), l.keys.max(), true);
-    dl->AddRectFilled(l.keys.min(), l.keys.max(), IM_COL32(190, 192, 200, 255));
+    dl->AddRectFilled(l.keys.min(), l.keys.max(), mix(tokens().key_white, tokens().key_black, 0.12F));
     const int top = static_cast<int>(std::ceil(view_.top)) + 1;
     const int bottom = static_cast<int>(std::floor(midi_of_y(l, l.keys.y1))) - 1;
     const float font_h = ImGui::GetFontSize();
@@ -1537,31 +1549,31 @@ void PitchEditorView::draw_keys(const Context& ctx, const Layout& l) {
         const float y0 = y_of_midi(l, midi + 0.5);
         const float y1 = y_of_midi(l, midi - 0.5);
         const bool black = is_black_key(midi);
-        ImU32 col = black ? IM_COL32(44, 46, 55, 255) : IM_COL32(204, 206, 213, 255);
+        ImU32 col = black ? tokens().key_black : tokens().key_white;
         if (!chromatic && !scale.contains(midi)) {
-            col = black ? IM_COL32(34, 35, 41, 255) : IM_COL32(128, 130, 138, 255);
+            col = black ? mix(tokens().key_black, tokens().canvas, 0.35F) : mix(tokens().key_white, tokens().key_black, 0.4F);
         }
         if (midi == focus) {
-            col = black ? IM_COL32(190, 134, 40, 255) : IM_COL32(246, 196, 100, 255);
+            col = black ? mix(tokens().accent, tokens().key_black, 0.2F) : tokens().accent_hi;
         }
         dl->AddRectFilled(ImVec2(l.keys.x0, y0), ImVec2(l.keys.x1, y1), col);
         dl->AddLine(ImVec2(l.keys.x0, std::floor(y1) + 0.5F), ImVec2(l.keys.x1, std::floor(y1) + 0.5F),
-                    IM_COL32(20, 20, 26, midi % 12 == 0 || midi % 12 == 5 ? 150 : 70));
+                    with_alpha(tokens().key_black, midi % 12 == 0 || midi % 12 == 5 ? 150 : 70));
         if (!chromatic && scale.contains(midi)) {
             const bool root = ((midi - scale.key) % 12 + 12) % 12 == 0;
             dl->AddRectFilled(ImVec2(l.keys.x1 - (root ? 7.0F : 4.0F) * l.scale, y0 + 1.0F),
-                              ImVec2(l.keys.x1, y1 - 1.0F), root ? palette::kAccent : palette::kAccentDim);
+                              ImVec2(l.keys.x1, y1 - 1.0F), root ? tokens().accent : tokens().accent_lo);
         }
         const float row = y1 - y0;
         if (midi % 12 == 0 ? row >= 7.0F * l.scale : (row >= 13.0F * l.scale || midi == focus)) {
             const std::string name = tune::note_name(midi);
             const float size = std::min(0.82F, std::max(0.6F, row / font_h));
             text_at(dl, ImVec2(l.keys.x0 + 5.0F * l.scale, 0.5F * (y0 + y1) - font_h * size * 0.5F),
-                    black && midi != focus ? IM_COL32(214, 216, 224, 255) : IM_COL32(28, 28, 36, 255), name.c_str(),
+                    text_on(col), name.c_str(),
                     size);
         }
     }
-    dl->AddLine(ImVec2(l.keys.x1 - 0.5F, l.keys.y0), ImVec2(l.keys.x1 - 0.5F, l.keys.y1), IM_COL32(0, 0, 0, 200));
+    dl->AddLine(ImVec2(l.keys.x1 - 0.5F, l.keys.y0), ImVec2(l.keys.x1 - 0.5F, l.keys.y1), edge(200));
     dl->PopClipRect();
 }
 
@@ -1649,8 +1661,8 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
         const float x1 = x_of_source(ctx, l, n.source_end_s);
         const float cy = y_of_midi(l, detected);
         if (shape(n, x0, x1, 1.0F)) {
-            fill_blob(dl, xs, halves, cy, {kGhostFill, kGhostFill, kGhostFill, kGhostRim});
-            stroke_blob(dl, xs, halves, cy, kGhostRim, 1.0F * l.scale);
+            fill_blob(dl, xs, halves, cy, {kGhostFill(), kGhostFill(), kGhostFill(), kGhostRim()});
+            stroke_blob(dl, xs, halves, cy, kGhostRim(), 1.0F * l.scale);
         }
         // A dotted line from the old place to the new one.
         const float mx = 0.5F * (x0 + x1);
@@ -1660,7 +1672,7 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
         for (float d = 0.0F; d < length; d += 6.0F * l.scale) {
             const float u = d / length;
             dl->AddCircleFilled(ImVec2(mx + (nmx - mx) * u, cy + (ny - cy) * u), 1.1F * l.scale,
-                                IM_COL32(255, 255, 255, 120), 6);
+                                ink(120), 6);
         }
     }
 
@@ -1684,7 +1696,7 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
             if (!shape(n, x0 + 0.5F * l.scale, std::max(x0 + 2.0F, x1 - 0.5F * l.scale), gain_scale)) {
                 continue;
             }
-            BlobColors c = muted ? kBlobMuted : (sel ? kBlobSelected : kBlobNormal);
+            BlobColors c = muted ? kBlobMuted() : (sel ? kBlobSelected() : kBlobNormal());
             if (!ctx.in_clip(n)) {
                 c = {with_alpha(c.top, 70), with_alpha(c.middle, 70), with_alpha(c.bottom, 70), with_alpha(c.rim, 90)};
             }
@@ -1692,7 +1704,7 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
                 c = {lighten(c.top, 0.18F), lighten(c.middle, 0.18F), lighten(c.bottom, 0.18F), c.rim};
             }
             if (sel) {
-                stroke_blob(dl, xs, halves, cy, with_alpha(kSea, 55), 7.0F * l.scale);
+                stroke_blob(dl, xs, halves, cy, with_alpha(kSea(), 55), 7.0F * l.scale);
             }
             fill_blob(dl, xs, halves, cy, c);
             stroke_blob(dl, xs, halves, cy, with_alpha(c.rim, sel ? 255 : 200), (sel ? 1.6F : 1.1F) * l.scale);
@@ -1704,7 +1716,7 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
                                      (drag_ == Drag::StartEdge && side < 0) || (drag_ == Drag::EndEdge && side > 0);
                     const float x = side < 0 ? x0 + 2.0F * l.scale : x1 - 2.0F * l.scale;
                     dl->AddLine(ImVec2(x, cy - hmax * 0.8F), ImVec2(x, cy + hmax * 0.8F),
-                                hot ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 110),
+                                hot ? ink(255) : ink(110),
                                 (hot ? 2.5F : 1.5F) * l.scale);
                 }
             }
@@ -1730,7 +1742,7 @@ void PitchEditorView::draw_curves(const Context& ctx, const Layout& l) {
         const auto flush = [&](ImU32 col, float thickness, bool shadow) {
             if (line.size() > 1) {
                 if (shadow) {
-                    dl->AddPolyline(line.data(), static_cast<int>(line.size()), kCurveShadow, thickness + 2.0F * l.scale);
+                    dl->AddPolyline(line.data(), static_cast<int>(line.size()), kCurveShadow(), thickness + 2.0F * l.scale);
                 }
                 dl->AddPolyline(line.data(), static_cast<int>(line.size()), col, thickness);
             }
@@ -1748,13 +1760,13 @@ void PitchEditorView::draw_curves(const Context& ctx, const Layout& l) {
             for (std::size_t i = first; i < curve_.size() && curve_[i].source_s < n.source_end_s; i += step) {
                 const tune::EditFrame& f = curve_[i];
                 if (!f.voiced) {
-                    flush(kCurveOriginal, 1.0F * l.scale, false);
+                    flush(kCurveOriginal(), 1.0F * l.scale, false);
                     continue;
                 }
                 line.emplace_back(x_of_source(ctx, l, f.source_s),
                                   y_of_midi(l, static_cast<double>(f.source_midi) + transpose));
             }
-            flush(kCurveOriginal, 1.0F * l.scale, false);
+            flush(kCurveOriginal(), 1.0F * l.scale, false);
         }
         // What will be heard: the edited curve inside notes, the untouched transitions between them.
         const auto lower = std::lower_bound(curve_.begin(), curve_.end(), from,
@@ -1765,9 +1777,9 @@ void PitchEditorView::draw_curves(const Context& ctx, const Layout& l) {
         line.clear();
         const auto finish = [&]() {
             if (note != 0) {
-                flush(kCurveEdited, 1.5F * l.scale, true);
+                flush(kCurveEdited(), 1.5F * l.scale, true);
             } else {
-                flush(kCurveBetween, 1.0F * l.scale, false);
+                flush(kCurveBetween(), 1.0F * l.scale, false);
             }
         };
         for (; i < curve_.size(); i += step) {
@@ -1802,16 +1814,16 @@ void PitchEditorView::draw_curves(const Context& ctx, const Layout& l) {
         const float ty = y_of_midi(l, heard) - hmax - ImGui::GetFontSize() * size - 1.0F * l.scale;
         const float tx = std::max(x0 + 3.0F * l.scale, l.grid.x0 + 3.0F * l.scale);
         const bool sel = is_selected(n.id);
-        text_at(dl, ImVec2(tx + 1.0F, ty + 1.0F), IM_COL32(0, 0, 0, 200), name.c_str(), size);
-        text_at(dl, ImVec2(tx, ty), sel ? IM_COL32(206, 236, 255, 255) : kTextBright, name.c_str(), size);
+        text_at(dl, ImVec2(tx + 1.0F, ty + 1.0F), with_alpha(tokens().canvas, 200), name.c_str(), size);
+        text_at(dl, ImVec2(tx, ty), sel ? mix(kTextBright(), kSea(), 0.3F) : kTextBright(), name.c_str(), size);
         const float after = text_size(name.c_str(), size).x + 5.0F * l.scale;
         if (cents != 0 && x1 - tx > after + 24.0F * l.scale) {
             char text[16];
             std::snprintf(text, sizeof text, "%+d", cents);
-            const ImU32 col = std::abs(cents) <= 10 ? IM_COL32(130, 214, 150, 255)
-                              : std::abs(cents) <= 25 ? IM_COL32(222, 196, 120, 255)
-                                                      : IM_COL32(240, 148, 110, 255);
-            text_at(dl, ImVec2(tx + after + 1.0F, ty + 1.0F), IM_COL32(0, 0, 0, 200), text, size);
+            const ImU32 col = std::abs(cents) <= 10 ? mix(tokens().success, tokens().text, 0.3F)
+                              : std::abs(cents) <= 25 ? mix(tokens().warning, tokens().text, 0.3F)
+                                                      : mix(tokens().danger, tokens().text, 0.3F);
+            text_at(dl, ImVec2(tx + after + 1.0F, ty + 1.0F), with_alpha(tokens().canvas, 200), text, size);
             text_at(dl, ImVec2(tx + after, ty), col, text, size);
         }
     }
@@ -1821,15 +1833,15 @@ void PitchEditorView::draw_curves(const Context& ctx, const Layout& l) {
         if (const tune::EditNote* n = ctx.edit->find(hover_note_)) {
             const float cy = y_of_midi(l, ctx.heard(*n));
             dl->AddLine(ImVec2(m.x, cy - hmax - 4.0F * l.scale), ImVec2(m.x, cy + hmax + 4.0F * l.scale),
-                        IM_COL32(255, 255, 255, 240), 1.5F * l.scale);
+                        ink(240), 1.5F * l.scale);
         }
     }
     if (drag_ == Drag::Marquee && drag_started_) {
         const ImVec2 a(x_of_t(l, marquee_t_), y_of_midi(l, marquee_midi_));
         const ImVec2 lo(std::min(a.x, m.x), std::min(a.y, m.y));
         const ImVec2 hi(std::max(a.x, m.x), std::max(a.y, m.y));
-        dl->AddRectFilled(lo, hi, with_alpha(kSea, 34));
-        dl->AddRect(lo, hi, with_alpha(kSea, 210));
+        dl->AddRectFilled(lo, hi, with_alpha(kSea(), 34));
+        dl->AddRect(lo, hi, with_alpha(kSea(), 210));
     }
     dl->PopClipRect();
 }
@@ -1839,8 +1851,8 @@ void PitchEditorView::draw_wave_lane(const Context& ctx, const Layout& l) {
         return;
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(l.keys.x0, l.wave.y0), l.wave.max(), IM_COL32(22, 23, 29, 255));
-    text_at(dl, ImVec2(l.keys.x0 + 6.0F * l.scale, l.wave.y0 + 4.0F * l.scale), kTextDim, "Audio", 0.78F);
+    dl->AddRectFilled(ImVec2(l.keys.x0, l.wave.y0), l.wave.max(), tokens().window);
+    text_at(dl, ImVec2(l.keys.x0 + 6.0F * l.scale, l.wave.y0 + 4.0F * l.scale), kTextDim(), "Audio", 0.78F);
     dl->PushClipRect(l.wave.min(), l.wave.max(), true);
     const float mid = 0.5F * (l.wave.y0 + l.wave.y1);
     const float half = 0.46F * l.wave.h();
@@ -1853,13 +1865,13 @@ void PitchEditorView::draw_wave_lane(const Context& ctx, const Layout& l) {
             continue;
         }
         const float peak = peak_between(a / ctx.map.buffer_scale, b / ctx.map.buffer_scale);
-        ImU32 col = IM_COL32(150, 118, 70, 255);
+        ImU32 col = mix(tokens().accent, tokens().canvas, 0.4F);
         if (ctx.edit != nullptr) {
             while (note < ctx.edit->notes.size() && ctx.edit->notes[note].source_end_s < a) {
                 ++note;
             }
             if (note < ctx.edit->notes.size() && ctx.edit->notes[note].source_start_s <= a) {
-                col = is_selected(ctx.edit->notes[note].id) ? kSea : IM_COL32(222, 166, 74, 255);
+                col = is_selected(ctx.edit->notes[note].id) ? kSea() : tokens().accent;
             }
         }
         if (a < ctx.map.window_start() || a > ctx.map.window_end()) {
@@ -1871,17 +1883,17 @@ void PitchEditorView::draw_wave_lane(const Context& ctx, const Layout& l) {
     if (ctx.edit != nullptr) {
         for (const tune::EditNote& n : ctx.edit->notes) {
             const float x = std::floor(x_of_source(ctx, l, n.source_start_s)) + 0.5F;
-            dl->AddLine(ImVec2(x, l.wave.y0), ImVec2(x, l.wave.y1), IM_COL32(255, 255, 255, 34));
+            dl->AddLine(ImVec2(x, l.wave.y0), ImVec2(x, l.wave.y1), ink(34));
         }
     }
     dl->PopClipRect();
-    dl->AddLine(ImVec2(l.keys.x0, l.wave.y0), ImVec2(l.wave.x1, l.wave.y0), IM_COL32(0, 0, 0, 255), 2.0F);
+    dl->AddLine(ImVec2(l.keys.x0, l.wave.y0), ImVec2(l.wave.x1, l.wave.y0), edge(255), 2.0F);
 }
 
 void PitchEditorView::draw_overview(const Context& ctx, const Layout& l) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(l.keys.x0, l.overview.y0), l.overview.max(), IM_COL32(12, 13, 16, 255));
-    text_at(dl, ImVec2(l.keys.x0 + 6.0F * l.scale, l.overview.y0 + 4.0F * l.scale), kTextDim, "Clip", 0.78F);
+    dl->AddRectFilled(ImVec2(l.keys.x0, l.overview.y0), l.overview.max(), tokens().canvas);
+    text_at(dl, ImVec2(l.keys.x0 + 6.0F * l.scale, l.overview.y0 + 4.0F * l.scale), kTextDim(), "Clip", 0.78F);
     dl->PushClipRect(l.overview.min(), l.overview.max(), true);
     const float mid = 0.5F * (l.overview.y0 + l.overview.y1);
     const double per_px = ctx.length_s / std::max(1.0F, l.overview.w());
@@ -1890,7 +1902,7 @@ void PitchEditorView::draw_overview(const Context& ctx, const Layout& l) {
         const double a = (ctx.map.offset_s + t * ctx.map.rate) / ctx.map.buffer_scale;
         const double b = a + 2.0 * per_px * ctx.map.rate / ctx.map.buffer_scale;
         const float h = std::max(0.5F, std::min(1.0F, peak_between(a, b)) * 0.42F * l.overview.h());
-        dl->AddRectFilled(ImVec2(x, mid - h), ImVec2(x + 1.0F, mid + h), IM_COL32(86, 90, 104, 255));
+        dl->AddRectFilled(ImVec2(x, mid - h), ImVec2(x + 1.0F, mid + h), tokens().text_faint);
     }
     if (ctx.edit != nullptr) {
         double lo = 200.0;
@@ -1914,7 +1926,7 @@ void PitchEditorView::draw_overview(const Context& ctx, const Layout& l) {
             };
             dl->AddRectFilled(ImVec2(x_at(n.start_s), y - 1.5F * l.scale),
                               ImVec2(std::max(x_at(n.start_s) + 2.0F, x_at(n.end_s) - 1.0F), y + 1.5F * l.scale),
-                              is_selected(n.id) ? kSea : palette::kAccent, 1.5F);
+                              is_selected(n.id) ? kSea() : tokens().accent, 1.5F);
         }
     }
     // The visible range.
@@ -1923,12 +1935,12 @@ void PitchEditorView::draw_overview(const Context& ctx, const Layout& l) {
                                          l.overview.w();
     const float a = std::max(xl, l.overview.x0);
     const float b = std::min(xr, l.overview.x1);
-    dl->AddRectFilled(ImVec2(l.overview.x0, l.overview.y0), ImVec2(a, l.overview.y1), IM_COL32(0, 0, 0, 110));
-    dl->AddRectFilled(ImVec2(b, l.overview.y0), l.overview.max(), IM_COL32(0, 0, 0, 110));
+    dl->AddRectFilled(ImVec2(l.overview.x0, l.overview.y0), ImVec2(a, l.overview.y1), with_alpha(tokens().canvas, 110));
+    dl->AddRectFilled(ImVec2(b, l.overview.y0), l.overview.max(), with_alpha(tokens().canvas, 110));
     dl->AddRect(ImVec2(a, l.overview.y0 + 0.5F), ImVec2(std::max(a + 4.0F, b), l.overview.y1 - 0.5F),
-                IM_COL32(255, 255, 255, 150), 3.0F * l.scale);
+                ink(150), 3.0F * l.scale);
     for (const float x : {a + 2.5F * l.scale, std::max(a + 4.0F, b) - 2.5F * l.scale}) {
-        dl->AddLine(ImVec2(x, mid - 4.0F * l.scale), ImVec2(x, mid + 4.0F * l.scale), IM_COL32(255, 255, 255, 170),
+        dl->AddLine(ImVec2(x, mid - 4.0F * l.scale), ImVec2(x, mid + 4.0F * l.scale), ink(170),
                     1.5F * l.scale);
     }
     dl->PopClipRect();
@@ -1939,15 +1951,15 @@ void PitchEditorView::draw_playhead(const Context& ctx, const Layout& l) {
     const double t = playhead_t(ctx);
     const float x = std::floor(x_of_t(l, t)) + 0.5F;
     if (x >= l.grid.x0 && x <= l.grid.x1) {
-        dl->AddLine(ImVec2(x, l.ruler.y1 - 2.0F), ImVec2(x, l.wave.h() > 4.0F ? l.wave.y1 : l.grid.y1), kPlayhead,
+        dl->AddLine(ImVec2(x, l.ruler.y1 - 2.0F), ImVec2(x, l.wave.h() > 4.0F ? l.wave.y1 : l.grid.y1), kPlayhead(),
                     1.5F * l.scale);
         dl->AddTriangleFilled(ImVec2(x - 6.0F * l.scale, l.ruler.y1 - 10.0F * l.scale),
                               ImVec2(x + 6.0F * l.scale, l.ruler.y1 - 10.0F * l.scale),
-                              ImVec2(x, l.ruler.y1 - 1.0F), kPlayhead);
+                              ImVec2(x, l.ruler.y1 - 1.0F), kPlayhead());
     }
     if (t >= 0.0 && t <= ctx.length_s) {
         const float ox = l.overview.x0 + static_cast<float>(t / ctx.length_s) * l.overview.w();
-        dl->AddLine(ImVec2(ox, l.overview.y0), ImVec2(ox, l.overview.y1), kPlayhead, 1.0F);
+        dl->AddLine(ImVec2(ox, l.overview.y0), ImVec2(ox, l.overview.y1), kPlayhead(), 1.0F);
     }
 }
 
@@ -1958,7 +1970,7 @@ void PitchEditorView::draw_analysis_card(const Context& ctx, const Layout& l) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const char* text = "No pitched notes found (Baccan Tune works on single melodies: voice, bass, leads).";
             const ImVec2 size = text_size(text);
-            text_at(dl, ImVec2(0.5F * (l.grid.x0 + l.grid.x1) - size.x * 0.5F, l.grid.y0 + 20.0F * l.scale), kTextDim,
+            text_at(dl, ImVec2(0.5F * (l.grid.x0 + l.grid.x1) - size.x * 0.5F, l.grid.y0 + 20.0F * l.scale), kTextDim(),
                     text);
         }
         return;
@@ -1972,10 +1984,10 @@ void PitchEditorView::draw_analysis_card(const Context& ctx, const Layout& l) {
                                : ImVec2(0.5F * (l.grid.x0 + l.grid.x1) - w * 0.5F,
                                         0.5F * (l.grid.y0 + l.grid.y1) - h * 0.5F);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(pos.x, pos.y + 4.0F), ImVec2(pos.x + w, pos.y + h + 4.0F), IM_COL32(0, 0, 0, 90),
+    dl->AddRectFilled(ImVec2(pos.x, pos.y + 4.0F), ImVec2(pos.x + w, pos.y + h + 4.0F), tokens().shadow,
                       8.0F * l.scale);
-    dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(32, 34, 43, 248), 8.0F * l.scale);
-    dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(255, 255, 255, 30), 8.0F * l.scale);
+    dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), with_alpha(tokens().card, 248), 8.0F * l.scale);
+    dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), ink(30), 8.0F * l.scale);
     const float pad = (compact ? 10.0F : 18.0F) * l.scale;
     ImGui::SetCursorScreenPos(ImVec2(pos.x + pad, pos.y + pad * 0.7F));
     ImGui::BeginGroup();
@@ -1984,8 +1996,8 @@ void PitchEditorView::draw_analysis_card(const Context& ctx, const Layout& l) {
         ImGui::TextUnformatted(compact ? "Loading the pitch curve..." : "Analysing the pitch...");
         char label[16];
         std::snprintf(label, sizeof label, "%.0f %%", static_cast<double>(ctx.status.progress) * 100.0);
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, palette::kAccentDim);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(14, 15, 20, 255));
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, tokens().accent_lo);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, tokens().frame);
         ImGui::ProgressBar(ctx.status.progress, ImVec2(w - pad * 2.0F, compact ? 12.0F * l.scale : 0.0F),
                            compact ? "" : label);
         ImGui::PopStyleColor(2);
@@ -2055,8 +2067,8 @@ void PitchEditorView::draw_canvas(Context& ctx, ImVec2 size) {
     animate_view(ctx, l);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(l.all.min(), l.all.max(), kCanvasBg);
-    dl->AddRectFilled(l.all.min(), ImVec2(l.keys.x1, l.ruler.y1), IM_COL32(26, 28, 34, 255));
+    dl->AddRectFilled(l.all.min(), l.all.max(), kCanvasBg());
+    dl->AddRectFilled(l.all.min(), ImVec2(l.keys.x1, l.ruler.y1), tokens().window);
     note_rects_.clear();
     grid_rect_ = ImVec4(l.grid.x0, l.grid.y0, l.grid.x1, l.grid.y1);
     draw_grid(ctx, l);
@@ -2068,7 +2080,7 @@ void PitchEditorView::draw_canvas(Context& ctx, ImVec2 size) {
     draw_wave_lane(ctx, l);
     draw_overview(ctx, l);
     draw_playhead(ctx, l);
-    dl->AddRect(l.all.min(), l.all.max(), IM_COL32(0, 0, 0, 200));
+    dl->AddRect(l.all.min(), l.all.max(), edge(200));
 
     // Values next to the mouse while dragging; details of a note the mouse rests on.
     if (ctx.edit != nullptr && drag_started_ && drag_base_ != nullptr &&
@@ -2338,7 +2350,7 @@ void PitchEditorView::draw_controls(Context& ctx) {
             ImGui::SameLine(0.0F, 3.0F * scale);
             const bool was = on;
             if (was) {
-                ImGui::PushStyleColor(ImGuiCol_Button, palette::kAccentDim);
+                ImGui::PushStyleColor(ImGuiCol_Button, tokens().accent_lo);
             }
             if (ImGui::Button(label)) {
                 on = !on;
@@ -2409,16 +2421,16 @@ void PitchEditorView::draw_render_notice(const Context& ctx) {
     const float w = room >= full ? full : std::min(brief, std::max(room, 40.0F * scale));
     ImGui::Dummy(ImVec2(w, h));
     const bool hovered = ImGui::IsItemHovered();
-    const ImU32 fill = failed ? IM_COL32(70, 28, 24, 255) : IM_COL32(66, 48, 16, 255);
-    const ImU32 line = failed ? IM_COL32(220, 90, 70, 200) : with_alpha(palette::kAccent, 170);
+    const ImU32 fill = failed ? mix(tokens().danger, tokens().canvas, 0.75F) : mix(tokens().accent, tokens().canvas, 0.75F);
+    const ImU32 line = failed ? with_alpha(tokens().danger, 200) : with_alpha(tokens().accent, 170);
     dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), fill, h * 0.5F);
     dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), line, h * 0.5F);
     dl->PushClipRect(pos, ImVec2(pos.x + w - pad * 0.5F, pos.y + h), true);
     const float y = pos.y + (h - ImGui::GetFontSize()) * 0.5F;
-    text_at(dl, ImVec2(pos.x + pad, y), failed ? IM_COL32(255, 160, 140, 255) : IM_COL32(255, 206, 116, 255),
+    text_at(dl, ImVec2(pos.x + pad, y), failed ? mix(tokens().danger, tokens().text, 0.4F) : mix(tokens().accent_hi, tokens().text, 0.25F),
             strong.c_str());
     if (w >= full) {
-        text_at(dl, ImVec2(pos.x + pad * 2.0F + text_size(strong.c_str()).x, y), IM_COL32(214, 196, 164, 255),
+        text_at(dl, ImVec2(pos.x + pad * 2.0F + text_size(strong.c_str()).x, y), mix(tokens().text, tokens().accent, 0.3F),
                 rest.c_str());
     }
     dl->PopClipRect();
@@ -2442,7 +2454,7 @@ void PitchEditorView::draw_inspector_selection(Context& ctx) {
     if (multi) {
         ImGui::Text("%zu notes", selected_.size());
     } else {
-        ImGui::TextColored(ImVec4(0.55F, 0.82F, 1.0F, 1.0F), "%s", tune::note_name(heard).c_str());
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(mix(tokens().text, tokens().info, 0.6F)), "%s", tune::note_name(heard).c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("%+.0f c", (heard - std::round(heard)) * 100.0);
     }
@@ -2724,13 +2736,13 @@ void PitchEditorView::draw() {
             static constexpr std::array<float, 5> kUp{6.0F, -8.0F, -20.0F, -4.0F, -12.0F};
             const float y = c.y - 34.0F * scale + kUp[static_cast<std::size_t>(i)] * scale;
             dl->AddRectFilled(ImVec2(x - 15.0F * scale, y - 6.0F * scale), ImVec2(x + 15.0F * scale, y + 6.0F * scale),
-                              i == 2 ? kBlobSelected.middle : kBlobNormal.middle, 6.0F * scale);
+                              i == 2 ? kBlobSelected().middle : kBlobNormal().middle, 6.0F * scale);
         }
         const char* title = has_target_ ? "The clip is no longer there" : "No clip to edit";
         const char* help = has_target_ ? "Undo, or choose Edit pitch... on another audio clip."
                                        : "Right-click an audio clip on the Timeline and choose Edit pitch...";
-        text_at(dl, ImVec2(c.x - text_size(title, 1.25F).x * 0.5F, c.y), kTextBright, title, 1.25F);
-        text_at(dl, ImVec2(c.x - text_size(help).x * 0.5F, c.y + ImGui::GetFontSize() * 1.9F), kTextDim, help);
+        text_at(dl, ImVec2(c.x - text_size(title, 1.25F).x * 0.5F, c.y), kTextBright(), title, 1.25F);
+        text_at(dl, ImVec2(c.x - text_size(help).x * 0.5F, c.y + ImGui::GetFontSize() * 1.9F), kTextDim(), help);
         return;
     }
     update_playback(ctx);
@@ -2751,7 +2763,7 @@ void PitchEditorView::draw() {
     draw_canvas(ctx, ImVec2(avail.x - (inspector ? inspector_w + gap : 0.0F), avail.y));
     if (inspector) {
         ImGui::SetCursorScreenPos(ImVec2(origin.x + avail.x - inspector_w, origin.y));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(26, 28, 34, 255));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, tokens().card);
         if (ImGui::BeginChild("##inspector", ImVec2(inspector_w, avail.y),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding)) {
             (void)build_context(ctx);

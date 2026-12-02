@@ -1,5 +1,8 @@
 // M24 stage 2: sidechain keying (D-016): graph ordering, key tap, built-in compressor.
 #include "audio/audio_graph.hpp"
+#include "audio/device_editing.hpp"
+#include "audio/devices/device.hpp"
+#include "baccan_fx/fx_suite_dsp.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_io.hpp"
 #include "core/project_session.hpp"
@@ -274,4 +277,103 @@ TEST_CASE("VST3 hosting: an auxiliary input bus is the sidechain and the latency
     CHECK(run(false) == Approx(0.4F)); // the aux bus gets silence: untouched
     CHECK(run(true) == Approx(0.04F)); // the key ducks it
     CHECK(run(false) == Approx(0.4F)); // and the effect lets go again
+}
+
+TEST_CASE("Editor frame: a bypassed insert passes its input through and adds no latency",
+          "[audio][graph][frame]") {
+    core::ProjectModel p;
+    core::TrackModel t = audio_track(1);
+    core::DeviceInstanceModel c = compressor(1, 0);
+    c.params.push_back({4, 1.0F}); // +24 dB makeup: impossible to miss when it runs
+    t.inserts[0] = c;
+    p.tracks.push_back(t);
+    {
+        Rig rig(p);
+        CHECK(rig.run({{1, 0.01F}}, 8) > 0.1F); // the effect runs
+    }
+    p.tracks[0].inserts[0]->bypassed = true;
+    Rig rig(p);
+    CHECK(rig.graph.find_strip(1)->is_insert_bypassed(0));
+    CHECK(rig.graph.find_strip(1)->own_latency_samples() == 0U);
+    CHECK(rig.run({{1, 0.01F}}, 8) == Approx(0.01F).margin(1e-6F)); // untouched
+    // turning it on again through a project sync
+    p.tracks[0].inserts[0]->bypassed = false;
+    rig.graph.sync_from_project(p);
+    CHECK_FALSE(rig.graph.find_strip(1)->is_insert_bypassed(0));
+    CHECK(rig.run({{1, 0.01F}}, 8) > 0.1F);
+}
+
+TEST_CASE("Editor frame: an effect turned back on does not replay what it held before the bypass",
+          "[audio][graph][frame]") {
+    core::ProjectModel p;
+    core::TrackModel t = audio_track(1);
+    core::DeviceInstanceModel d;
+    d.instance_id = 1;
+    d.plugin_id = "baccan.delay";
+    d.params = {{0, 0.2F}, {1, 0.8F}, {3, 1.0F}}; // short time, long feedback, fully wet
+    t.inserts[0] = d;
+    p.tracks.push_back(t);
+    Rig rig(p);
+    rig.run({{1, 0.8F}}, 2); // something into the delay line
+    rig.run({}, 2);
+    p.tracks[0].inserts[0]->bypassed = true;
+    rig.graph.sync_from_project(p);
+    rig.run({}, 4); // bypassed: silence passes
+    p.tracks[0].inserts[0]->bypassed = false;
+    rig.graph.sync_from_project(p);
+    float loudest = 0.0F;
+    for (int b = 0; b < 200; ++b) {
+        rig.run({}, 1);
+        for (const float v : rig.out_l) {
+            loudest = std::max(loudest, std::abs(v));
+        }
+    }
+    CHECK(loudest == 0.0F); // the old echoes are gone
+}
+
+TEST_CASE("Editor frame: a bypassed compressor shows no activity and says it is bypassed",
+          "[audio][graph][frame]") {
+    core::ProjectModel p;
+    core::TrackModel t = audio_track(1);
+    t.inserts[0] = compressor(1, 0);
+    p.tracks.push_back(t);
+    Rig rig(p);
+    rig.run({{1, 0.8F}}, 40);
+    auto* comp = static_cast<fx::BaccanCompressor*>(rig.graph.find_strip(1)->insert(0));
+    comp->update_analysis();
+    CHECK(comp->analyzer().readings().compressor.db < -6.0F);
+    CHECK_FALSE(comp->analyzer().readings().bypassed);
+    p.tracks[0].inserts[0]->bypassed = true;
+    rig.graph.sync_from_project(p);
+    rig.run({{1, 0.8F}}, 40);
+    comp->update_analysis();
+    const auto& r = comp->analyzer().readings();
+    CHECK(r.bypassed);
+    CHECK(r.compressor.db == 0.0F);
+    CHECK(r.input.db <= fx::DynamicsAnalyzer::kSilenceDb);
+    CHECK(r.output.db <= fx::DynamicsAnalyzer::kSilenceDb);
+}
+
+TEST_CASE("Editor frame: randomise leaves output levels alone", "[audio][frame]") {
+    for (const char* id : {"baccan.compressor", "baccan.synth", "baccan.drums", "baccan.eq3", "baccan.voice"}) {
+        auto dev = audio::create_builtin_device(id);
+        REQUIRE(dev != nullptr);
+        INFO(id);
+        const auto values = audio::random_params(*dev, 1.0F, 7U);
+        CHECK_FALSE(values.empty());
+        for (const auto& [pid, v] : values) {
+            std::string name;
+            for (std::uint32_t i = 0; i < dev->param_count(); ++i) {
+                if (dev->param_info(i).id == pid) {
+                    name = dev->param_info(i).name;
+                }
+            }
+            INFO(name);
+            CHECK(name.find("Makeup") == std::string::npos);
+            CHECK(name.find("Output") == std::string::npos);
+            CHECK(name.find("Master Gain") == std::string::npos);
+            CHECK(name != "Gain");
+            CHECK_FALSE(name.ends_with(" Level"));
+        }
+    }
 }

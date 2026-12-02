@@ -27,15 +27,15 @@ namespace {
 
 namespace bs = baccan::sampler;
 
-constexpr ImU32 kGraphBg = IM_COL32(14, 15, 18, 255);
-constexpr ImU32 kGraphGrid = IM_COL32(255, 255, 255, 18);
-constexpr ImU32 kAmpLine = IM_COL32(224, 160, 48, 255);
-constexpr ImU32 kAmpFill = IM_COL32(224, 160, 48, 45);
-constexpr ImU32 kFilterLine = IM_COL32(110, 165, 245, 255);
-constexpr ImU32 kFilterFill = IM_COL32(110, 165, 245, 40);
-constexpr ImU32 kLfoLine = IM_COL32(110, 220, 170, 255);
-constexpr ImU32 kNode = IM_COL32(240, 242, 248, 255);
-constexpr ImU32 kLabel = IM_COL32(150, 155, 168, 255);
+ImU32 kGraphBg() { return tokens().canvas; }
+ImU32 kGraphGrid() { return ink(18); }
+ImU32 kAmpLine() { return tokens().accent; }
+ImU32 kAmpFill() { return with_alpha(tokens().accent, 45.0F / 255.0F); }
+ImU32 kFilterLine() { return tokens().info; }
+ImU32 kFilterFill() { return with_alpha(tokens().info, 40.0F / 255.0F); }
+ImU32 kLfoLine() { return tokens().success; }
+ImU32 kNode() { return tokens().text; }
+ImU32 kLabel() { return tokens().text_dim; }
 
 float ui_scale() {
     return ImGui::GetStyle().FontScaleDpi;
@@ -253,14 +253,14 @@ void SamplerView::draw_envelope(const core::TrackModel& t, std::size_t envelope,
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 corner(at.x + size.x, at.y + size.y);
-    dl->AddRectFilled(at, corner, kGraphBg, 4.0F);
+    dl->AddRectFilled(at, corner, kGraphBg(), 4.0F);
     dl->PushClipRect(at, corner, true);
     for (int i = 1; i < 4; ++i) {
         const float y = top + (bottom - top) * static_cast<float>(i) / 4.0F;
-        dl->AddLine(ImVec2(left, y), ImVec2(left + width, y), kGraphGrid);
+        dl->AddLine(ImVec2(left, y), ImVec2(left + width, y), kGraphGrid());
     }
-    const ImU32 line = envelope == 0 ? kAmpLine : kFilterLine;
-    const ImU32 fill = envelope == 0 ? kAmpFill : kFilterFill;
+    const ImU32 line = envelope == 0 ? kAmpLine() : kFilterLine();
+    const ImU32 fill = envelope == 0 ? kAmpFill() : kFilterFill();
     std::vector<ImVec2> curve{p0, peak};
     // Decay and release fall exponentially, to -60 dB at their time.
     constexpr int kSteps = 24;
@@ -279,10 +279,10 @@ void SamplerView::draw_envelope(const core::TrackModel& t, std::size_t envelope,
         dl->AddQuadFilled(ImVec2(curve[i - 1].x, bottom), curve[i - 1], curve[i], ImVec2(curve[i].x, bottom), fill);
     }
     dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), line, 2.0F * scale);
-    dl->AddLine(ImVec2(off.x, top), ImVec2(off.x, bottom), kGraphGrid); // where the key is let go
+    dl->AddLine(ImVec2(off.x, top), ImVec2(off.x, bottom), kGraphGrid()); // where the key is let go
     const std::array<ImVec2, 3> nodes{peak, held, silent};
     for (int i = 0; i < 3; ++i) {
-        dl->AddCircleFilled(nodes[static_cast<std::size_t>(i)], (node == i ? 6.0F : 4.5F) * scale, kNode);
+        dl->AddCircleFilled(nodes[static_cast<std::size_t>(i)], (node == i ? 6.0F : 4.5F) * scale, kNode());
         dl->AddCircle(nodes[static_cast<std::size_t>(i)], (node == i ? 6.0F : 4.5F) * scale, line, 0, 1.5F * scale);
     }
     char as[24]{};
@@ -294,7 +294,7 @@ void SamplerView::draw_envelope(const core::TrackModel& t, std::size_t envelope,
     char text[160]{};
     std::snprintf(text, sizeof text, "%s   A %s  D %s  S %.0f%%  R %s", envelope == 0 ? "AMP" : "FILTER", as, ds,
                   static_cast<double>(s) * 100.0, rs);
-    dl->AddText(ImVec2(left, at.y + 3.0F * scale), kLabel, text);
+    dl->AddText(ImVec2(left, at.y + 3.0F * scale), kLabel(), text);
     dl->PopClipRect();
 }
 
@@ -370,7 +370,7 @@ void SamplerView::draw_filter_graph(const core::TrackModel& t, ImVec2 size) {
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(at, corner, kGraphBg, 4.0F);
+    dl->AddRectFilled(at, corner, kGraphBg(), 4.0F);
     dl->PushClipRect(at, corner, true);
     constexpr double kTop = 30.0;
     constexpr double kBottom = -42.0;
@@ -379,11 +379,11 @@ void SamplerView::draw_filter_graph(const core::TrackModel& t, ImVec2 size) {
     };
     for (const double hz : {100.0, 1000.0, 10000.0}) {
         const float x = at.x + static_cast<float>(std::log(hz / 20.0) / std::log(1000.0)) * size.x;
-        dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), kGraphGrid);
-        dl->AddText(ImVec2(x + 2.0F, corner.y - ImGui::GetTextLineHeight()), kLabel,
+        dl->AddLine(ImVec2(x, at.y), ImVec2(x, corner.y), kGraphGrid());
+        dl->AddText(ImVec2(x + 2.0F, corner.y - ImGui::GetTextLineHeight()), kLabel(),
                     hz < 1000.0 ? "100" : hz < 10000.0 ? "1k" : "10k");
     }
-    dl->AddLine(ImVec2(at.x, y_of(0.0)), ImVec2(corner.x, y_of(0.0)), kGraphGrid);
+    dl->AddLine(ImVec2(at.x, y_of(0.0)), ImVec2(corner.x, y_of(0.0)), kGraphGrid());
     const double fc = bs::cutoff_hz(cutoff);
     std::vector<ImVec2> curve;
     for (float px = 0.0F; px <= size.x; px += 2.0F) {
@@ -393,15 +393,15 @@ void SamplerView::draw_filter_graph(const core::TrackModel& t, ImVec2 size) {
     }
     for (std::size_t i = 1; i < curve.size(); ++i) {
         dl->AddQuadFilled(ImVec2(curve[i - 1].x, corner.y), curve[i - 1], curve[i], ImVec2(curve[i].x, corner.y),
-                          kFilterFill);
+                          kFilterFill());
     }
-    dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), kFilterLine, 2.0F * scale);
+    dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), kFilterLine(), 2.0F * scale);
     const ImVec2 node(at.x + cutoff * size.x, at.y + (1.0F - resonance) * size.y);
     const ImVec2 shown(std::clamp(node.x, at.x + 6.0F, corner.x - 6.0F),
                        std::clamp(node.y, at.y + 6.0F, corner.y - 6.0F));
-    dl->AddCircleFilled(shown, 5.5F * scale, type == bs::FilterType::Off ? kLabel : kNode);
-    dl->AddCircle(shown, 5.5F * scale, kFilterLine, 0, 1.5F * scale);
-    dl->AddText(ImVec2(at.x + 6.0F * scale, at.y + 3.0F * scale), kLabel,
+    dl->AddCircleFilled(shown, 5.5F * scale, type == bs::FilterType::Off ? kLabel() : kNode());
+    dl->AddCircle(shown, 5.5F * scale, kFilterLine(), 0, 1.5F * scale);
+    dl->AddText(ImVec2(at.x + 6.0F * scale, at.y + 3.0F * scale), kLabel(),
                 type == bs::FilterType::Off ? "Filter off: drag to switch it on"
                                             : "Drag: cutoff (across), resonance (up)");
     dl->PopClipRect();
@@ -443,9 +443,9 @@ void SamplerView::draw_lfo_shape(const core::TrackModel& t, std::uint32_t shape_
     ImGui::Dummy(size);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 corner(at.x + size.x, at.y + size.y);
-    dl->AddRectFilled(at, corner, kGraphBg, 4.0F);
+    dl->AddRectFilled(at, corner, kGraphBg(), 4.0F);
     const float middle = at.y + 0.5F * size.y;
-    dl->AddLine(ImVec2(at.x, middle), ImVec2(corner.x, middle), kGraphGrid);
+    dl->AddLine(ImVec2(at.x, middle), ImVec2(corner.x, middle), kGraphGrid());
     constexpr std::array<float, 8> kSteps{0.6F, -0.3F, 0.9F, -0.8F, 0.1F, 0.7F, -0.5F, 0.35F}; // "random"
     std::vector<ImVec2> curve;
     for (float px = 2.0F; px < size.x - 2.0F; px += 1.0F) {
@@ -462,7 +462,7 @@ void SamplerView::draw_lfo_shape(const core::TrackModel& t, std::uint32_t shape_
         }
         curve.emplace_back(at.x + px, middle - v * 0.40F * size.y);
     }
-    dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), kLfoLine, 1.6F * ui_scale());
+    dl->AddPolyline(curve.data(), static_cast<int>(curve.size()), kLfoLine(), 1.6F * ui_scale());
 }
 
 void SamplerView::draw_modulation_tab(const core::TrackModel& t) {
@@ -528,7 +528,7 @@ void SamplerView::draw_modulation_tab(const core::TrackModel& t) {
 
 void SamplerView::draw_effects_tab(const core::TrackModel& t) {
     const float scale = ui_scale();
-    ImGui::TextDisabled("The effects of this track, in order (also in the mixer and the Device Rack).");
+    ImGui::TextDisabled("The effects of this track, in order (also in the mixer and the Inspector).");
     ImGui::BeginDisabled(t.frozen);
     for (std::size_t slot = 0; slot < t.inserts.size(); ++slot) {
         const std::optional<core::DeviceInstanceModel>& insert = t.inserts[slot];
@@ -551,7 +551,7 @@ void SamplerView::draw_effects_tab(const core::TrackModel& t) {
             }
             ImGui::EndCombo();
         }
-        // The first parameters of the effect; the rest are in the Device Rack.
+        // The first parameters of the effect; the rest are in the Inspector.
         if (dev != nullptr && insert.has_value() && dev->id() == std::string_view(insert->plugin_id)) {
             const std::uint32_t shown_params = std::min<std::uint32_t>(dev->param_count(), 6);
             for (std::uint32_t i = 0; i < shown_params; ++i) {
@@ -628,7 +628,7 @@ void SamplerView::draw_about_tab(const core::TrackModel& t) {
         ImGui::TextWrapped("%s", line.c_str());
         if (!c.source.empty()) {
             ImGui::Indent();
-            ImGui::PushStyleColor(ImGuiCol_Text, kLabel);
+            ImGui::PushStyleColor(ImGuiCol_Text, kLabel());
             ImGui::TextWrapped("%s", c.source.c_str());
             ImGui::PopStyleColor();
             ImGui::Unindent();

@@ -15,6 +15,7 @@
 #include "core/project_model.hpp"
 #include "core/asset_cache.hpp"
 #include "core/frame_profiler.hpp"
+#include "core/layout_store.hpp"
 #include "core/user_presets.hpp"
 #include "core/video_driver.hpp"
 #include "ui/project_workflow.hpp"
@@ -43,6 +44,9 @@
 #include "ui/panels/transport_bar.hpp"
 #include "ui/renderer.hpp"
 #include "ui/settings_window.hpp"
+#include "ui/fonts.hpp"
+#include "ui/layout_rules.hpp"
+#include "ui/layouts.hpp"
 #include "ui/theme.hpp"
 
 #include <SDL3/SDL.h>
@@ -68,8 +72,9 @@ namespace baccan::ui {
 
 namespace {
 
-constexpr float kBaseFontSize = 15.0F;
 constexpr std::chrono::milliseconds kSettingsSaveThrottle{1000};
+/// Longest time the audio graph may lag behind the project while a drag edits it.
+constexpr std::chrono::milliseconds kDragSyncInterval{50};
 
 /// Maps a QWERTY keycode to a semitone offset [0..24] above the current base octave, or -1.
 int keycode_to_semitone(SDL_Keycode key) noexcept {
@@ -176,6 +181,34 @@ void sanitize_monitors(SDL_Window* window) {
     }
 }
 
+/// Layout check (BACCAN_CHECK_OVERFLOW, scripted runs): prints every visible window whose items
+/// reach past its right edge without a horizontal scrollbar, or past its bottom while it cannot
+/// scroll - i.e. content cut off by its container. Call after the panels, before ImGui::Render().
+void report_overflow() {
+    ImGuiContext& g = *GImGui;
+    int found = 0;
+    for (ImGuiWindow* w : g.Windows) {
+        // The dock space host spans the viewport; its nodes are checked as the panels they hold.
+        if (!w->Active || w->Hidden || w->SkipItems || (w->Flags & ImGuiWindowFlags_Tooltip) != 0 ||
+            w->DockNodeAsHost != nullptr) {
+            continue;
+        }
+        const float over_x = w->DC.CursorMaxPos.x - w->WorkRect.Max.x;
+        const float over_y = w->DC.CursorMaxPos.y - (w->InnerRect.Max.y - w->WindowPadding.y);
+        const bool can_scroll_x = w->ScrollbarX || (w->Flags & ImGuiWindowFlags_HorizontalScrollbar) != 0 ||
+                                  (w->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0;
+        // The main menu bar lays its items out on its own line metrics; only its width counts.
+        const bool can_scroll_y = (w->Flags & ImGuiWindowFlags_NoScrollbar) == 0 ||
+                                  (w->Flags & (ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_MenuBar)) != 0;
+        if ((over_x > 1.5F && !can_scroll_x) || (over_y > 1.5F && !can_scroll_y)) {
+            std::fprintf(stderr, "baccan: overflow: \"%s\" by %.0f x %.0f px (window %.0f x %.0f)\n", w->Name,
+                         std::max(0.0F, over_x), std::max(0.0F, over_y), w->Size.x, w->Size.y);
+            ++found;
+        }
+    }
+    std::fprintf(stderr, "baccan: overflow check: %d window(s) cut off\n", found);
+}
+
 class HostedExtensionPanel final : public Panel {
 public:
     HostedExtensionPanel(
@@ -191,7 +224,7 @@ public:
     [[nodiscard]] const char* title() const override { return title_.c_str(); }
 
     void draw() override {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", title_.c_str());
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent), "%s", title_.c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("(%s)", id_.c_str());
         ImGui::Separator();
@@ -232,9 +265,19 @@ struct AppShell::Impl {
     ai::McpServer mcp_server{command_bus, audio_engine};
     extensions::ExtensionManager extension_manager{mcp_server};
     PanelHost panels{settings};
+    std::unique_ptr<Layouts> layouts; ///< View → Layouts (named arrangements of the panels)
+    /// Scripted screenshots of the layouts (BACCAN_LAYOUTS_PREVIEW): the View menu's place, to click.
+    ImVec2 view_menu_center{};
+    ImVec2 layouts_item_center{};
+    int layouts_preview_step = 0;
+    void drive_layouts_preview();
     panels::PluginWindowManager plugin_windows;
     panels::PluginEditors plugin_editors{audio_engine, command_bus}; ///< M26 ImGui editors (analyzers)
     DevicePanel* device_panel = nullptr;
+    std::string show_panel_later; ///< BACCAN_SHOW_PANEL, shown after show_panel_frames frames
+    int show_panel_frames = 0;
+    int scripted_frames = 0; ///< frames drawn, for BACCAN_INSPECT / BACCAN_OPEN_EDITOR / BACCAN_PLAY
+    std::uint64_t inspected_timeline_clicks = 0; ///< the Timeline click the Inspector last followed
     PianoRollView* piano_roll = nullptr;
     BrowserPanel* browser_panel = nullptr;
     TimelineView* timeline = nullptr;
@@ -251,6 +294,19 @@ struct AppShell::Impl {
     std::optional<core::AppSettings> settings_before_external_change;
     std::chrono::steady_clock::time_point last_midi_hotplug;
     std::chrono::steady_clock::time_point last_activity;   ///< M15 idle throttling
+    bool engine_sync_pending = false; ///< a drag changed the project; the graph is not synced yet
+    std::chrono::steady_clock::time_point last_engine_sync;
+    /// Syncs the audio graph with a project a drag changed, when due (or `force`).
+    void flush_engine_sync(bool force);
+    /// Engine-side work done on every loop iteration, drawn or not (loads, analysis, MIDI learn).
+    void pump_engine();
+    /// M15+: false when nothing on screen would change, so the frame is neither built nor shown.
+    [[nodiscard]] bool needs_redraw(bool external_request);
+    [[nodiscard]] bool signal_present() const;
+    std::chrono::steady_clock::time_point last_drawn;
+    std::chrono::steady_clock::time_point last_signal;
+    std::uint64_t drawn_revision = 0;
+    std::string drawn_banner;
     std::chrono::steady_clock::time_point last_frame_start;
     ActivityIndicator activity; ///< what runs in the background (top of the window)
     /// Milliseconds to wait before the next frame (0 = render now). See throttle_wait_ms().
@@ -275,6 +331,17 @@ struct AppShell::Impl {
 
     bool init_sdl() const;
     bool init_window();
+    /// The main window's size and state, kept for the next start (settings.json "window").
+    bool record_window = true; ///< false for a scripted size (BACCAN_WINDOW_SIZE): it is not kept
+    bool window_change_pending = false;
+    std::chrono::steady_clock::time_point window_changed_at;
+    void note_window_event(const SDL_Event& event);
+    void capture_window_state();
+    [[nodiscard]] static bool can_position_window();
+    /// The saved window state as settings.json writes it (baccan://window "saved").
+    [[nodiscard]] nlohmann::json saved_window_json() const;
+    /// Named layouts for MCP: the window's own (`layouts`), or the files alone in a headless session.
+    void install_mcp_layout_host();
     void init_imgui();
     void shutdown();
 
@@ -323,6 +390,8 @@ struct AppShell::Impl {
     void draw_shortcuts_popup();
     void open_user_guide();
     ImGuiID draw_dockspace();
+    /// Keeps the Transport's dock node as tall as its one row (old layouts, a new UI scale).
+    void fit_transport_node();
     void build_default_layout(ImGuiID dockspace_id);
     void render();
     void maybe_save_settings(bool force);
@@ -356,19 +425,49 @@ bool AppShell::Impl::init_sdl() const {
     return false;
 }
 
+bool AppShell::Impl::can_position_window() {
+    // Wayland does not let a program place its own window.
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return driver == nullptr || std::string_view(driver) != "wayland";
+}
+
 bool AppShell::Impl::init_window() {
     const float scale = [] {
         const float s = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
         return s > 0.0F ? s : 1.0F;
     }();
 
-    int width = static_cast<int>(1600.0F * scale);
-    int height = static_cast<int>(1000.0F * scale);
-    SDL_Rect usable{};
-    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 &&
-        usable.h > 0) {
-        width = std::min(width, static_cast<int>(static_cast<float>(usable.w) * 0.9F));
-        height = std::min(height, static_cast<int>(static_cast<float>(usable.h) * 0.9F));
+    // The usable area of every display, the primary one first (docs/UI_WINDOWING.md).
+    std::vector<core::ScreenRect> displays;
+    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    const auto usable_of = [](SDL_DisplayID id) {
+        SDL_Rect r{};
+        return SDL_GetDisplayUsableBounds(id, &r) ? core::ScreenRect{r.x, r.y, r.w, r.h} : core::ScreenRect{};
+    };
+    displays.push_back(usable_of(primary));
+    int display_count = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&display_count); ids != nullptr) {
+        for (int i = 0; i < display_count; ++i) {
+            if (ids[i] != primary) {
+                displays.push_back(usable_of(ids[i]));
+            }
+        }
+        SDL_free(ids);
+    }
+    // Scripted runs (layout checks, screenshots) ask for an exact size: BACCAN_WINDOW_SIZE=WxH. That
+    // size is not kept for the next start.
+    const auto forced = core::parse_window_size(env_or_empty("BACCAN_WINDOW_SIZE"));
+    record_window = !forced.has_value();
+    const core::WindowPlan plan =
+        core::plan_window(settings.window, displays, scale, can_position_window(), forced, options.reset_layout);
+    const int width = plan.width;
+    const int height = plan.height;
+    SDL_WindowFlags start_state = 0;
+    if (plan.maximized) {
+        start_state |= SDL_WINDOW_MAXIMIZED;
+    }
+    if (plan.fullscreen) {
+        start_state |= SDL_WINDOW_FULLSCREEN; // as the desktop is (SDL3's default full-screen mode)
     }
 
     // M13: Vulkan first ("auto"), OpenGL as fallback (SPEC ST-6, D-002).
@@ -413,7 +512,7 @@ bool AppShell::Impl::init_window() {
         candidate->configure_before_window();
         window = SDL_CreateWindow(title.c_str(), width, height,
                                   candidate->window_flags() | SDL_WINDOW_RESIZABLE |
-                                      SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                                      SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY | start_state);
         if (window == nullptr) {
             std::fprintf(stderr, "baccan: SDL_CreateWindow failed: %s\n", SDL_GetError());
             continue;
@@ -441,9 +540,152 @@ bool AppShell::Impl::init_window() {
     if (renderer == nullptr) {
         return false;
     }
-    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    if (plan.restored) {
+        std::printf("Window restored: %d x %d%s%s%s\n", plan.width, plan.height,
+                    plan.place ? (" at " + std::to_string(plan.x) + "," + std::to_string(plan.y)).c_str() : ", centred",
+                    plan.maximized ? ", maximised" : "", plan.fullscreen ? ", full screen" : "");
+    }
+    if (plan.place) {
+        SDL_SetWindowPosition(window, plan.x, plan.y);
+    } else {
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    }
     SDL_ShowWindow(window);
     return true;
+}
+
+nlohmann::json AppShell::Impl::saved_window_json() const {
+    const nlohmann::json all = nlohmann::json::parse(core::to_json(settings), nullptr, false);
+    return all.is_object() ? all.value("window", nlohmann::json::object()) : nlohmann::json::object();
+}
+
+void AppShell::Impl::install_mcp_layout_host() {
+    ai::LayoutHost host;
+    host.saved_window = [this]() { return saved_window_json(); };
+    if (layouts == nullptr) { // headless: the files can be listed, renamed and deleted
+        auto store = std::make_shared<core::LayoutStore>(config_dir / "layouts");
+        host.list = [store]() { return store->list(); };
+        host.rename = [store](const std::string& from, const std::string& to, std::string& why, core::SavedLayout& out) {
+            return store->rename(from, to, &why, &out);
+        };
+        host.remove = [store](const std::string& name, std::string& why) { return store->remove(name, &why); };
+        mcp_server.set_layout_host(std::move(host));
+        return;
+    }
+    host.list = [this]() { return layouts->list(); };
+    host.save = [this](const std::string& name, bool replace, std::string& why, core::SavedLayout& out) {
+        const bool ok = layouts->save_current(name, replace, &why, &out);
+        if (ok) {
+            status_banner = "Layout \u201C" + out.name + "\u201D saved";
+        }
+        return ok;
+    };
+    host.load = [this](const std::string& name, std::string& why, core::SavedLayout& out) {
+        return layouts->load(name, &why, &out);
+    };
+    host.rename = [this](const std::string& from, const std::string& to, std::string& why, core::SavedLayout& out) {
+        return layouts->rename(from, to, &why, &out);
+    };
+    host.remove = [this](const std::string& name, std::string& why) { return layouts->remove(name, &why); };
+    host.reset = [this]() { layouts->reset(); };
+    host.current = [this]() { return layouts->current_name(); };
+    host.window = [this]() {
+        nlohmann::json out{{"available", window != nullptr}};
+        if (window == nullptr) {
+            return out;
+        }
+        int w = 0;
+        int h = 0;
+        int pw = 0;
+        int ph = 0;
+        (void)SDL_GetWindowSize(window, &w, &h);
+        (void)SDL_GetWindowSizeInPixels(window, &pw, &ph);
+        const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+        out["width"] = w;
+        out["height"] = h;
+        out["pixel_width"] = pw;
+        out["pixel_height"] = ph;
+        out["maximized"] = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+        out["fullscreen"] = (flags & SDL_WINDOW_FULLSCREEN) != 0;
+        out["minimized"] = (flags & SDL_WINDOW_MINIMIZED) != 0;
+        const char* driver = SDL_GetCurrentVideoDriver();
+        out["video_driver"] = driver != nullptr ? driver : "";
+        out["position_kept"] = can_position_window();
+        if (can_position_window()) {
+            int x = 0;
+            int y = 0;
+            if (SDL_GetWindowPosition(window, &x, &y)) {
+                out["x"] = x;
+                out["y"] = y;
+            }
+        }
+        out["ui_scale"] = imgui_ready ? ImGui::GetStyle().FontScaleDpi : 1.0F;
+        out["saved_for_next_start"] = record_window;
+        if (!record_window) {
+            out["note"] = "this run has a scripted size (BACCAN_WINDOW_SIZE): it is not kept";
+        }
+        return out;
+    };
+    mcp_server.set_layout_host(std::move(host));
+}
+
+void AppShell::Impl::note_window_event(const SDL_Event& event) {
+    // Only the main window: detached panels are SDL windows too (ImGui platform viewports).
+    if (window == nullptr || event.window.windowID != SDL_GetWindowID(window)) {
+        return;
+    }
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_MOVED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+        // Kept once the window has settled (a drag sends many of these; a maximise sends a resize
+        // and a state change in either order).
+        window_change_pending = true;
+        window_changed_at = std::chrono::steady_clock::now();
+        break;
+    default:
+        break;
+    }
+}
+
+void AppShell::Impl::capture_window_state() {
+    window_change_pending = false;
+    if (window == nullptr || !record_window) {
+        return;
+    }
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    if ((flags & SDL_WINDOW_MINIMIZED) != 0) {
+        return; // keep what it was before it was minimised
+    }
+    core::WindowSettings next = settings.window;
+    next.maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+    next.fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
+    int w = 0;
+    int h = 0;
+    (void)SDL_GetWindowSize(window, &w, &h); // window coordinates, not pixels (HIGH_PIXEL_DENSITY)
+    // The normal size is the one to come back to: not that of a maximised or full-screen window
+    // (unless nothing else was ever seen).
+    if ((!next.maximized && !next.fullscreen) || !next.saved()) {
+        next.width = w;
+        next.height = h;
+        if (can_position_window()) {
+            int x = 0;
+            int y = 0;
+            next.has_position = SDL_GetWindowPosition(window, &x, &y);
+            next.x = x;
+            next.y = y;
+        } else {
+            next.has_position = false;
+        }
+    }
+    core::sanitize(next);
+    if (next != settings.window) {
+        settings.window = next;
+        settings_dirty = true;
+    }
 }
 
 void AppShell::Impl::init_imgui() {
@@ -454,7 +696,9 @@ void AppShell::Impl::init_imgui() {
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     io.ConfigWindowsMoveFromTitleBarOnly = true;
-    io.ConfigDpiScaleFonts = true;
+    // The UI scale (display x the UI-scale setting) is set once in style.FontScaleDpi, which the
+    // panels also use for their own drawing; ImGui must not overwrite it per viewport.
+    io.ConfigDpiScaleFonts = false;
     io.ConfigDpiScaleViewports = true;
     io.IniFilename = ini_path.c_str();
 
@@ -462,8 +706,8 @@ void AppShell::Impl::init_imgui() {
         const float s = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
         return s > 0.0F ? s : 1.0F;
     }();
-    apply_theme(scale);
-    load_fonts(kBaseFontSize);
+    apply_theme(scale, parse_theme(settings.theme).value_or(ThemeId::Graphite));
+    (void)fonts::load(fonts::kBody); // Inter + Lucide icons, bundled (assets/fonts)
 
     imgui_ready = renderer->init_imgui();
 
@@ -483,6 +727,7 @@ void AppShell::Impl::shutdown() {
     audio_engine.stop();
     audio_engine.set_tune_renderer(nullptr);
     audio_engine.set_stretch_service(nullptr);
+    capture_window_state(); // the window as it is at the end
     maybe_save_settings(true);
     if (imgui_ready) {
         renderer->shutdown_imgui();
@@ -658,10 +903,13 @@ void AppShell::Impl::apply_interface_settings() {
         return s > 0.0F ? s : 1.0F;
     }();
     const float user = settings.ui_scale > 0.0F ? settings.ui_scale : 1.0F;
-    apply_theme(display * user);
+    apply_theme(display * user, parse_theme(settings.theme).value_or(ThemeId::Graphite));
+    // The whole scale goes into FontScaleDpi: the panels size their custom drawing with it, so
+    // splitting it (display here, the UI-scale setting in FontScaleMain) left strips, knobs and
+    // canvases at 100 % while the text grew, and the text then ran out of them.
     ImGuiStyle& style = ImGui::GetStyle();
-    style.FontScaleDpi = display;
-    style.FontScaleMain = user;
+    style.FontScaleDpi = display * user;
+    style.FontScaleMain = 1.0F;
 }
 
 void AppShell::Impl::save_clip_sample(std::uint32_t track_id, std::uint32_t clip_id) {
@@ -713,7 +961,7 @@ void AppShell::Impl::apply_settings_diff(const core::AppSettings& before) {
     if (!(before.mcp == settings.mcp)) {
         apply_mcp_settings();
     }
-    if (before.vsync != settings.vsync || before.ui_scale != settings.ui_scale) {
+    if (before.vsync != settings.vsync || before.ui_scale != settings.ui_scale || before.theme != settings.theme) {
         apply_interface_settings();
     }
     if (before.browser_dirs != settings.browser_dirs || before.sample_save_dir != settings.sample_save_dir) {
@@ -802,6 +1050,10 @@ void AppShell::Impl::create_settings_window() {
     host.apply_mcp = [this]() { apply_mcp_settings(); };
     host.apply_interface = [this]() { apply_interface_settings(); };
     host.reset_layout = [this]() { reset_layout_requested = true; };
+    if (layouts != nullptr) {
+        host.save_layout = [this]() { layouts->open_save_dialog(); };
+        host.manage_layouts = [this]() { layouts->open_manage_dialog(); };
+    }
     host.library_changed = [this]() { apply_library_settings(); };
     host.effective_socket_path = [this]() { return effective_socket_path(); };
     host.renderer_description = [this]() {
@@ -1039,29 +1291,41 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
     ImGui::DockBuilderSetNodeSize(dockspace_id, vp->WorkSize);
 
+    // The arrangement depends on the room there is when the layout is built (docs/UI_DESIGN.md,
+    // "Responsive rules"); resizing the window later keeps it.
+    const LayoutClass size_class = layout_class_for(vp->WorkSize.x, ImGui::GetStyle().FontScaleDpi);
+
     ImGuiID top = 0;
     ImGuiID rest = 0;
-    ImGui::DockBuilderSplitNode(dockspace_id, ImGuiDir_Up, 0.09F, &top, &rest);
-    ImGuiID left_browser = 0;
-    ImGuiID main_area = 0;
-    ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.18F, &left_browser, &main_area);
-    // Loudness sits under the Browser in the left column (the proportions below are the
-    // maintainer's own arrangement, taken from a live window on 2026-11-24)
-    ImGuiID left_loudness = 0;
-    ImGuiID left_top = 0;
-    ImGui::DockBuilderSplitNode(left_browser, ImGuiDir_Down, 0.23F, &left_loudness, &left_top);
+    // The Transport is one row: its height at the current UI scale.
+    const float transport_h = ImGui::GetStyle().WindowPadding.y * 2.0F + TransportBar::row_height() + 2.0F;
+    const float top_share = std::clamp(transport_h / std::max(1.0F, vp->WorkSize.y), 0.03F, 0.3F);
+    ImGui::DockBuilderSplitNode(dockspace_id, ImGuiDir_Up, top_share, &top, &rest);
+    if (ImGuiDockNode* node = ImGui::DockBuilderGetNode(top); node != nullptr) {
+        // No tab bar at all (a hidden one leaves a small triangle to show it again): the
+        // Transport's pop-out and menu buttons float or dock it.
+        node->LocalFlags |= ImGuiDockNodeFlags_NoTabBar;
+    }
+
+    ImGuiID browser_node = 0;
+    ImGuiID inspector_node = 0;
+    ImGuiID main_area = rest;
+    if (size_class == LayoutClass::Wide) {
+        ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Left, 0.17F, &browser_node, &main_area);
+        ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Right, 0.25F, &inspector_node, &main_area);
+    } else if (size_class == LayoutClass::Narrow) {
+        // No Browser column: the Browser is a tab beside the Inspector.
+        ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Right, 0.30F, &inspector_node, &main_area);
+        browser_node = inspector_node;
+    }
     ImGuiID bottom = 0;
     ImGuiID center = 0;
-    ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Down, 0.427F, &bottom, &center);
-    ImGuiID center_left = 0;
-    ImGuiID center_right = 0;
-    ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.635F, &center_left, &center_right);
-    ImGuiID bottom_left = 0;
-    ImGuiID bottom_right = 0;
-    ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Left, 0.56F, &bottom_left, &bottom_right);
-
-    if (ImGuiDockNode* node = ImGui::DockBuilderGetNode(top); node != nullptr) {
-        node->LocalFlags |= ImGuiDockNodeFlags_AutoHideTabBar;
+    ImGui::DockBuilderSplitNode(main_area, ImGuiDir_Down, 0.40F,
+                                &bottom, &center);
+    if (size_class == LayoutClass::Compact) {
+        // Only the arrangement and the Transport keep their place; the rest are tabs under it.
+        inspector_node = bottom;
+        browser_node = bottom;
     }
 
     const TransportBar dummy_tp{audio_engine, command_bus};
@@ -1073,16 +1337,32 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     const LoudnessPanel dummy_ld{audio_engine};
 
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tp).c_str(), top);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), left_top);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tl).c_str(), center_left);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_pr).c_str(), center_right);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_mx).c_str(), bottom_left);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_ld).c_str(), left_loudness);
-    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_dp).c_str(), bottom_right);
-    ImGui::DockBuilderDockWindow("Pitch Editor###pitch_editor", center_left); // a tab over the Timeline
-    ImGui::DockBuilderDockWindow("Audio Editor###audio_editor", center_left);
-    ImGui::DockBuilderDockWindow("Sampler###sampler", center_left);
+    // The order inside a node is the order of the tabs.
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_tl).c_str(), center);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_pr).c_str(), center);
+    ImGui::DockBuilderDockWindow("Pitch Editor###pitch_editor", center);
+    ImGui::DockBuilderDockWindow("Audio Editor###audio_editor", center);
+    ImGui::DockBuilderDockWindow("Sampler###sampler", center);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_mx).c_str(), bottom);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_ld).c_str(), bottom);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_dp).c_str(), inspector_node);
+    ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), browser_node);
     ImGui::DockBuilderFinish(dockspace_id);
+    // The tab shown in each shared node: a new window takes the front of its node when it first
+    // appears, so the wanted ones are brought forward on the next frames.
+    if (size_class == LayoutClass::Narrow) {
+        panels.show(dummy_dp.id());
+    }
+    if (size_class == LayoutClass::Compact) {
+        panels.show(dummy_mx.id());
+    }
+    panels.show(dummy_tl.id());
+    // Scripted layout checks can bring another panel to the front a few frames later (after the
+    // windows' own first focus): BACCAN_SHOW_PANEL=<panel id>.
+    if (const std::string_view shown = env_or_empty("BACCAN_SHOW_PANEL"); !shown.empty()) {
+        show_panel_later = std::string(shown);
+        show_panel_frames = 5;
+    }
 }
 
 ImGuiID AppShell::Impl::draw_dockspace() {
@@ -1095,7 +1375,31 @@ ImGuiID AppShell::Impl::draw_dockspace() {
         reset_layout_requested = false;
     }
     ImGui::DockSpaceOverViewport(dockspace_id, ImGui::GetMainViewport());
+    fit_transport_node();
     return dockspace_id;
+}
+
+void AppShell::Impl::fit_transport_node() {
+    // The Transport is one row: when it sits alone in the top part of a vertical split (the
+    // default, and layouts saved before stage 2 with room for two rows), its node gets the height
+    // of that row at the current UI scale. Arrangements the user made otherwise are left alone.
+    if (transport_bar == nullptr) {
+        return;
+    }
+    const ImGuiWindow* w = ImGui::FindWindowByName(PanelHost::window_name(*transport_bar).c_str());
+    ImGuiDockNode* node = w != nullptr ? w->DockNode : nullptr;
+    if (node == nullptr || node->Windows.Size != 1 || node->ParentNode == nullptr ||
+        node->ParentNode->SplitAxis != ImGuiAxis_Y || node->ParentNode->ChildNodes[0] != node) {
+        return;
+    }
+    if ((node->LocalFlags & ImGuiDockNodeFlags_NoTabBar) == 0) {
+        node->LocalFlags |= ImGuiDockNodeFlags_NoTabBar; // layouts saved before: no hidden-tab triangle
+        node->LocalFlags &= ~(static_cast<int>(ImGuiDockNodeFlags_HiddenTabBar) | static_cast<int>(ImGuiDockNodeFlags_AutoHideTabBar));
+    }
+    const float wanted = std::floor(ImGui::GetStyle().WindowPadding.y * 2.0F + TransportBar::row_height() + 2.0F);
+    if (std::fabs(node->Size.y - wanted) > 1.5F && wanted < node->ParentNode->Size.y * 0.5F) {
+        ImGui::DockBuilderSetNodeSize(node->ID, ImVec2(node->Size.x, wanted));
+    }
 }
 
 void AppShell::Impl::draw_main_menu() {
@@ -1129,9 +1433,21 @@ void AppShell::Impl::draw_main_menu() {
         }
         ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("View")) {
+    const bool view_open = ImGui::BeginMenu("View");
+    view_menu_center = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5F,
+                              (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5F);
+    if (view_open) {
         panels.draw_view_menu_items();
         ImGui::Separator();
+        if (layouts != nullptr) {
+            const bool layouts_open = ImGui::BeginMenu("Layouts");
+            layouts_item_center = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5F,
+                                         (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5F);
+            if (layouts_open) {
+                layouts->draw_menu_items();
+                ImGui::EndMenu();
+            }
+        }
         if (ImGui::MenuItem("Reset layout")) {
             reset_layout_requested = true;
         }
@@ -1167,7 +1483,7 @@ void AppShell::Impl::draw_main_menu() {
 
     if (!status_banner.empty()) {
         ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 3.0F);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s",
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent), "%s",
                            status_banner.c_str());
     }
 
@@ -1255,7 +1571,7 @@ void AppShell::Impl::draw_shortcuts_popup() {
             for (std::size_t i = 0; i < n; ++i) {
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
-                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent), "%s", rows[i].keys);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent), "%s", rows[i].keys);
                 ImGui::TableSetColumnIndex(1);
                 ImGui::TextUnformatted(rows[i].what);
             }
@@ -1297,7 +1613,21 @@ void AppShell::Impl::draw_about_popup() {
     }
 }
 
-void AppShell::Impl::draw_frame() {
+void AppShell::Impl::flush_engine_sync(bool force) {
+    if (!engine_sync_pending) {
+        return;
+    }
+    const bool dragging = imgui_ready && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    if (force || !dragging || std::chrono::steady_clock::now() - last_engine_sync >= kDragSyncInterval) {
+        BACCAN_TIMED("sync audio graph");
+        audio_engine.sync_from_project(command_bus.model());
+        engine_sync_pending = false;
+        last_engine_sync = std::chrono::steady_clock::now();
+    }
+}
+
+void AppShell::Impl::pump_engine() {
+    flush_engine_sync(false); // the drag ended, or its next sync is due
     command_bus.drain_async_queue();
     {
         BACCAN_TIMED("install loaded plugins");
@@ -1315,28 +1645,151 @@ void AppShell::Impl::draw_frame() {
         BACCAN_TIMED("plugin event loop");
         (void)plugins::PluginEventLoop::instance().poll_once();
     }
+    {
+        BACCAN_TIMED("engine events");
+        poll_engine_events();
+    }
+}
 
+bool AppShell::Impl::signal_present() const {
+    constexpr float kFloor = 1e-4F; // -80 dBFS: below this a meter shows nothing
+    const auto loud = [](const audio::ChannelStrip* strip) {
+        if (strip == nullptr) {
+            return false;
+        }
+        const audio::MeterSnapshot m = strip->meter_snapshot();
+        return m.peak_l > kFloor || m.peak_r > kFloor;
+    };
+    if (loud(audio_engine.graph().master_strip())) {
+        return true;
+    }
+    return std::ranges::any_of(audio_engine.graph().strips(),
+                               [&](const auto& strip) { return loud(strip.get()); });
+}
+
+bool AppShell::Impl::needs_redraw(bool external_request) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const auto drawn = [&] {
+        last_drawn = now;
+        drawn_revision = command_bus.revision();
+        drawn_banner = status_banner;
+        return true;
+    };
+    if (options.max_frames > 0 || !settings.idle_power_saving || external_request) {
+        return drawn();
+    }
+    const bool playing = audio_engine.transport().is_playing() || audio_engine.is_capturing_audio() ||
+                         audio_engine.is_capturing_midi();
+    const bool busy = playing || audio_engine.graph().loading_count() > 0 || activity_needs_redraw() ||
+                      engine_sync_pending ||
+                      (imgui_ready && (ImGui::IsAnyItemActive() || ImGui::IsMouseDown(0) || ImGui::IsMouseDown(1)));
+    if (signal_present()) {
+        last_signal = now;
+    }
+    // Meters, the loudness readings and the spectrum fall for a few seconds after the sound stops.
+    constexpr auto kSettle = seconds(3);
+    // A slow heartbeat, in case something changes that none of the checks above sees.
+    constexpr auto kHeartbeat = milliseconds(500);
+    if (busy || now - last_activity < milliseconds(750) || now - last_signal < kSettle ||
+        now - last_drawn >= kHeartbeat || command_bus.revision() != drawn_revision ||
+        status_banner != drawn_banner) {
+        return drawn();
+    }
+    return false; // nothing on screen would change: skip building and presenting the frame
+}
+
+void AppShell::Impl::draw_frame() {
     if (ImGui::Shortcut(ImGuiKey_F1, ImGuiInputFlags_RouteGlobal)) {
         open_user_guide();
     }
     if (!workflow->is_opening()) { // no shortcut may edit the project about to be replaced
         handle_shortcuts();
     }
-    {
-        BACCAN_TIMED("engine events");
-        poll_engine_events();
-    }
 
     {
         BACCAN_TIMED("menu and dialogs");
         draw_main_menu();
         workflow->draw_modals();
+        if (layouts != nullptr) {
+            layouts->draw_dialogs();
+        }
         draw_shortcuts_popup();
     }
     const ImGuiID dockspace_id = draw_dockspace();
+    if (show_panel_frames > 0 && --show_panel_frames == 0) {
+        panels.show(show_panel_later);
+    }
+    // Scripted screenshots and measurements of the editors (docs/UI_DESIGN.md): after a few frames,
+    // BACCAN_INSPECT=<track>:<slot> shows that slot in the Inspector, BACCAN_OPEN_EDITOR=<track>:<slot>
+    // opens a first-party editor in its own window, BACCAN_PLAY=1 starts playback.
+    if (scripted_frames < 3 && ++scripted_frames == 3) {
+        const auto slot_of = [](std::string_view text, std::uint32_t& track, int& slot) {
+            const auto colon = text.find(':');
+            if (colon == std::string_view::npos) {
+                return false;
+            }
+            track = static_cast<std::uint32_t>(std::strtoul(std::string(text.substr(0, colon)).c_str(), nullptr, 10));
+            slot = static_cast<int>(std::strtol(std::string(text.substr(colon + 1)).c_str(), nullptr, 10));
+            return true;
+        };
+        std::uint32_t track = 0;
+        int slot = -1;
+        if (slot_of(env_or_empty("BACCAN_INSPECT"), track, slot) && device_panel != nullptr) {
+            device_panel->select_slot(track, slot);
+            device_panel->reveal_device();
+            panels.show(device_panel->id());
+        }
+        if (slot_of(env_or_empty("BACCAN_OPEN_EDITOR"), track, slot)) {
+            plugin_editors.open(track, slot);
+        }
+        // BACCAN_LAYOUT=<name> loads a saved layout; BACCAN_LAYOUTS_PREVIEW=menu|save[:name]|manage
+        // shows View > Layouts or one of its dialogs (screenshots of docs/UI_WINDOWING.md).
+        if (const std::string_view name = env_or_empty("BACCAN_LAYOUT"); !name.empty() && layouts != nullptr) {
+            std::string why;
+            if (!layouts->load(name, &why)) {
+                std::fprintf(stderr, "baccan: BACCAN_LAYOUT: %s\n", why.c_str());
+            }
+        }
+        if (const std::string_view preview = env_or_empty("BACCAN_LAYOUTS_PREVIEW"); !preview.empty() && layouts != nullptr) {
+            if (preview == "manage") {
+                layouts->open_manage_dialog();
+            } else if (preview.starts_with("manage:")) { // manage:rename[:text] or manage:delete
+                const std::string_view rest = preview.substr(7);
+                const std::size_t colon = rest.find(':');
+                layouts->preview_manage_question(rest.substr(0, colon),
+                                                 colon == std::string_view::npos ? std::string_view{} : rest.substr(colon + 1));
+            } else if (preview.starts_with("save")) {
+                layouts->open_save_dialog();
+                layouts_preview_step = preview.size() > 5 ? -1 : 0; // type a name after the dialog opens
+            } else if (preview == "menu") {
+                layouts_preview_step = 1;
+            }
+        }
+        // BACCAN_RESIZE_WINDOW=WxH resizes the window as a person would (checks of the window restore).
+        if (const auto size = core::parse_window_size(env_or_empty("BACCAN_RESIZE_WINDOW")); size && window != nullptr) {
+            SDL_SetWindowSize(window, size->first, size->second);
+        }
+        if (env_or_empty("BACCAN_PLAY") == "1" && !audio_engine.transport().is_playing()) {
+            audio_engine.submit_command(audio::EngineCommand::make_play(true));
+        }
+    }
+    // The Inspector follows every click on a track header or a clip of the Timeline (also one on
+    // what was already selected there, after a mixer strip chose another track).
+    if (timeline != nullptr && device_panel != nullptr && timeline->selection_clicks() != inspected_timeline_clicks) {
+        inspected_timeline_clicks = timeline->selection_clicks();
+        const std::uint32_t tid = timeline->clicked_track_id();
+        if (const audio::ChannelStrip* strip = audio_engine.graph().find_strip(tid);
+            strip != nullptr && tid != device_panel->selected_track_id()) {
+            device_panel->select_slot(tid, strip->kind() == audio::TrackKind::Instrument ? -1 : 0);
+        }
+    }
     {
         BACCAN_TIMED("panels");
         panels.draw_all(dockspace_id);
+        if (piano_roll != nullptr) {
+            piano_roll->end_frame(); // releases a preview if the Piano Roll was not drawn
+        }
     }
     {
         BACCAN_TIMED("effect editors");
@@ -1356,6 +1809,46 @@ void AppShell::Impl::draw_frame() {
     draw_flp_report_popup();
     if (show_imgui_demo) {
         ImGui::ShowDemoWindow(&show_imgui_demo);
+    }
+}
+
+void AppShell::Impl::drive_layouts_preview() {
+    // Moves the pointer and clicks as a person would: View, then Layouts (BACCAN_LAYOUTS_PREVIEW=menu),
+    // or types a name into the Save dialog (save:<name>).
+    if (layouts_preview_step == 0) {
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if (layouts_preview_step < 0) {
+        const std::string_view preview = env_or_empty("BACCAN_LAYOUTS_PREVIEW");
+        if (--layouts_preview_step == -4 && preview.size() > 5) {
+            const std::string text(preview.substr(5));
+            io.AddInputCharactersUTF8(text.c_str());
+            layouts_preview_step = 0;
+        }
+        return;
+    }
+    switch (layouts_preview_step++) {
+    case 1:
+        io.AddMousePosEvent(view_menu_center.x, view_menu_center.y);
+        break;
+    case 2:
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        break;
+    case 3:
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        break;
+    case 6:
+        io.AddMousePosEvent(layouts_item_center.x, layouts_item_center.y);
+        break;
+    case 7:
+        io.AddMousePosEvent(layouts_item_center.x + 4.0F, layouts_item_center.y);
+        break;
+    case 12:
+        layouts_preview_step = 0;
+        break;
+    default:
+        break;
     }
 }
 
@@ -1408,7 +1901,7 @@ void AppShell::Impl::handle_shortcuts() {
 void AppShell::Impl::render() {
     ImGui::Render();
     const ImGuiIO& io = ImGui::GetIO();
-    renderer->render_main(ImGui::GetDrawData(), ImVec4(0.055F, 0.059F, 0.071F, 1.0F));
+    renderer->render_main(ImGui::GetDrawData(), tokens().clear_color);
     if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
         renderer->render_platform_windows();
     }
@@ -1480,8 +1973,26 @@ int AppShell::run() {
     // Pitch edits are rendered in the background (never while a project loads or a note drags).
     s.audio_engine.set_tune_renderer(&s.tune_renderer);
     s.audio_engine.set_stretch_service(&s.tempo_stretch); // likewise the stretch to the tempo (D-022)
-    s.command_bus.set_change_listener(
-        [&s](const core::ProjectModel& proj) { s.audio_engine.sync_from_project(proj); });
+    s.command_bus.set_change_listener([&s, generation = s.command_bus.project_generation()](
+                                          const core::ProjectModel& proj) mutable {
+        if (generation != s.command_bus.project_generation()) { // another project: ids repeat
+            generation = s.command_bus.project_generation();
+            s.audio_engine.clear_clip_playback();
+        }
+        // A drag edits the project on every mouse move. Re-syncing the whole audio graph each
+        // time made dragging slow on big projects, so during a drag the sync is deferred and
+        // done at most every kDragSyncInterval (and once more when the drag ends: see
+        // flush_engine_sync). Faders, pans and device knobs also send their value straight to
+        // the engine, so what is heard does not wait for the sync.
+        if (s.command_bus.coalescing() && s.imgui_ready && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+            std::chrono::steady_clock::now() - s.last_engine_sync < kDragSyncInterval) {
+            s.engine_sync_pending = true;
+            return;
+        }
+        s.audio_engine.sync_from_project(proj);
+        s.engine_sync_pending = false;
+        s.last_engine_sync = std::chrono::steady_clock::now();
+    });
     s.workflow = std::make_unique<ProjectWorkflow>(ProjectWorkflow::Deps{
         s.command_bus, s.audio_engine, s.settings, s.config_dir, s.status_banner,
         s.settings_dirty, nullptr,
@@ -1533,6 +2044,7 @@ int AppShell::run() {
         // Everything that needs no window works as it does in the application.
         const auto recordings = [&s]() { return audio::recordings_directory(s.workflow->path(), s.config_dir); };
         s.install_mcp_settings_bridge();
+        s.install_mcp_layout_host();
         s.midi_learn = std::make_unique<audio::MidiLearn>(s.audio_engine, s.command_bus);
         s.mcp_server.set_midi_learn(s.midi_learn.get());
         s.automation_recorder = std::make_unique<audio::AutomationRecorder>(s.audio_engine, s.command_bus);
@@ -1593,6 +2105,8 @@ int AppShell::run() {
     }
 
     s.audio_engine.set_async_plugin_loading(true); // GUI: never block the UI on Wine/yabridge
+    // Loudness, true peak and spectrum of the Master are measured off the UI thread.
+    s.audio_engine.master_analysis().start_worker();
     s.audio_engine.start(true);
     s.audio_engine.sync_from_project(s.command_bus.model());
 
@@ -1643,6 +2157,30 @@ int AppShell::run() {
     auto dev_panel = std::make_unique<DevicePanel>(s.audio_engine, s.command_bus);
     dev_panel->set_plugin_window_manager(&s.plugin_windows);
     dev_panel->set_plugin_editors(&s.plugin_editors);
+    {
+        // The editor frame's preferences live in the settings (settings_set reaches them too).
+        panels::EditorFrameHost frame_host;
+        frame_host.is_favorite = [&s](const std::string& key) {
+            return std::ranges::find(s.settings.favorite_presets, key) != s.settings.favorite_presets.end();
+        };
+        frame_host.set_favorite = [&s](const std::string& key, bool on) {
+            auto& list = s.settings.favorite_presets;
+            const auto it = std::ranges::find(list, key);
+            if (on && it == list.end()) {
+                list.push_back(key);
+            } else if (!on && it != list.end()) {
+                list.erase(it);
+            }
+            s.settings_dirty = true;
+        };
+        frame_host.randomize_amount = [&s]() { return s.settings.randomize_amount; };
+        frame_host.set_randomize_amount = [&s](float amount) {
+            s.settings.randomize_amount = std::clamp(amount, 0.05F, 1.0F);
+            s.settings_dirty = true;
+        };
+        dev_panel->set_editor_frame_host(frame_host);
+        s.plugin_editors.set_editor_frame_host(frame_host);
+    }
     s.device_panel = dev_panel.get();
 
     auto transport = std::make_unique<TransportBar>(s.audio_engine, s.command_bus);
@@ -1667,7 +2205,14 @@ int AppShell::run() {
         std::make_unique<TimelineView>(s.audio_engine, s.command_bus, *piano_roll_ptr);
     s.timeline = timeline_panel.get();
     s.timeline->set_render_directory(recordings_dir);
+    piano_roll_ptr->set_seek_listener([timeline = s.timeline](double beat) { timeline->reveal_beat(beat); });
     s.timeline->set_notifier([&s](const std::string& message) { s.status_banner = message; });
+    s.timeline->set_empty_song_actions({[&s]() { s.workflow->request_open_dialog(); },
+                                        [&s]() { s.workflow->request_demo(core::welcome_demo()); }});
+    // The Inspector shows the clip selected on the Timeline.
+    s.device_panel->set_clip_selection([timeline = s.timeline]() {
+        return std::pair<std::uint32_t, std::uint32_t>{timeline->selected_track_id(), timeline->selected_clip_id()};
+    });
     s.timeline->set_tune_renderer(&s.tune_renderer);
     s.timeline->set_save_sample_handler(
         [&s](std::uint32_t track_id, std::uint32_t clip_id) { s.save_clip_sample(track_id, clip_id); });
@@ -1868,6 +2413,18 @@ int AppShell::run() {
             s.extension_manager, ext_panel.id, ext_panel.title));
     }
 
+    s.layouts = std::make_unique<Layouts>(s.config_dir / "layouts", s.settings, s.panels);
+    s.layouts->set_reset_handler([&s]() { s.reset_layout_requested = true; });
+    s.layouts->set_notifier([&s](const std::string& message) { s.status_banner = message; });
+    s.layouts->set_window_size_provider([&s]() {
+        int w = 0;
+        int h = 0;
+        if (s.window != nullptr) {
+            (void)SDL_GetWindowSize(s.window, &w, &h);
+        }
+        return std::pair{w, h};
+    });
+
     if (!s.init_sdl() || !s.init_window()) {
         s.shutdown();
         return 1;
@@ -1878,6 +2435,7 @@ int AppShell::run() {
         s.workflow->check_recovery();
     }
     s.init_imgui();
+    s.install_mcp_layout_host();
     s.apply_interface_settings();
     s.create_settings_window();
     start_activity_preview_from_env(s.activity); // BACCAN_ACTIVITY_PREVIEW (screenshots only)
@@ -1951,6 +2509,9 @@ int AppShell::run() {
                 continue;
             }
             ImGui_ImplSDL3_ProcessEvent(&event);
+            if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) {
+                s.note_window_event(event);
+            }
             if (event.type == SDL_EVENT_QUIT ||
                 (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                  event.window.windowID == SDL_GetWindowID(s.window))) {
@@ -1966,7 +2527,11 @@ int AppShell::run() {
                 s.handle_key_event(event.key, false);
             }
         }
-        (void)s.mcp_server.pump_main_thread_requests(); // each request is timed inside
+        if (s.window_change_pending &&
+            std::chrono::steady_clock::now() - s.window_changed_at > std::chrono::milliseconds(400)) {
+            s.capture_window_state(); // saved with the settings (debounced)
+        }
+        const bool mcp_handled = s.mcp_server.pump_main_thread_requests() > 0; // each request is timed inside
         {
             BACCAN_TIMED("apply audio edit");
             s.audio_edit.poll(); // apply a finished Audio Editor job
@@ -2018,6 +2583,7 @@ int AppShell::run() {
             BACCAN_TIMED("analyzer devices");
             s.plugin_editors.pump_devices(); // M26: meters see every sample, minimised or not
         }
+        s.pump_engine();
         if ((SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) != 0) {
             (void)after_frame_queue().run(); // nothing to show: no reason to wait
             background_tasks().reap();
@@ -2025,15 +2591,34 @@ int AppShell::run() {
             SDL_Delay(10);
             continue;
         }
+        if (!s.needs_redraw(mcp_handled || (s.layouts != nullptr && s.layouts->pending()))) {
+            // Stopped, silent and untouched: the screen would not change, so the frame is
+            // skipped (the loop still runs for plugin windows, MCP and background work).
+            s.maybe_save_settings(false);
+            (void)after_frame_queue().run();
+            background_tasks().reap();
+            (void)frame_profiler.end_frame();
+            continue;
+        }
 
+        if (s.layouts != nullptr && s.layouts->pending()) {
+            BACCAN_TIMED("load layout");
+            s.layouts->apply_pending(); // between frames: the dock tree is replaced before the next one
+        }
         {
             BACCAN_TIMED("new frame");
             s.renderer->new_frame();
             ImGui_ImplSDL3_NewFrame();
             sanitize_monitors(s.window);
+            s.drive_layouts_preview();
             ImGui::NewFrame();
         }
         s.draw_frame();
+        if (s.options.max_frames > 0 && frames + 1 >= s.options.max_frames &&
+            std::getenv("BACCAN_CHECK_OVERFLOW") != nullptr) {
+            report_overflow(); // layout check for scripted runs (docs/UI_DESIGN.md)
+            (void)s.panels.report_toolbar_overflow();
+        }
         {
             BACCAN_TIMED("render");
             s.render();

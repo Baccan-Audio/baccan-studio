@@ -39,24 +39,27 @@ public:
     /// Feeds one sample; returns the largest magnitude of the four interpolated values that end
     /// at it (linear, not dB).
     double push(float sample) noexcept {
+        // The history is kept twice in a row, so x[n - t] is history_[pos_ + kTaps - t] without a
+        // modulo per tap (the same values in the same order as before: results are unchanged).
         history_[pos_] = sample;
+        history_[pos_ + kTaps] = sample;
+        const float* newest = &history_[pos_ + kTaps];
         // Output phase p interpolates between the newest samples: y_p = sum_t x[n - t] * h[p + 4t]
         double best = 0.0;
         for (std::size_t p = 0; p < kPhases; ++p) {
             double acc = 0.0;
             for (std::size_t t = 0; t < kTaps; ++t) {
-                const std::size_t idx = (pos_ + kTaps - t) % kTaps;
-                acc += static_cast<double>(history_[idx]) * static_cast<double>(fir_[p][t]);
+                acc += static_cast<double>(*(newest - t)) * static_cast<double>(fir_[p][t]);
             }
             best = std::max(best, std::fabs(acc));
         }
-        pos_ = (pos_ + 1U) % kTaps;
+        pos_ = pos_ + 1U == kTaps ? 0U : pos_ + 1U;
         return best;
     }
 
 private:
     std::array<std::array<float, kTaps>, kPhases> fir_{};
-    std::array<float, kTaps> history_{}; ///< last input samples
+    std::array<float, 2 * kTaps> history_{}; ///< last input samples, twice
     std::size_t pos_ = 0;
 };
 

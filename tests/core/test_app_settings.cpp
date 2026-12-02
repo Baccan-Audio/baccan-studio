@@ -75,6 +75,7 @@ TEST_CASE("M12 settings sections round-trip (audio, MIDI, plugins, MCP, UI, libr
           "[settings][m12]") {
     AppSettings s;
     s.ui_scale = 1.25F;
+    s.theme = "daylight";
     s.audio.backend = "alsa";
     s.audio.alsa_playback = "plughw:1,0";
     s.audio.alsa_capture = "plughw:1,0";
@@ -104,11 +105,13 @@ TEST_CASE("M12 settings sections round-trip (audio, MIDI, plugins, MCP, UI, libr
 TEST_CASE("M12 settings sanitize out-of-range values", "[settings][m12]") {
     const AppSettings s = baccan::core::settings_from_json(R"({
         "ui_scale": 9.0,
+        "theme": "neon",
         "audio": { "requested_buffer_size": 300, "requested_sample_rate": 5 },
         "mcp": { "http_port": 80, "socket_path": 12 },
         "plugins": { "extra_paths": ["", "/ok", 3] }
     })");
     CHECK(s.ui_scale == 2.5F);
+    CHECK(s.theme == "graphite"); // unknown theme: the default
     CHECK(s.audio.requested_buffer_size == 512); // rounded up to a power of two
     CHECK(s.audio.requested_sample_rate == 0);
     CHECK(s.mcp.http_port == baccan::core::McpSettings{}.http_port);

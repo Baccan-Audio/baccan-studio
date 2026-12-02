@@ -21,11 +21,9 @@ namespace {
 
 using Registry = core::JobRegistry;
 constexpr float kPi = std::numbers::pi_v<float>;
-constexpr ImU32 kDone = IM_COL32(96, 200, 120, 255);
-constexpr ImU32 kFailed = IM_COL32(232, 84, 72, 255);
 constexpr double kCloseDelayS = 0.3; ///< the list stays this long after the mouse leaves
 
-ImU32 with_alpha(ImU32 color, float alpha) {
+ImU32 scale_alpha(ImU32 color, float alpha) {
     const auto a = static_cast<float>((color >> IM_COL32_A_SHIFT) & 0xFFU) * std::clamp(alpha, 0.0F, 1.0F);
     return (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(a) << IM_COL32_A_SHIFT);
 }
@@ -58,10 +56,10 @@ void state_icon(ImDrawList* dl, ImVec2 center, float radius, Registry::State sta
         spinner_at(dl, center, radius, running_color, th);
         break;
     case Registry::State::Done:
-        tick_at(dl, center, radius, kDone, th);
+        tick_at(dl, center, radius, tokens().success, th);
         break;
     case Registry::State::Failed:
-        cross_at(dl, center, radius, kFailed, th);
+        cross_at(dl, center, radius, tokens().danger, th);
         break;
     case Registry::State::Cancelled:
         cross_at(dl, center, radius, ImGui::GetColorU32(ImGuiCol_TextDisabled), th);
@@ -71,7 +69,7 @@ void state_icon(ImDrawList* dl, ImVec2 center, float radius, Registry::State sta
 
 /// A thin bar: filled to `fraction`, or a band sweeping across it when the progress is unknown.
 void progress_line(ImDrawList* dl, ImVec2 min, ImVec2 max, float fraction, ImU32 color) {
-    dl->AddRectFilled(min, max, with_alpha(color, 0.18F), (max.y - min.y) * 0.5F);
+    dl->AddRectFilled(min, max, scale_alpha(color, 0.18F), (max.y - min.y) * 0.5F);
     const float w = max.x - min.x;
     if (fraction >= 0.0F) {
         dl->AddRectFilled(min, ImVec2(min.x + w * std::clamp(fraction, 0.0F, 1.0F), max.y), color, (max.y - min.y) * 0.5F);
@@ -82,10 +80,10 @@ void progress_line(ImDrawList* dl, ImVec2 min, ImVec2 max, float fraction, ImU32
     const float phase = std::fmod(t * 0.8F, 1.0F); // left to right, again and again
     const float x0 = min.x - band + (w + band) * phase;
     dl->PushClipRect(min, max, true);
-    dl->AddRectFilledMultiColor(ImVec2(x0, min.y), ImVec2(x0 + band * 0.5F, max.y), with_alpha(color, 0.0F), color, color,
-                                with_alpha(color, 0.0F));
-    dl->AddRectFilledMultiColor(ImVec2(x0 + band * 0.5F, min.y), ImVec2(x0 + band, max.y), color, with_alpha(color, 0.0F),
-                                with_alpha(color, 0.0F), color);
+    dl->AddRectFilledMultiColor(ImVec2(x0, min.y), ImVec2(x0 + band * 0.5F, max.y), scale_alpha(color, 0.0F), color, color,
+                                scale_alpha(color, 0.0F));
+    dl->AddRectFilledMultiColor(ImVec2(x0 + band * 0.5F, min.y), ImVec2(x0 + band, max.y), color, scale_alpha(color, 0.0F),
+                                scale_alpha(color, 0.0F), color);
     dl->PopClipRect();
 }
 
@@ -137,14 +135,24 @@ Layout layout() {
     return {ImGui::GetFrameHeight() - 2.0F, fs * 0.55F, fs * 0.9F, fs * 26.0F};
 }
 
-std::string pill_text(const core::ActivitySummary& s) {
-    std::string text = s.text;
-    if (s.look == core::ActivitySummary::Look::Running && s.running == 1 && s.progress >= 0.0F) {
-        char pct[16];
-        std::snprintf(pct, sizeof(pct), "  %d%%", static_cast<int>(std::lround(s.progress * 100.0F)));
-        text += pct;
+/// The progress shown after the text ("  62%"), or nothing.
+std::string percent_text(const core::ActivitySummary& s) {
+    if (s.look != core::ActivitySummary::Look::Running || s.running != 1 || s.progress < 0.0F) {
+        return {};
     }
-    return text;
+    char pct[16];
+    std::snprintf(pct, sizeof(pct), "  %d%%", static_cast<int>(std::lround(s.progress * 100.0F)));
+    return pct;
+}
+
+std::string pill_text(const core::ActivitySummary& s) {
+    return s.text + percent_text(s);
+}
+
+/// Room kept for the digits the progress does not have yet: the pill does not grow as it counts.
+float percent_slack(const core::ActivitySummary& s) {
+    const std::string pct = percent_text(s);
+    return pct.empty() ? 0.0F : std::max(0.0F, ImGui::CalcTextSize("  100%").x - ImGui::CalcTextSize(pct.c_str()).x);
 }
 
 } // namespace
@@ -179,7 +187,7 @@ void draw_spinner(float radius, ImU32 color) {
     const float h = std::max(radius * 2.0F, ImGui::GetTextLineHeight());
     ImGui::Dummy(ImVec2(radius * 2.0F, h));
     spinner_at(ImGui::GetWindowDrawList(), ImVec2(p.x + radius, p.y + h * 0.5F), radius * 0.8F,
-               color != 0 ? color : palette::kAccent, std::max(1.5F, radius * 0.25F));
+               color != 0 ? color : tokens().accent, std::max(1.5F, radius * 0.25F));
 }
 
 // ---- Indicator ----------------------------------------------------------------------------------
@@ -192,7 +200,7 @@ float ActivityIndicator::width() const {
     }
     const Layout l = layout();
     const float text_w = std::min(ImGui::CalcTextSize(pill_text(s).c_str()).x, l.text_max);
-    return l.pad * 2.0F + l.icon + l.pad * 0.7F + text_w;
+    return l.pad * 2.0F + l.icon + l.pad * 0.7F + text_w + percent_slack(s);
 }
 
 void ActivityIndicator::draw_in_menu_bar(float right_x) {
@@ -204,7 +212,7 @@ void ActivityIndicator::draw_in_menu_bar(float right_x) {
     }
     const Layout l = layout();
     const std::string text = fit(pill_text(s), l.text_max);
-    const float w = l.pad * 2.0F + l.icon + l.pad * 0.7F + ImGui::CalcTextSize(text.c_str()).x;
+    const float w = l.pad * 2.0F + l.icon + l.pad * 0.7F + ImGui::CalcTextSize(text.c_str()).x + percent_slack(s);
 
     ImGui::SameLine(0.0F, ImGui::GetStyle().ItemSpacing.x * 2.0F);
     const float x = std::max(ImGui::GetCursorPosX(), right_x - w);
@@ -215,12 +223,12 @@ void ActivityIndicator::draw_in_menu_bar(float right_x) {
     const ImVec2 box_max = ImGui::GetItemRectMax();
 
     // Colours: brass while working, amber outline when the window itself waits, green / red after.
-    ImU32 tint = palette::kAccent;
+    ImU32 tint = tokens().accent;
     float alpha = 1.0F;
     if (s.look == core::ActivitySummary::Look::Done) {
-        tint = kDone;
+        tint = tokens().success;
     } else if (s.look == core::ActivitySummary::Look::Failed) {
-        tint = kFailed;
+        tint = tokens().danger;
     }
     if (s.running == 0 && !jobs.empty()) {
         float most = 0.0F;
@@ -231,20 +239,20 @@ void ActivityIndicator::draw_in_menu_bar(float right_x) {
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = l.height * 0.5F;
-    dl->AddRectFilled(box_min, box_max, with_alpha(tint, (hovered ? 0.26F : 0.16F) * alpha), r);
-    dl->AddRect(box_min, box_max, with_alpha(tint, (s.window_waits ? 0.95F : 0.45F) * alpha), r,
+    dl->AddRectFilled(box_min, box_max, scale_alpha(tint, (hovered ? 0.26F : 0.16F) * alpha), r);
+    dl->AddRect(box_min, box_max, scale_alpha(tint, (s.window_waits ? 0.95F : 0.45F) * alpha), r,
                 s.window_waits ? 1.6F : 1.0F);
     if (s.look == core::ActivitySummary::Look::Running) {
         // A thin line along the bottom: the single job's progress, or a sweep when it is unknown.
         const float inset = r * 0.9F;
         progress_line(dl, ImVec2(box_min.x + inset, box_max.y - 3.0F), ImVec2(box_max.x - inset, box_max.y - 1.5F),
-                      s.running == 1 ? s.progress : -1.0F, with_alpha(tint, 0.9F));
+                      s.running == 1 ? s.progress : -1.0F, scale_alpha(tint, 0.9F));
     }
     const ImVec2 icon_c(box_min.x + l.pad + l.icon * 0.5F, (box_min.y + box_max.y) * 0.5F);
     const Registry::State icon_state = s.look == core::ActivitySummary::Look::Running ? Registry::State::Running
                                        : s.look == core::ActivitySummary::Look::Failed ? Registry::State::Failed
                                                                                        : Registry::State::Done;
-    state_icon(dl, icon_c, l.icon * 0.42F, icon_state, with_alpha(tint, alpha));
+    state_icon(dl, icon_c, l.icon * 0.42F, icon_state, scale_alpha(tint, alpha));
     if (s.running > 1) { // a small count badge on the spinner
         char n[8];
         std::snprintf(n, sizeof(n), "%zu", std::min<std::size_t>(s.running, 99));
@@ -254,8 +262,8 @@ void ActivityIndicator::draw_in_menu_bar(float right_x) {
                     ImGui::GetColorU32(ImGuiCol_Text), n);
     }
     const ImVec2 text_pos(icon_c.x + l.icon * 0.5F + l.pad * 0.7F, (box_min.y + box_max.y - ImGui::GetTextLineHeight()) * 0.5F);
-    const ImU32 text_col = s.look == core::ActivitySummary::Look::Failed ? with_alpha(kFailed, alpha)
-                                                                         : with_alpha(ImGui::GetColorU32(ImGuiCol_Text), alpha);
+    const ImU32 text_col = s.look == core::ActivitySummary::Look::Failed ? scale_alpha(tokens().danger, alpha)
+                                                                         : scale_alpha(ImGui::GetColorU32(ImGuiCol_Text), alpha);
     dl->AddText(text_pos, text_col, text.c_str());
 
     // The list: opens on hover and stays while the mouse is over the indicator or the list.
@@ -311,7 +319,7 @@ void ActivityIndicator::draw_list(const ImVec2& anchor_min, const ImVec2& anchor
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 p = ImGui::GetCursorScreenPos();
             state_icon(dl, ImVec2(p.x + fs * 0.5F, p.y + ImGui::GetTextLineHeight() * 0.5F), fs * 0.38F, j.state,
-                       j.on_ui_thread ? palette::kAccent : ImGui::GetColorU32(ImGuiCol_Text));
+                       j.on_ui_thread ? tokens().accent : ImGui::GetColorU32(ImGuiCol_Text));
             ImGui::Indent(fs * 1.3F);
             ImGui::TextUnformatted(j.label.c_str());
             const float right = ImGui::GetContentRegionAvail().x;
@@ -331,7 +339,7 @@ void ActivityIndicator::draw_list(const ImVec2& anchor_min, const ImVec2& anchor
                 const ImVec2 b = ImGui::GetCursorScreenPos();
                 const float bar_w = right - fs * 4.6F;
                 progress_line(dl, ImVec2(b.x, b.y + fs * 0.3F), ImVec2(b.x + bar_w, b.y + fs * 0.62F), j.progress,
-                              j.on_ui_thread ? palette::kAccent : with_alpha(palette::kAccent, 0.85F));
+                              j.on_ui_thread ? tokens().accent : scale_alpha(tokens().accent, 0.85F));
                 ImGui::Dummy(ImVec2(bar_w, fs * 0.9F));
                 ImGui::SameLine();
                 if (j.progress >= 0.0F) {
@@ -341,12 +349,12 @@ void ActivityIndicator::draw_list(const ImVec2& anchor_min, const ImVec2& anchor
                     ImGui::TextDisabled("%s", duration_text(j.elapsed_s).c_str());
                 }
                 if (j.on_ui_thread) {
-                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kAccent),
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent),
                                        "The window waits for it (plugins need this thread)");
                 }
             } else {
-                const ImU32 col = j.state == Registry::State::Failed ? kFailed
-                                  : j.state == Registry::State::Done ? kDone
+                const ImU32 col = j.state == Registry::State::Failed ? tokens().danger
+                                  : j.state == Registry::State::Done ? tokens().success
                                                                      : ImGui::GetColorU32(ImGuiCol_TextDisabled);
                 const std::string outcome = j.message.empty()
                                                 ? std::string(j.state == Registry::State::Done ? "Done" : "Ended")

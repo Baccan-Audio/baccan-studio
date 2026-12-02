@@ -2,6 +2,7 @@
 #include "audio/audio_engine.hpp"
 #include "audio/device_presets.hpp"
 #include "core/command_bus.hpp"
+#include "core/paths.hpp"
 #include "core/project_session.hpp"
 #include "core/user_presets.hpp"
 
@@ -32,6 +33,13 @@ json call(ai::McpServer& mcp, const std::string& tool, const json& args) {
 }
 
 } // namespace
+
+TEST_CASE("Tests run away from the user's folders", "[core][isolation]") {
+    // tests/isolated_user_dirs.cpp: also when this binary is started by hand.
+    const std::string temp = std::filesystem::temp_directory_path().string();
+    CHECK(core::config_dir().string().starts_with(temp));
+    CHECK(core::user_presets_root().string().starts_with(temp));
+}
 
 TEST_CASE("User preset files: save, list, find, load, delete", "[m22][presets]") {
     use_private_data_dir("baccan_presets_files_test");

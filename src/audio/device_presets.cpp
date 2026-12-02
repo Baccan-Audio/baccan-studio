@@ -26,20 +26,49 @@ std::span<const std::uint8_t> save_device_state(const AudioDevice& device) {
     return {buf.data(), n};
 }
 
-core::UserPresetData capture_user_preset(const AudioDevice& device, const std::string& plugin_id,
-                                         const std::string& name) {
+namespace {
+
+std::unordered_set<std::uint32_t> controller_params(const AudioDevice& device) {
+    // Controller stand-ins are never saved nor written (see ParamInfo::midi_controller).
+    std::unordered_set<std::uint32_t> out;
+    for (std::uint32_t i = 0; i < device.param_count(); ++i) {
+        if (const ParamInfo info = device.param_info(i); info.midi_controller) {
+            out.insert(info.id);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+core::UserPresetData capture_user_preset(
+    AudioDevice& device, const std::string& plugin_id, const std::string& name,
+    std::span<const std::pair<std::uint32_t, float>> host_params) {
     core::UserPresetData p;
     p.name = name;
     p.plugin_id = plugin_id;
+    device.refresh_parameters(true);
+    if (device.has_state_stream()) {
+        if (const auto state = save_device_state(device); !state.empty()) {
+            p.state_b64 = core::base64_encode(state.data(), state.size());
+        }
+    }
+    const auto controllers = controller_params(device);
+    if (!p.state_b64.empty()) {
+        // The state holds the sound. Beside it go only the parameters set from Baccan, which a plugin
+        // that has not processed them yet does not have in its state. Writing all of them back after a
+        // state silenced a Kontakt instrument: its values were not yet the instrument's.
+        for (const auto& [id, value] : host_params) {
+            if (!controllers.contains(id)) {
+                p.params.emplace_back(id, device.get_param_normalized(id));
+            }
+        }
+        return p;
+    }
     for (std::uint32_t i = 0; i < device.param_count(); ++i) {
         const ParamInfo info = device.param_info(i);
         if (!info.midi_controller) {
             p.params.emplace_back(info.id, device.get_param_normalized(info.id));
-        }
-    }
-    if (device.has_state_stream()) {
-        if (const auto state = save_device_state(device); !state.empty()) {
-            p.state_b64 = core::base64_encode(state.data(), state.size());
         }
     }
     return p;
@@ -48,14 +77,7 @@ core::UserPresetData capture_user_preset(const AudioDevice& device, const std::s
 bool apply_user_preset(AudioDevice& device, std::uint32_t track_id, int slot_index,
                        const core::UserPresetData& preset, core::CommandBus& bus,
                        AudioEngine& engine) {
-    // Controller stand-ins are never written (see ParamInfo::midi_controller); presets saved before
-    // they were left out may still list them.
-    std::unordered_set<std::uint32_t> controllers;
-    for (std::uint32_t i = 0; i < device.param_count(); ++i) {
-        if (const ParamInfo info = device.param_info(i); info.midi_controller) {
-            controllers.insert(info.id);
-        }
-    }
+    const auto controllers = controller_params(device);
     const auto saved_params = [&]() {
         std::vector<std::pair<std::uint32_t, float>> out;
         for (const auto& [id, value] : preset.params) {
@@ -70,42 +92,40 @@ bool apply_user_preset(AudioDevice& device, std::uint32_t track_id, int slot_ind
         const auto bytes = core::base64_decode(preset.state_b64);
         applied = !bytes.empty() && device.load_state_from_buffer(bytes.data(), bytes.size());
     }
-    std::vector<std::pair<std::uint32_t, float>> batch;
     if (applied) {
-        // The parameters saved beside the state are what the host had set: a plugin that had not yet
-        // processed a change (no audio running) did not have it in its state. Older presets (format 1)
-        // may hold controller stand-ins of unknown plugins: their state alone is trusted.
-        if (preset.format_version >= 2) {
-            for (const auto& [id, value] : saved_params()) {
-                device.set_param_normalized(id, value);
-            }
-        }
-        // The plugin now holds the preset: mirror what it reports into the project.
-        for (std::uint32_t i = 0; i < device.param_count(); ++i) {
-            const ParamInfo info = device.param_info(i);
-            if (!info.midi_controller) {
-                batch.emplace_back(info.id, device.get_param_normalized(info.id));
-            }
-        }
-    } else {
-        batch = saved_params();
-        // A first-party preset saved before the device gained parameters does not list them: they go
-        // to their defaults, so that the preset sounds as it did when it was saved.
-        if (std::string_view(device.format_name()) == "builtin" && !batch.empty()) {
-            for (std::uint32_t i = 0; i < device.param_count(); ++i) {
-                const ParamInfo info = device.param_info(i);
-                if (info.sample_slot < 0 &&
-                    std::ranges::none_of(preset.params, [&](const auto& p) { return p.first == info.id; })) {
-                    batch.emplace_back(info.id, info.default_normalized);
-                }
-            }
-        }
-        for (const auto& [id, value] : batch) {
+        // Older files list every parameter, which may not be what the state holds: their state alone
+        // is trusted.
+        const auto overrides = preset.state_decides_params() ? saved_params()
+                                                             : std::vector<std::pair<std::uint32_t, float>>{};
+        for (const auto& [id, value] : overrides) {
             device.set_param_normalized(id, value);
         }
+        // The project's settings of the previous sound would be written over the new one: they are
+        // replaced by the preset's (one undo step).
+        const bool ok = bus.replace_device_params(track_id, slot_index, overrides, "Load Preset: " + preset.name);
+        for (const auto& [id, value] : overrides) {
+            engine.submit_command(EngineCommand::make_device_param(
+                track_id, static_cast<std::int8_t>(slot_index), id, value));
+        }
+        return ok || applied;
+    }
+    std::vector<std::pair<std::uint32_t, float>> batch = saved_params();
+    // A first-party preset saved before the device gained parameters does not list them: they go to
+    // their defaults, so that the preset sounds as it did when it was saved.
+    if (std::string_view(device.format_name()) == "builtin" && !batch.empty()) {
+        for (std::uint32_t i = 0; i < device.param_count(); ++i) {
+            const ParamInfo info = device.param_info(i);
+            if (info.sample_slot < 0 &&
+                std::ranges::none_of(preset.params, [&](const auto& p) { return p.first == info.id; })) {
+                batch.emplace_back(info.id, info.default_normalized);
+            }
+        }
+    }
+    for (const auto& [id, value] : batch) {
+        device.set_param_normalized(id, value);
     }
     if (batch.empty()) {
-        return applied;
+        return false;
     }
     const bool ok = bus.set_device_params_batch(track_id, slot_index, batch,
                                                 "Load Preset: " + preset.name);
@@ -113,7 +133,7 @@ bool apply_user_preset(AudioDevice& device, std::uint32_t track_id, int slot_ind
         engine.submit_command(EngineCommand::make_device_param(
             track_id, static_cast<std::int8_t>(slot_index), id, value));
     }
-    return ok || applied;
+    return ok;
 }
 
 } // namespace baccan::audio

@@ -573,6 +573,9 @@ void AudioEngine::drain_commands_rt() noexcept {
             break;
         case EngineCommandType::Stop:
             transport_.stop_and_rewind();
+            if (transport_.solo_track_rt() != 0U) { // a clip playing alone: back to its start
+                transport_.set_sample_position(transport_.playing_loop_rt(graph_.rt_tempo_map()).start);
+            }
             break;
         case EngineCommandType::StartCountIn: {
             const core::TempoMap& map = graph_.rt_tempo_map();
@@ -622,6 +625,17 @@ void AudioEngine::drain_commands_rt() noexcept {
             graph_.apply_command_rt(cmd);
             break;
         }
+    }
+}
+
+void AudioEngine::keep_inside_clip_rt() noexcept {
+    if (transport_.solo_track_rt() == 0U || !transport_.is_playing()) {
+        return;
+    }
+    const Transport::LoopSamples loop = transport_.playing_loop_rt(graph_.rt_tempo_map());
+    const std::uint64_t pos = transport_.sample_position();
+    if (loop.enabled && (pos < loop.start || pos >= loop.end)) {
+        transport_.set_sample_position(loop.start);
     }
 }
 
@@ -739,9 +753,10 @@ void AudioEngine::mix_metronome_rt(float* out_l, float* out_r, std::uint32_t nfr
     const auto sr_f = static_cast<float>(sr);
     const float decay = std::exp(-1.0F / (0.016F * sr_f));
     const std::uint64_t s0 = transport_.sample_position();
-    const bool loop_en = transport_.loop_enabled();
-    const std::uint64_t loop_start = transport_.beats_to_samples(transport_.loop_start_beats(), map);
-    const std::uint64_t loop_end = transport_.beats_to_samples(transport_.loop_end_beats(), map);
+    const Transport::LoopSamples loop = transport_.playing_loop_rt(map);
+    const bool loop_en = loop.enabled;
+    const std::uint64_t loop_start = loop.start;
+    const std::uint64_t loop_end = loop.end;
     std::size_t hint = 0;
 
     for (std::uint32_t i = 0; i < nframes; ++i) {
@@ -790,6 +805,7 @@ void AudioEngine::sync_from_project(const core::ProjectModel& project) {
                                                          std::max(1.0, transport_.sample_rate()))
                                  : std::nullopt);
     graph_.sync_from_project(project);
+    follow_clip_playback(project);
 
     // Ensure active_midi_track_id_ points to a valid Instrument track if possible.
     const std::uint32_t cur_midi = active_midi_track_id_.load(std::memory_order_acquire);
@@ -802,6 +818,83 @@ void AudioEngine::sync_from_project(const core::ProjectModel& project) {
             }
         }
     }
+}
+
+namespace {
+
+/// The MIDI clip that can play alone, or why it cannot.
+const core::ClipModel* clip_to_play(const core::ProjectModel& project, std::uint32_t track_id,
+                                    std::uint32_t clip_id, std::string& why) {
+    const core::TrackModel* track = project.find_track(track_id);
+    if (track == nullptr) {
+        why = "there is no track " + std::to_string(track_id);
+        return nullptr;
+    }
+    const core::ClipModel* clip = project.find_clip(track_id, clip_id);
+    if (clip == nullptr) {
+        why = "track " + std::to_string(track_id) + " has no clip " + std::to_string(clip_id);
+        return nullptr;
+    }
+    if (clip->kind != core::ClipKind::Midi) {
+        why = "clip " + std::to_string(clip_id) + " is not a MIDI clip";
+        return nullptr;
+    }
+    if (clip->muted) {
+        why = "clip " + std::to_string(clip_id) + " is muted: unmute it to hear it";
+        return nullptr;
+    }
+    if (!(clip->length_beats > 0.0)) {
+        why = "clip " + std::to_string(clip_id) + " has no length";
+        return nullptr;
+    }
+    return clip;
+}
+
+} // namespace
+
+bool AudioEngine::set_clip_playback(const core::ProjectModel& project, std::uint32_t track_id,
+                                    std::uint32_t clip_id, std::string* why) {
+    std::string reason;
+    const core::ClipModel* clip = clip_to_play(project, track_id, clip_id, reason);
+    if (clip == nullptr) {
+        if (why != nullptr) {
+            *why = reason;
+        }
+        return false;
+    }
+    clip_playback_ = ClipPlayback{track_id, clip_id, clip->start_beat, clip->start_beat + clip->length_beats};
+    transport_.set_clip_loop(track_id, clip_playback_->start_beat, clip_playback_->end_beat);
+    // Stopped outside the clip: the playhead shows where Play will start. (Playing, the audio thread
+    // moves it.)
+    const double at = transport_.beat_position();
+    if (!transport_.is_playing() && (at < clip_playback_->start_beat || at >= clip_playback_->end_beat)) {
+        seek_to_beat(clip_playback_->start_beat);
+    }
+    return true;
+}
+
+void AudioEngine::clear_clip_playback() noexcept {
+    clip_playback_.reset();
+    transport_.set_clip_loop(0, 0.0, 0.0);
+}
+
+void AudioEngine::follow_clip_playback(const core::ProjectModel& project) {
+    if (!clip_playback_.has_value()) {
+        return;
+    }
+    std::string why;
+    const core::ClipModel* clip = clip_to_play(project, clip_playback_->track_id, clip_playback_->clip_id, why);
+    if (clip == nullptr) { // deleted, muted or gone with an undo: the whole song again
+        clear_clip_playback();
+        return;
+    }
+    clip_playback_->start_beat = clip->start_beat;
+    clip_playback_->end_beat = clip->start_beat + clip->length_beats;
+    transport_.set_clip_loop(clip_playback_->track_id, clip_playback_->start_beat, clip_playback_->end_beat);
+}
+
+void AudioEngine::seek_to_beat(double beat) noexcept {
+    submit_command(EngineCommand::make_seek_samples(transport_.start_sample(beat)));
 }
 
 namespace {
@@ -1326,8 +1419,11 @@ void AudioEngine::process_block_inputs(float* out_l, float* out_r, std::uint32_t
 
     graph_.swap_pending_plan_rt(graveyard_);
     graph_.begin_tune_block_rt(rt_frame_clock_, tune_fade_frames_rt(), graveyard_);
+    transport_.latch_clip_loop_rt();
     drain_commands_rt();
+    keep_inside_clip_rt();
     capture_input_rt(inputs, num_inputs, nframes);
+    graph_.set_focus_track_rt(transport_.solo_track_rt());
     graph_.schedule_timeline_rt(transport_, nframes);
     graph_.mix_monitor_inputs_rt(inputs, num_inputs, nframes);
 
