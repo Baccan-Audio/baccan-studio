@@ -31,7 +31,7 @@ project). The startup `--import-flp` option resets the model instead (no history
 | Automation clips (channel / insert volume & pan) | Automation Lanes (`gain_db` / `pan`) on the target tracks, one point set per clip instance |
 | Playlist tracks | Disabled tracks' items are skipped; a generic channel name ("Pattern 3", sample file name) takes the playlist track name |
 | Channel volume / pan + mixer insert fader / pan | Strip gain (dB, 40·log10 approximation) and pan |
-| Mixer insert effects | Up to 4 inserts: reverb → `baccan.reverb`, delay → `baccan.delay`, chorus/flanger/phaser → `baccan.chorus`, EQ → `baccan.eq3`, compressor/limiter/maximus → `baccan.compressor` (a compressor with a soft tanh limiter: an FL limiter becomes an approximation, not a brickwall); master insert → master inserts |
+| Mixer insert effects | Up to 4 inserts: reverb → `baccan.reverb`, delay → `baccan.delay`, chorus/flanger/phaser → `baccan.chorus`, EQ → `baccan.eq3`, limiter (a name with "limit" and no "comp", such as Fruity Limiter) → `baccan.limiter` (settings are not converted: it starts at its defaults, -1 dBTP), compressor/maximus/clipper/transient → `baccan.compressor` (a compressor with a soft tanh limiter, an approximation); master insert → master inserts |
 | Channel colour | Track colour |
 | Playlist time markers | Timeline markers (time-signature and action markers are reported, not imported) |
 

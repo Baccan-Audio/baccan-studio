@@ -12,6 +12,7 @@
 #include "audio/device_presets.hpp"
 #include "core/app_settings.hpp"
 #include "core/param_text.hpp"
+#include "core/preset_aliases.hpp"
 #include "core/user_presets.hpp"
 
 #include "ai/ai_dsp_worker_pool.hpp"
@@ -817,6 +818,12 @@ std::optional<float> value_from_text(const audio::AudioDevice& device, std::uint
     };
     core::ParamTextReport report;
     if (float value = 0.0F; core::parse_param_text(format, text, value, &report)) {
+        // The generic parser checked the unit and the range; a device that reads its own text (the
+        // Baccan Limiter, a plugin's own text_to_value) then gives the exact value, as the app's
+        // own "type a value" box does ("5 ms" is 5.0 ms, not the nearest step of the display).
+        if (float exact = 0.0F; device.parse_param_text(param_id, text.c_str(), exact) && std::isfinite(exact)) {
+            value = std::clamp(exact, 0.0F, 1.0F);
+        }
         if (report.clamped) {
             clamped.push_back({{"argument", "value_text"},
                                {"param_id", param_id},
@@ -4492,7 +4499,8 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                     resolved_preset = idx;
                 }
             } else if (args.contains("preset_name") && args["preset_name"].is_string()) {
-                const std::string query = args["preset_name"].get<std::string>();
+                // A renamed factory preset is still found by its old name.
+                const std::string query = core::current_preset_name(proto->id(), args["preset_name"].get<std::string>());
                 for (std::uint32_t i = 0; i < proto->preset_count(); ++i) {
                     const char* pname = proto->preset_name(i);
                     if (equals_case_insensitive(pname, query) ||

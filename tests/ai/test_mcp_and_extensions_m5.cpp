@@ -163,6 +163,7 @@ TEST_CASE("McpServer exposes full First-Party Plugin Catalog and controls Baccan
     bool found_chorus = false;
     bool found_eq3    = false;
     bool found_comp   = false;
+    bool found_limiter = false;
     for (const auto& plug : catalog["plugins"]) {
         const std::string pid = plug["plugin_id"].get<std::string>();
         if (pid == "baccan.synth") {
@@ -182,12 +183,18 @@ TEST_CASE("McpServer exposes full First-Party Plugin Catalog and controls Baccan
             found_comp = true;
             CHECK(plug["parameter_count"].get<std::size_t>() == 7U);
             CHECK(plug["preset_count"].get<std::size_t>() == 4U);
+        } else if (pid == "baccan.limiter") {
+            found_limiter = true;
+            CHECK(plug["is_first_party"].get<bool>());
+            CHECK(plug["parameter_count"].get<std::size_t>() == 6U);
+            CHECK(plug["preset_count"].get<std::size_t>() == 5U);
         }
     }
     CHECK(found_synth);
     CHECK(found_chorus);
     CHECK(found_eq3);
     CHECK(found_comp);
+    CHECK(found_limiter);
 
     // 2. Load preset "Wide SuperSaw Lead" onto Track 1's synth via MCP tool plugin_load_preset
     const auto preset_resp = nlohmann::json::parse(mcp.handle_jsonrpc_message(

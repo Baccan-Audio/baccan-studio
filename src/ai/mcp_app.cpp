@@ -2,6 +2,7 @@
 
 #include "ai/mcp_refusals.hpp"
 #include "baccan_fx/fx_suite_dsp.hpp"
+#include "baccan_fx/limiter.hpp"
 #include "baccan_fx/meter.hpp"
 #include "core/audio_edit.hpp"
 #include "core/clip_channels.hpp"
@@ -371,6 +372,48 @@ AppReply read_compressor(const fx::BaccanCompressor& comp, std::uint64_t id, boo
     return {std::move(out), false};
 }
 
+/// The live readings of a Baccan Limiter, as its editor shows them.
+AppReply read_limiter(const fx::BaccanLimiter& lim, std::uint64_t id, bool clear) {
+    lim.update_analysis();
+    const fx::LimiterAnalyzer::Readings& r = lim.analyzer().readings();
+    const std::uint32_t latency = lim.latency_samples();
+    const double rate = lim.sample_rate();
+    json out{{"ok", true},
+             {"instance_id", id},
+             {"kind", "limiter"},
+             {"bypassed", r.bypassed},
+             {"ceiling_dbtp", rounded_db(fx::BaccanLimiter::ceiling_db_for(
+                                  lim.get_param_normalized(fx::BaccanLimiter::Ceiling)))},
+             {"input_true_peak_db", {{"now", rounded_db(r.input.db)}, {"hold", rounded_db(r.input.hold_db)},
+                                     {"max", rounded_db(r.max_input_true_peak_db)}}},
+             {"output_true_peak_db", {{"now", rounded_db(r.output.db)}, {"hold", rounded_db(r.output.hold_db)},
+                                      {"max", rounded_db(r.max_output_true_peak_db)}}},
+             {"output_max_peak_db", rounded_db(r.max_output_peak_db)},
+             {"gain_reduction_db", {{"now", rounded_db(r.reduction.db)},
+                                    {"hold", rounded_db(r.reduction.hold_db)},
+                                    {"max", rounded_db(r.max_reduction_db)}}},
+             {"over", r.over_lamp > 0.0F},
+             {"overs", r.overs},
+             {"safety_clips", r.safety_clips},
+             {"auto_release", r.auto_release},
+             {"lookahead_ms", std::round(static_cast<double>(fx::BaccanLimiter::lookahead_ms_for(
+                                  lim.get_param_normalized(fx::BaccanLimiter::Lookahead))) * 100.0) / 100.0},
+             {"latency_samples", latency},
+             {"latency_ms", rate > 0.0 ? std::round(static_cast<double>(latency) / rate * 100000.0) / 100.0 : 0.0},
+             {"output_momentary_lufs", finite_or_null(r.momentary_lufs)},
+             {"output_short_term_lufs", finite_or_null(r.short_term_lufs)},
+             {"output_integrated_lufs", finite_or_null(r.integrated_lufs)},
+             {"loudness_note", "the output loudness is measured while the editor is shown and for a few seconds after each analyzer_read; after a pause its windows start again (momentary needs 0.4 s, short-term 3 s)"},
+             {"slices_seen", r.slices},
+             {"since", "maxima, overs and safety clips: since the last reset (reset: true); integrated loudness: since measuring last (re)started"},
+             {"guarantee", "the output's sample peak never exceeds the ceiling; its true peak (4x oversampled, ITU-R BS.1770) stays within 0.1 dB of it. over: an output true peak above that in the last 3 s; overs counts them since the reset"}};
+    if (clear) {
+        lim.request_reset();
+        out["reset"] = true;
+    }
+    return {std::move(out), false};
+}
+
 AppReply read_analyzer(const json& args, AppContext& ctx) {
     const auto id = whole(args, "instance_id");
     if (!id || !ctx.device) {
@@ -386,12 +429,15 @@ AppReply read_analyzer(const json& args, AppContext& ctx) {
     if (device != nullptr && std::string_view(device->id()) == "baccan.compressor") {
         return read_compressor(*static_cast<const fx::BaccanCompressor*>(device), *id, clear);
     }
+    if (device != nullptr && std::string_view(device->id()) == "baccan.limiter") {
+        return read_limiter(*static_cast<const fx::BaccanLimiter*>(device), *id, clear);
+    }
     const auto* meter = device != nullptr && std::string_view(device->id()) == "baccan.meter"
                             ? static_cast<const fx::BaccanMeter*>(device)
                             : nullptr;
     if (meter == nullptr) {
-        return fail("only a running Baccan Meter or Baccan Bus Compressor has readings to report; audio_analyze "
-                    "measures loudness, peaks, spectrum and stereo correlation of any track");
+        return fail("only a running Baccan Meter, Baccan Bus Compressor or Baccan Limiter has readings to report; "
+                    "audio_analyze measures loudness, peaks, spectrum and stereo correlation of any track");
     }
     if (clear) {
         return fail("a Meter is reset by flipping its Reset parameter (plugin_set_param), not here");
@@ -470,14 +516,17 @@ void append_app_tools(json& tools) {
          "scan (action status, the default). Needs the application window.",
          {{"action", {{"type", "string"}, {"enum", json::array({"start", "status"})}}}}, json::array());
     tool("analyzer_read",
-         "The live readings of a running Baccan Meter or Baccan Bus Compressor (instance_id). Meter: peak, hold, "
-         "RMS, highest sample and true peak and overs per channel since the last reset. Compressor: input and "
-         "output levels, the compressor's and the soft limiter's gain reduction (now, held, deepest since the "
-         "reset), whether the detector follows a sidechain key, and the output's peak, true peak and loudness; "
-         "reset: true clears its maxima after reading them (nothing in the project changes). They follow the audio "
-         "as it plays; audio_analyze measures offline.",
+         "The live readings of a running Baccan Meter, Baccan Bus Compressor or Baccan Limiter (instance_id). "
+         "Meter: peak, hold, RMS, highest sample and true peak and overs per channel since the last reset. "
+         "Compressor: input and output levels, the compressor's and the soft limiter's gain reduction (now, held, "
+         "deepest since the reset), whether the detector follows a sidechain key, and the output's peak, true peak "
+         "and loudness. Limiter: the ceiling, input and output true peaks, gain reduction (now, held, deepest), "
+         "whether the output passed the ceiling (over, overs, safety_clips), the look-ahead and the latency it adds, "
+         "and the output's loudness. reset: true clears the maxima after reading them (nothing in the project "
+         "changes). They follow the audio as it plays; audio_analyze measures offline.",
          {{"instance_id", integer},
-          {"reset", {{"type", "boolean"}, {"description", "Compressor only: clear the maxima after this reading"}}}},
+          {"reset", {{"type", "boolean"},
+                     {"description", "Compressor and Limiter: clear the maxima after this reading"}}}},
          json::array({"instance_id"}));
 }
 

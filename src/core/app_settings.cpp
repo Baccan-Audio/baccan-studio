@@ -1,5 +1,6 @@
 #include "core/atomic_file.hpp"
 #include "core/app_settings.hpp"
+#include "core/preset_aliases.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -165,6 +166,16 @@ void sanitize(AppSettings& s) {
     s.autosave_interval_s = std::clamp(s.autosave_interval_s, 15U, 3600U);
     s.randomize_amount = std::isfinite(s.randomize_amount) ? std::clamp(s.randomize_amount, 0.05F, 1.0F) : 0.35F;
     std::erase_if(s.favorite_presets, [](const std::string& f) { return f.find('/') == std::string::npos; });
+    for (std::string& f : s.favorite_presets) {
+        f = current_favorite_key(f); // a renamed factory preset keeps its star
+    }
+    std::vector<std::string> favorites; // without a name twice (an old key and its renamed one), in order
+    for (std::string& f : s.favorite_presets) {
+        if (std::ranges::find(favorites, f) == favorites.end()) {
+            favorites.push_back(std::move(f));
+        }
+    }
+    s.favorite_presets = std::move(favorites);
     if (s.recent_projects.size() > AppSettings::kMaxRecentProjects) {
         s.recent_projects.resize(AppSettings::kMaxRecentProjects);
     }

@@ -309,7 +309,7 @@ TEST_CASE("FLP import converts channels, patterns, playlist, mixer and audio cli
     CHECK(loop.clips[0].source_offset_beats == Catch::Approx(0.5 * 128.0 / 60.0));
 
     REQUIRE(proj->master.inserts[0].has_value());
-    CHECK(proj->master.inserts[0]->plugin_id == "baccan.compressor");
+    CHECK(proj->master.inserts[0]->plugin_id == "baccan.limiter"); // "Fruity Limiter"
 
     REQUIRE(proj->markers.size() == 1U); // M14: playlist markers
     CHECK(proj->markers[0].name == "Chorus");

@@ -247,7 +247,7 @@ public:
 
 /// Non-RT factory for first-party Baccan devices (`"builtin.basic_synth"`, `"baccan.synth"`,
 /// `"baccan.drums"`, `"baccan.sampler"`, `"builtin.delay"`, `"baccan.delay"`, `"builtin.reverb"`, `"baccan.reverb"`, `"baccan.chorus"`,
-/// `"baccan.eq3"`, `"baccan.voice"`, `"baccan.compressor"`, `"baccan.spectrum"`, `"baccan.scope"`,
+/// `"baccan.eq3"`, `"baccan.voice"`, `"baccan.compressor"`, `"baccan.limiter"`, `"baccan.spectrum"`, `"baccan.scope"`,
 /// `"baccan.vectorscope"`, `"baccan.meter"`). When `is_on_aux` is true, effects default to 100 % wet.
 std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id,
                                                    bool is_on_aux = false);

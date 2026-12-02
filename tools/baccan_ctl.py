@@ -1579,12 +1579,12 @@ def main() -> int:
 
     p_read = sub.add_parser(
         "readings",
-        help="Live readings of a Baccan Meter or Bus Compressor (levels, gain reduction, loudness)",
+        help="Live readings of a Baccan Meter, Bus Compressor or Limiter (levels, gain reduction, loudness)",
     )
     p_read.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")
     p_read.add_argument("--track", type=int, default=1, help="Target track_id (if --instance not set)")
     p_read.add_argument("--slot", type=int, default=0, help="FX insert 0..3")
-    p_read.add_argument("--reset", action="store_true", help="Compressor: clear its maxima after reading")
+    p_read.add_argument("--reset", action="store_true", help="Compressor and Limiter: clear the maxima after reading")
 
     def slot_target(parser: argparse.ArgumentParser, default_slot: int = 0) -> None:
         parser.add_argument("--instance", type=int, default=0, help="Target plugin instance_id")

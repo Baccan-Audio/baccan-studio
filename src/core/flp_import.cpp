@@ -193,6 +193,9 @@ std::string map_effect(const flp::InsertSlot& slot) {
     if (has_any(t, {"eq", "equo", "equaliz", "filter"})) {
         return "baccan.eq3";
     }
+    if (has_any(t, {"limit"}) && !has_any(t, {"comp"})) {
+        return "baccan.limiter"; // Fruity Limiter, L1, Pro-L: a ceiling, look-ahead
+    }
     if (has_any(t, {"comp", "limiter", "maximus", "emphasizer", "clipper", "glue",
                     "multiband", "transient", "ott"})) {
         return "baccan.compressor";

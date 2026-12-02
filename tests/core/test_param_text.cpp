@@ -123,7 +123,7 @@ TEST_CASE("Every built-in parameter round-trips: format -> type -> same display"
     auto& scanner = baccan::plugins::PluginScanner::global();
     for (const char* id : {"builtin.basic_synth", "builtin.reverb", "builtin.delay", "baccan.synth",
                            "baccan.reverb", "baccan.chorus", "baccan.delay", "baccan.eq3",
-                           "baccan.compressor", "baccan.drums", "baccan.voice"}) {
+                           "baccan.compressor", "baccan.limiter", "baccan.drums", "baccan.voice"}) {
         auto dev = scanner.create_device(id, false);
         if (dev == nullptr) {
             WARN("device not available: " << id);

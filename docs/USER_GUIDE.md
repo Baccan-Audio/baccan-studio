@@ -155,7 +155,7 @@ Quitting while a project is being written waits for it to finish. Details: [ACTI
 
 The Inspector shows the track's instrument and four effect slots (click one to edit it, or **Add
 effect** for the first free slot), then the chosen device; the built-in effects include EQ,
-compressor, reverb, delay and chorus.
+compressor, limiter, reverb, delay and chorus.
 
 **To hear what an effect does, switch it off and on:** every effect has a power button (⏻) on its row
 in the Inspector's *Effects* list and at the left of its line in the Mixer strip, whatever the
@@ -181,7 +181,7 @@ own window:
 - **⋯**: *Save preset…*, *Delete this preset*, *Copy A to B*, the randomise amount, and *Open in its
   own window* for editors with a display.
 
-The compressor, equalizer, Voice and analyzers draw their own display right in the Inspector. The
+The compressor, limiter, equalizer, Voice and analyzers draw their own display right in the Inspector. The
 other devices show one card per group of controls, with a picture of what the group does: the
 oscillator's waveform, the filter's curve, the envelope, the reverb's tail, the delay's echoes, the
 chorus's sweep. User presets work for every plugin, third-party ones included (the plugin state is
@@ -195,7 +195,62 @@ highlighted at the right). Bypassed, it says so and shows no activity. The rest:
 with a dot for the level now (drag the knee for the threshold, the ring above it for the ratio), and
 the meters show input, both reductions and output with held peaks and the deepest reduction since
 *Reset max*. Under them: the output's peak, true peak and loudness. The soft limiter is a gentle
-saturation, not a brickwall limiter: it has no ceiling, so keep a true-peak check on the Master.
+saturation, not a brickwall limiter: it has no ceiling, so keep a true-peak check on the Master. The
+compressor's preset *Soft Safety Limiter* (called *Brickwall Safety Limiter* before; the old name
+still loads it from scripts and keeps its star) is this soft limiter after a fast, high-ratio
+compressor: it rounds peaks off but sets no ceiling. For a level that is never passed, use the
+**Baccan Limiter** below.
+
+**The Baccan Limiter** is a true-peak brickwall limiter: whatever goes in, the output never passes
+the *Ceiling*. Put it last, usually on the Master (or on a bus or a voice you want to keep under a
+level). It looks a few milliseconds ahead, so the gain is already down when a peak arrives and the
+peak is not clipped; that delay is the limiter's latency, and the mixer delays the other tracks by
+the same amount so everything stays in time (Mixer → Master shows the total).
+
+- **Input Gain** (0 to +24 dB): pushes the signal into the limiter. More gain, more reduction, a
+  louder result at the same ceiling. Start at 0 and raise it while watching the reduction: a few dB
+  on peaks is transparent, a steady 6 dB or more starts to flatten the music.
+- **Ceiling** (-12 to 0 dBTP): the highest level that leaves the limiter, as a *true peak* (the
+  peak between the samples too), measured as the ITU-R BS.1770 4x true-peak meter measures it. A
+  finer reconstruction can read a little higher on dense or very bright material, so keep -1 dBTP
+  before an MP3 / AAC encoder. -1 dBTP is the usual choice for streaming; -0.3 for a loud master that will not be encoded again; lower on a
+  bus or a voice. It is also the output level: Randomise never moves it (nor the Input Gain or the
+  Look-ahead).
+- **Release** (1 ms to 1 s) and **Auto release**: how fast the gain comes back after a peak, after a
+  short hold (half the release, at most 10 ms) so it does not bounce between close peaks. With
+  *Auto* on (the default) single peaks come back quickly (in about a sixth of the release time) and
+  long loud passages at the release time, so neither pumps. Turn *Auto* off for a fixed release: short
+  (10 to 50 ms) for drums, longer (100 to 300 ms) for a whole mix.
+- **Look-ahead** (1 to 5 ms): how long before a peak the gain starts to come down. Longer is
+  smoother and more transparent on dense material; shorter keeps more of a drum's attack and adds
+  less latency. The editor shows the latency it adds in milliseconds and samples. Change it before
+  playing: a change while playing makes a small jump.
+- **Stereo Link** (0 to 100 %): at 100 % both channels get the same reduction and the stereo image
+  stays where it is; lower lets a loud side be limited more than the quiet one.
+
+The editor shows what the limiter is doing and how:
+
+- **History**: the last five seconds. The top lane is the gain reduction (red, from the top); the
+  bottom lane is the level: grey area the input after the Input Gain, amber line the output, blue
+  line the ceiling, with its value at the right. The output line never crosses the blue line. Drag
+  the blue line up or down to set the ceiling.
+- **Close-up**: the last peak the limiter caught, sample by sample, over 10 to 25 ms: the input wave
+  (grey), the output wave (amber), the ceiling on both sides (blue) and, shaded red, the part of the
+  wave the limiter removed. Above it the gain: it comes down during the look-ahead (the short blue
+  bar before the peak), so it is fully down when the peak arrives, then holds and recovers. While the
+  song plays it follows the newest peaks; stopped, it keeps the last one.
+- **Meters**: input true peak, gain reduction (with its deepest value since *Reset max* as a red
+  tick) and output true peak with the ceiling marked; under them the deepest reduction and the
+  **over lamp**, which stays dark: it lights only if the output's true peak (4x, BS.1770) passed the
+  ceiling by more than 0.1 dB, which the limiter is built never to do.
+- **Readings**: reduction now and deepest, the latency in ms and samples, the output's highest true
+  peak and its loudness (momentary and short-term, EBU R128).
+
+Its presets: *Transparent Master* (+2 dB, -1 dBTP, 5 ms look-ahead, slow auto release),
+*Streaming (-1 dBTP)* (no extra gain, catches peaks only), *Loud Master* (+6 dB, -0.3 dBTP),
+*Drum Catch* (+3 dB, fast manual release, 1 ms look-ahead), *Vocal Safety* (-3 dBTP ceiling to keep
+a voice under a level). The same readings are available over MCP (`analyzer_read`) and from the
+command line (`baccan_ctl.py readings --track N --slot S`).
 
 ### Drum pads: your own samples
 
@@ -595,7 +650,7 @@ From the terminal: `baccan_ctl.py audio list` (the numbers T and C), `baccan_ctl
 - **Envelopes:** drag the nodes of the amplitude and filter envelopes (attack, decay / sustain, release); gain, pan, velocity, transpose, voices, glide and mono / legato are underneath.
 - **Filter:** choose a type and drag the point on the curve (cutoff across, resonance up); add **Drive**, envelope amount, key tracking, velocity and LFO.
 - **Mod:** two LFOs (shape, rate, fade-in) and a matrix of four slots: pick what moves (velocity, key, envelopes, LFOs, mod wheel, pressure, random) and what it moves (pitch, cutoff, resonance, level, pan, sample start, LFO rates, drive) and how much. *Random* to *Sample Start* scatters a long recording into grains.
-- **Effects:** add Equalizer, Compressor, Reverb, Delay, Chorus or Voice; these are the track's insert effects.
+- **Effects:** add Equalizer, Compressor, Limiter, Reverb, Delay, Chorus or Voice; these are the track's insert effects.
 
 All of it acts on every zone, is in the Inspector too and can be automated.
 

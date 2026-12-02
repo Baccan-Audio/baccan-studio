@@ -558,6 +558,7 @@ void PluginScanner::populate_builtins_locked() {
     add_builtin("baccan.eq3", "Baccan Equalizer", false, true);
     add_builtin("baccan.voice", "Baccan Voice", false, true);
     add_builtin("baccan.compressor", "Baccan Bus Compressor", false, true);
+    add_builtin("baccan.limiter", "Baccan Limiter", false, true);
     add_builtin("baccan.spectrum", "Baccan Spectrum", false, true);
     add_builtin("baccan.scope", "Baccan Scope", false, true);
     add_builtin("baccan.vectorscope", "Baccan Vectorscope", false, true);

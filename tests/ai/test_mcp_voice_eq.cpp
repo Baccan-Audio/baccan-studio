@@ -327,7 +327,7 @@ TEST_CASE("baccan-fx.clap hosts Baccan Voice with its latency, and the equalizer
     const auto has = [&](const char* id) {
         return std::ranges::any_of(found, [id](const plugins::PluginDescriptor& d) { return d.id == id; });
     };
-    CHECK(found.size() == 6U);
+    CHECK(found.size() == 7U); // reverb, delay, chorus, equalizer, compressor, voice, limiter
     REQUIRE(has("baccan.voice.clap"));
     REQUIRE(has("baccan.eq3.clap"));
     (void)scanner.scan_directories({std::filesystem::path(BACCAN_TEST_FX_CLAP).parent_path()},
@@ -341,5 +341,13 @@ TEST_CASE("baccan-fx.clap hosts Baccan Voice with its latency, and the equalizer
     auto eq = scanner.create_device("baccan.eq3.clap", false);
     REQUIRE(eq != nullptr);
     CHECK(eq->param_count() == Eq::ParamCount);
+    // the limiter's look-ahead is its latency in the CLAP build too (1.5 ms by default)
+    REQUIRE(has("baccan.limiter.clap"));
+    auto limiter = scanner.create_device("baccan.limiter.clap", false);
+    REQUIRE(limiter != nullptr);
+    limiter->activate(48000.0, 256);
+    limiter->refresh_latency();
+    CHECK(limiter->param_count() == 6U);
+    CHECK(limiter->latency_samples() == 72U);
 }
 #endif

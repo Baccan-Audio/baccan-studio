@@ -632,7 +632,7 @@ Maintainer request (2026-11-25): reduce the noise of S, P and similar sounds in 
 - [x] **Baccan Equalizer:** response curve, draggable nodes, live spectrum; six parametric bands appended, old settings bit exact
 - [x] Tests with measured results (DSP, real-time safety, MCP, offline export, CLAP, editors driven headless)
 - [ ] Judged by ear on real voices; editors used with a real mouse
-- [ ] Push the `baccan-fx` commit (branch `voice-eq`, local only) before the superproject pointer is pushed
+- [x] The `baccan-fx` commit was pushed before the superproject pointer (2026-12-02)
 
 ---
 
@@ -675,7 +675,7 @@ engine (M31), then the first packs and the authoring tools (M32). Design: [docs/
   start, LFO rates, drive), the track's effects reachable from the instrument
 - [x] **Interface:** waveform-centred window with drawn envelopes, filter curve and LFO shapes, a wide and a narrow layout
 - [x] **MCP / CLI:** `sampler_*` tools, `baccan://sampler/zones`, `tools/baccan_ctl.py sampler`
-- [ ] Push the `baccan-synth` commit (branch `sampler`, local only) before the superproject pointer is pushed
+- [x] The `baccan-synth` commit was pushed before the superproject pointer (2026-12-02)
 
 Left out of M30 on purpose (candidates): tempo-synced LFOs and delay times, real-time time stretching / granular
 playback, per-zone envelopes and filters, ping-pong loops, a third (modulation) envelope, more matrix slots,
@@ -763,7 +763,7 @@ Study: [docs/UI_STUDY.md](docs/UI_STUDY.md) (stay on Dear ImGui, redesign in sta
 - [x] **Bypass from the lists:** a power button on every effect's line in the Mixer and row in the Inspector (branch `ui-bypass`)
 - [ ] Bypass follow-ups: VST3 and sandboxed effects are not reset when turned back on (an old tail can play); bypassing a plugin that adds latency changes the delay compensation while playing (decide whether to keep it fixed)
 - [ ] Stage 3 leftovers: the Sampler and Player panels' toolbars, a drawn keyboard in the synth editor
-- [ ] Push the `baccan-fx` commits (local `main`) before the superproject pointer is pushed
+- [x] The `baccan-fx` commits were pushed before the superproject pointer (2026-12-02)
 - [ ] Tried by hand: real mouse, real display, both themes, 125 / 150 % scale
 
 ## Window and layouts (unreleased)
@@ -794,6 +794,32 @@ automatically. Details: [docs/UI_WINDOWING.md](docs/UI_WINDOWING.md#the-main-win
 - `ctest` passes, including `tests/core/test_window_state.cpp`, `tests/core/test_layout_store.cpp`,
   `tests/ui/test_layouts_ui.cpp`, the layouts case of `tests/ai/test_mcp_audit.cpp` and
   `tools/test_mcp_song.py`.
+
+---
+
+## Limiter (unreleased)
+
+A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling): `baccan.limiter` in
+`plugins/baccan-fx`, with a designed editor that shows what it does and how.
+
+- [x] **DSP:** look-ahead true-peak brickwall: Input Gain, Ceiling (dBTP), Release with Auto (program-dependent) and a hold, Look-ahead 1-5 ms reported as latency, Stereo Link; 4x true-peak detection with its delay compensated inside the look-ahead, sliding minimum (O(1)), release envelope, moving average, safety stage; fixed buffers for 5 ms at up to 384 kHz
+- [x] **Host:** factory, catalog, Browser, Inspector (sized from the width), editor window, CLAP bundle (`baccan.limiter.clap`, restart request when the latency changes), Randomise leaves the Ceiling, Input Gain and Look-ahead alone
+- [x] **Editor:** history with a draggable ceiling, close-up of the last peak (input, output, ceiling, the removed part, the gain during the look-ahead; held when stopped), meters with the ceiling and an over lamp, latency and loudness readings; Graphite and Daylight, Inspector to full window
+- [x] **MCP and CLI:** parameters, presets, `analyzer_read` / `readings` (with `bypassed`, `over`, `overs`, `safety_clips`, the latency)
+- [ ] Judged by ear on real material (a dense master, a drum bus, a voice): transparency at 1-3 dB of reduction, distortion on bass at fast releases, pumping with Auto off
+- [ ] A crossfade when the look-ahead changes while playing (today the audio jumps once; the safety stage keeps the ceiling)
+- [ ] The live graph re-reads device latencies only in `app_shell`'s frame loop (exports and track renders poll their own graph): check that a look-ahead changed in a `--headless` MCP session reaches the live delay compensation
+- [ ] The CLAP build inside Baccan: `ClapHost::host_request_restart` does nothing, so a look-ahead change there does not reach the delay compensation until the plugin is activated again
+- [ ] MCP `value_text` goes through `core::parse_param_text`, which takes a value that *shows* the same: "5 ms" sets 4.95 ms (238 samples); the device's exact `parse_param_text` is used only by the UI
+
+### Acceptance — Limiter
+
+- [x] The output's sample peak never exceeds the ceiling and its true peak (4x, ITU-R BS.1770) stays within 0.1 dB, on full-scale square waves, sine bursts (50 Hz to 15 kHz), fs/4 at 45 degrees and +12 dB noise, mono and stereo, 44.1 to 192 kHz, several block sizes; the safety stage never acts on them
+- [x] An impulse comes out exactly `latency_samples()` later; the look-ahead changes it; the block size changes no sample; below the ceiling the output is the delayed input bit for bit
+- [x] Release, hold and Auto as documented; no pumping on steady 50 Hz, 100 Hz and 1 kHz tones; no allocation in `process()`
+- [x] Save / load, presets, self-description, catalog, MCP (`tests/ai/test_mcp_audit.cpp`) and CLI (`tools/test_mcp_song.py`), editor UI tests; all of `ctest` passes
+- [x] Screenshots with signal playing at 1920x1080, 1280x800 and 1024x700, 100 / 125 / 150 %, both themes, Inspector and own window; nothing cut off
+- [x] Frame cost with the compressor's editor open, before and after (the compressor's telemetry is untouched)
 
 ---
 

@@ -30,8 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import baccan_ctl as ctl  # noqa: E402
 
 PLUGINS = ["baccan.synth", "baccan.drums", "baccan.sampler", "baccan.player", "baccan.delay", "baccan.reverb",
-           "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.spectrum", "baccan.scope",
-           "baccan.vectorscope", "baccan.meter"]
+           "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
+           "baccan.scope", "baccan.vectorscope", "baccan.meter"]
 RATE = 48000
 
 
@@ -144,6 +144,7 @@ def compose(studio: Studio, folder: Path) -> Path:
     effect(tracks["Lead"], "baccan.chorus", 1)
     effect(tracks["Lead"], "baccan.compressor", 2)
     effect(tracks["Chops"], "baccan.voice", 0)
+    effect(tracks["Drums"], "baccan.limiter", 0)
     effect(tracks["Room"], "baccan.reverb", 0)
     effect(tracks["Echo"], "baccan.delay", 0)
     for slot, analyzer in enumerate(["baccan.spectrum", "baccan.scope", "baccan.vectorscope", "baccan.meter"]):
@@ -371,6 +372,8 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
          "args": {"track_id": "$r.track_id", "audio_path": str(folder / "cli.wav"), "start_beat": 0}},
         {"tool": "plugin_load", "args": {"track_id": "$t.track_id", "slot_role": "insert_fx", "slot_index": 0,
                                          "plugin_id": "baccan.compressor"}},
+        {"tool": "plugin_load", "args": {"track_id": "$t.track_id", "slot_role": "insert_fx", "slot_index": 1,
+                                         "plugin_id": "baccan.limiter"}},
         {"tool": "project_save", "args": {"path": str(folder / "cli.baccan")}},
     ]
     script = folder / "steps.jsonl"
@@ -411,6 +414,10 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("readings", "--track", track, "--slot", "0")
     command("readings", "--track", track, "--slot", "0", "--reset")
     command("readings", "--track", track, "--slot", "3", fails=True)
+    command("readings", "--track", track, "--slot", "1")
+    command("readings", "--track", track, "--slot", "1", "--reset")
+    command("set-param", "--track", track, "--slot", "1", "ceiling", "-2 dBTP")
+    command("preset-step", "--track", track, "--slot", "1", "next")
     command("bypass", "--track", track, "--slot", "0", "on")
     command("bypass", "--track", track, "--slot", "-1", "on", fails=True)
     command("compare", "--track", track, "--slot", "0", "switch")

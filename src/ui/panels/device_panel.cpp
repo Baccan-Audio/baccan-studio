@@ -642,7 +642,7 @@ void DevicePanel::draw_embedded_editor(audio::ChannelStrip& strip, audio::AudioD
     const float w = ImGui::GetContentRegionAvail().x;
     const std::string_view id = device.id();
     ImGui::PushID("embedded_editor");
-    if (id == "baccan.compressor") {
+    if (id == "baccan.compressor" || id == "baccan.limiter") {
         // sizes itself from the width (cards stack in a narrow Inspector, which scrolls)
         (void)fx::draw_analyzer_editor(device, ImVec2(w, 0.0F), setter, batch);
     } else {

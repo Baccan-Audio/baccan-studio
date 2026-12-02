@@ -642,6 +642,77 @@ TEST_CASE("MCP: the editor frame's bypass, A/B, randomise, presets and favourite
     CHECK(s.ok("plugin_randomize", slot).at("amount") == 0.2F);
 }
 
+TEST_CASE("MCP: a renamed factory preset is still found by its old name", "[mcp][audit][presets]") {
+    Studio s;
+    const json loaded = s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "insert_fx"}, {"slot_index", 0},
+                                             {"plugin_id", "baccan.compressor"}});
+    const std::uint32_t id = loaded.at("instance_id");
+    CHECK(s.ok("plugin_load_preset", {{"instance_id", id}, {"preset_name", "Brickwall Safety Limiter"}})
+              .at("preset_name") == "Soft Safety Limiter");
+    CHECK(s.ok("plugin_load_preset", {{"instance_id", id}, {"preset_name", "Soft Safety Limiter"}})
+              .at("preset_name") == "Soft Safety Limiter");
+}
+
+TEST_CASE("MCP: the limiter is described, set by name, read, compensated and randomised safely", "[mcp][audit][limiter]") {
+    Studio s;
+    const json loaded = s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "insert_fx"}, {"slot_index", 0},
+                                             {"plugin_id", "baccan.limiter"}});
+    const std::uint32_t id = loaded.at("instance_id");
+    // self-described: every parameter with a name, slug, group, unit, default and formatted value
+    const json params = s.resource("baccan://plugins/" + std::to_string(id) + "/parameters").at("parameters");
+    REQUIRE(params.size() == 6);
+    std::vector<std::string> slugs;
+    for (const json& p : params) {
+        CHECK_FALSE(p.at("name").get<std::string>().empty());
+        CHECK_FALSE(p.at("group").get<std::string>().empty());
+        CHECK(p.contains("unit"));
+        CHECK(p.contains("default_normalized"));
+        slugs.push_back(p.at("slug"));
+    }
+    CHECK(std::ranges::find(slugs, "ceiling") != slugs.end());
+    CHECK(std::ranges::find(slugs, "input_gain") != slugs.end());
+    // by name, with the value as it shows it; a switch by its label
+    CHECK(s.ok("plugin_set_param", {{"instance_id", id}, {"param_name", "ceiling"}, {"value_text", "-3 dBTP"}})
+              .at("display") == "-3.0 dBTP");
+    CHECK(s.ok("plugin_set_param", {{"instance_id", id}, {"param_name", "auto_release"}, {"value_text", "Off"}})
+              .at("display") == "Off");
+    s.ok("plugin_set_params_batch", {{"instance_id", id}, {"params", {{"input_gain", "+6 dB"}, {"release", "50 ms"}}}});
+    // typed values are exact: the generic reader would land on the nearest step of the display
+    CHECK(s.ok("plugin_set_param", {{"instance_id", id}, {"param_name", "look_ahead"}, {"value_text", "5 ms"}})
+              .at("display") == "5.0 ms");
+    CHECK(s.ok("plugin_set_param", {{"instance_id", id}, {"param_name", "look_ahead"}, {"value_text", "2.3 ms"}})
+              .at("display") == "2.3 ms");
+    const json preset = s.ok("plugin_load_preset", {{"instance_id", id}, {"preset_name", "Streaming (-1 dBTP)"}});
+    CHECK(preset.at("preset_name") == "Streaming (-1 dBTP)");
+    s.ok("command_undo", json::object()); // the preset is one undo step
+    // Randomise moves the release and the stereo link only (not the ceiling, the input gain, the
+    // look-ahead or the Auto switch)
+    CHECK(s.ok("plugin_randomize", {{"track_id", s.keys}, {"slot_index", 0}, {"amount", 0.5}, {"seed", 7}})
+              .at("parameters_changed") == 2);
+    // the latency the look-ahead adds is compensated: 1.5 ms by default, 5 ms at the top
+    s.ok("plugin_set_param", {{"instance_id", id}, {"param_name", "look_ahead"}, {"normalized_value", 1.0}});
+    (void)s.engine.graph().poll_latency_changes();
+    const json summary = s.resource("baccan://project/summary");
+    const auto rate = summary.at("engine").at("sample_rate").get<double>();
+    CHECK(summary.at("engine").at("pdc_latency_samples") == static_cast<std::uint32_t>(std::lround(0.005 * (rate > 0.0 ? rate : 48000.0))));
+    // its readings: ceiling, reductions, the over lamp, the latency, bypass
+    const json r = s.ok("analyzer_read", {{"instance_id", id}, {"reset", true}});
+    CHECK(r.at("kind") == "limiter");
+    CHECK(std::fabs(r.at("ceiling_dbtp").get<double>() + 3.0) <= 0.05); // as typed, within what it shows
+    CHECK(r.at("over") == false);
+    CHECK(r.at("overs") == 0);
+    CHECK(r.at("safety_clips") == 0);
+    CHECK(r.at("gain_reduction_db").at("max") == 0.0);
+    CHECK(r.at("lookahead_ms") == 5.0);
+    CHECK(r.at("latency_samples").get<int>() > 0);
+    CHECK(r.at("reset") == true);
+    CHECK(says(s.refused("analyzer_read", {{"instance_id", id}, {"reset", "yes"}}), "true or false"));
+    s.ok("plugin_set_bypass", {{"track_id", s.keys}, {"slot_index", 0}, {"bypassed", true}});
+    CHECK(s.ok("analyzer_read", {{"instance_id", id}}).at("bypassed") == true);
+    (void)s.engine.graph().poll_latency_changes();
+    CHECK(s.resource("baccan://project/summary").at("engine").at("pdc_latency_samples") == 0);
+}
+
 TEST_CASE("MCP: one clip plays alone, or the whole song", "[mcp][audit]") {
     Studio s;
     const auto scope = [&] {

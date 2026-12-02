@@ -65,7 +65,7 @@ where to look. Use this file to decide the next milestones; update it when a gap
 | Feature | State | Evidence / notes |
 |---------|-------|------------------|
 | Built-in instruments: Multi-Wave Synth (unison, filter, LFO, glide), 16-pad Drum Machine and Sampler | ✅ | `plugins/baccan-synth`, `plugins/baccan-drums` |
-| Built-in effects: Chorus, 3-band EQ and Drive, Compressor (with a soft limiter stage, not a brickwall), Delay, Reverb | ✅ | `plugins/baccan-fx`, `builtin.*` |
+| Built-in effects: Chorus, 3-band EQ and Drive, Compressor (with a soft limiter stage, not a brickwall), Limiter (look-ahead true-peak brickwall), Delay, Reverb | ✅ | `plugins/baccan-fx`, `builtin.*` |
 | Preset player: sound packs and SFZ instruments (subset) | ✅ (unreleased) | [PLAYER.md](PLAYER.md) |
 | Melodic and multisample sampler (Baccan Sampler: record, slice, zones) | ✅ (unreleased) | [SAMPLER.md](SAMPLER.md) |
 | Filter / phaser / flanger / distortion effects | ❌ | |

@@ -87,13 +87,22 @@ bool is_switch(const AudioDevice& device, const ParamInfo& info) {
 }
 
 /// A parameter that sets how loud the device is overall: makeup, output and master gain, a voice's
-/// level. Randomise leaves these alone.
+/// level, a limiter's ceiling (its output level) and the input gain that pushes into it. Randomise
+/// leaves these alone.
 bool is_output_level(const ParamInfo& info) {
     const std::string_view name = info.name != nullptr ? info.name : "";
     const std::string_view group = info.group != nullptr ? info.group : "";
     return name.find("Makeup") != std::string_view::npos || name.find("Output") != std::string_view::npos ||
            name.find("Master Gain") != std::string_view::npos || name.find("Volume") != std::string_view::npos ||
-           (name == "Gain" && (group == "MASTER" || group == "OUTPUT")) || name.ends_with(" Level");
+           (name == "Gain" && (group == "MASTER" || group == "OUTPUT")) || name.ends_with(" Level") ||
+           name == "Ceiling" || name == "Input Gain";
+}
+
+/// A parameter that sets the latency the device adds (a look-ahead): Randomise leaves it alone, so
+/// one click does not move the whole mix's delay compensation.
+bool is_latency(const ParamInfo& info) {
+    const std::string_view name = info.name != nullptr ? info.name : "";
+    return name == "Look-ahead";
 }
 
 } // namespace
@@ -201,6 +210,9 @@ bool randomizable(const AudioDevice& device, const ParamInfo& info) {
     }
     if (is_output_level(info)) {
         return false; // one click must not make the sound much louder
+    }
+    if (is_latency(info)) {
+        return false;
     }
     return !is_switch(device, info);
 }

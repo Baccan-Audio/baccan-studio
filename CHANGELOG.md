@@ -7,6 +7,16 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+### Limiter follow-ups
+
+- **Typed values over MCP are exact for the Baccan Limiter:** `value_text` "5 ms" sets 5.0 ms (it was the nearest step of the
+  generic reader, 4.95 ms), as the app's own *type a value* box does. The unit and the range are still checked, and a
+  value out of range is still reported as clamped. Plugins that read their own text (VST3, CLAP) get the same.
+- **The compressor's preset *Brickwall Safety Limiter* is now *Soft Safety Limiter*** (it is a soft limiter after a fast
+  compressor, not a brickwall). The old name still loads it (`plugin_load_preset`, the CLI) and saved favourites follow the new name.
+- **FL Studio import:** a limiter (Fruity Limiter, L1, Pro-L, any effect named limiter that is not also a compressor) becomes the
+  Baccan Limiter at its defaults instead of the compressor.
+
 ### The preset player is called Baciccia
 
 - The instrument that plays sound packs and SFZ libraries is now shown as **Baciccia** (a Genoese
@@ -40,6 +50,26 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
   `baccan://window`; `baccan_ctl.py layout list|save|load|rename|delete|reset|window`. A headless
   session lists, renames and deletes layout files; saving, loading and the reset need the window.
   Changes are refused over HTTP, as for `settings_set`, which now refuses `window`.
+
+### Baccan Limiter
+
+- **A true limiter** (`baccan.limiter`, also in the `baccan-fx.clap` bundle): a look-ahead
+  true-peak brickwall with Input Gain, a Ceiling in dBTP (-12 to 0, default -1), Release with an
+  *Auto* (program-dependent) switch and a short hold, Look-ahead 1-5 ms and Stereo Link. The output's
+  sample peak never passes the ceiling and its true peak (4x, ITU-R BS.1770) stays within 0.1 dB of it (tested on square
+  waves, sine bursts, inter-sample peaks and +12 dB noise, 44.1-192 kHz). The look-ahead is reported
+  as latency, so the mixer keeps the other tracks aligned; below the ceiling the audio passes bit for
+  bit. Five presets: *Transparent Master*, *Streaming (-1 dBTP)*, *Loud Master*, *Drum Catch*,
+  *Vocal Safety*.
+- **Its editor shows what it does and how:** a five-second history with the ceiling as a line you
+  can drag, the input, the output under the ceiling and the reduction in its own lane; a close-up of
+  the last peak it caught (input and output waves, the ceiling, the removed part shaded, the gain
+  coming down during the look-ahead; held when the song stops); meters with the ceiling marked and an
+  over lamp that stays dark; the latency in ms and samples, the output's true peak and loudness.
+- MCP `analyzer_read` and the CLI `readings` report it (ceiling, true peaks, reduction, `over`,
+  `overs`, `safety_clips`, look-ahead, latency, loudness, `bypassed`). Randomise never moves the
+  Ceiling, the Input Gain or the Look-ahead. The Bus Compressor is unchanged; its preset *Brickwall
+  Safety Limiter* is a soft limiter, as the user guide now says.
 
 ### First-party plugin editors (interface stage 3)
 

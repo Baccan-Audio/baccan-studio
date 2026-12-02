@@ -265,8 +265,8 @@ plugin state through their file (cached by modification time).
 
 ### The Inspector's device body
 
-- **First-party editors with a display** (Bus Compressor, Equalizer, Voice, the analyzers) are drawn
-  in place. The compressor sizes itself from the width; the others get a height from the width
+- **First-party editors with a display** (Bus Compressor, Limiter, Equalizer, Voice, the analyzers) are
+  drawn in place. The compressor and the limiter size themselves from the width; the others get a height from the width
   (1.3 × the width, 420-680 design px). *Open in its own window* (⋯) shows it in a window instead;
   the Inspector then says so and offers *Back to the Inspector*.
 - **Other devices** (the Multi-Wave synth, the drum machine, reverb, delay, chorus, third-party
@@ -316,6 +316,56 @@ The output's loudness and true peak cost K-weighting and 4× oversampling per sa
 measured only while the editor is drawn (and for about four seconds of pumps after) or MCP reads the
 device, never in digital silence, and the true peak only in 64-sample blocks above -12 dBFS. The
 meters, holds and deepest reductions come from the slices and are always exact.
+
+### The Limiter's editor (`baccan-fx/src/limiter_ui.cpp`)
+
+The device is a look-ahead true-peak brickwall limiter (`baccan_fx/limiter.hpp`). One glance must
+show what it is doing and how; the same colours mean the same thing in every card: grey the input
+after the Input Gain, amber the output, **blue the ceiling**, red the gain reduction and what was
+removed.
+
+- **History** (5 s, one column per pixel, the maximum of its slices): the reduction in its own lane
+  from the top (0..-18 dB), the levels below (+12..-36 dB): input true peak as a grey area, output
+  true peak as an amber line, the ceiling as a solid blue line with its value highlighted in the
+  gutter. The line can be dragged (0.1 dB steps, -12..0); hovering it says so. A slice whose output
+  passed the ceiling by more than the tolerance would get a red mark on top (never expected).
+- **Close-up** (10-24 ms: five times the look-ahead): a picture of the deepest reduction of the last
+  80 ms, the peak at 35 % from the left, frame by frame from `LimiterCloseUpTap`: the input wave
+  (grey line), the output wave (amber), the ceiling at ± its level (blue), the part removed shaded
+  red column by column, and a gain lane on top (reduction from the top, scale rounded to 6 dB) with
+  a blue bar the length of the look-ahead before the peak: the gain is down before the peak
+  arrives. The channel with the louder input in the picture is shown. A new picture at most every
+  120 ms (readable, not flickering); silence keeps the last one (*held: the last peak*), new audio
+  says *live*. Hover reads time, input, output and gain at the pointer.
+- **Meters** IN (true peak), GR (with a red tick at the deepest since *Reset max*), OUT (true peak,
+  the ceiling as a blue mark across the bar), their held values, *Max GR*, and the **over lamp**:
+  dark and reading *no over* while the output's true peak stays within 0.1 dB of the ceiling, red
+  *OVER* for three seconds after one, *over (since reset)* in red text afterwards.
+- **Readings:** reduction now and deepest, the latency (ms and samples), the output's highest true
+  peak, momentary and short-term loudness, each in a slot of fixed width.
+- Controls: Input Gain, Ceiling, Release, Auto release, Look-ahead (its tooltip gives the latency),
+  Stereo Link, *Reset max*.
+
+Layout as the compressor's: in a window the controls come first and the cards fill the height
+(history | close-up | meters from 860 design px; history over close-up | meters from 460; else the
+three stacked); in the Inspector the cards come first, sized from the width, then the controls.
+
+Telemetry: `baccan_fx/limiter_telemetry.hpp`, a sibling of the compressor's (which is unchanged).
+Every 2.5 ms slice holds the input and output sample and true peaks (the output's measured on the
+audio thread with two more 4x detectors, so the over lamp and the maxima are exact also with the
+editor closed), the deepest gain, the ceiling and the safety-stage count; the close-up tap keeps the
+last 16384 frames (input, output, gain per channel); the output goes on a `SignalTap` for the
+loudness, measured only while someone looks, as for the compressor.
+
+The close-up keeps a picture of the biggest peak it caught for up to two seconds while smaller ones
+pass (drums: the kick, not the hi-hat after it), then follows the newest.
+
+Frame cost (same method as stage 3 below, 1600 × 972, playing, UI CPU per loop, median of 3 runs;
+load average 10-13 on 24 threads). The compressor's editor, whose code and telemetry did not change,
+before (`e65b29d`) and after, in three alternating rounds: 1.66 → 1.90 ms, 2.96 → 3.55 ms (load
+peaked), and with the order reversed 2.97 → 2.22 ms: the differences are the machine's noise. The
+limiter's editor in the Inspector while playing (drums through the limiter at +9 dB): 2.94 ms
+[1.78-3.41]; idle 0.45 ms, the same as the compressor.
 
 ### Performance (stage 3)
 

@@ -59,8 +59,9 @@ struct Effect {
     const char* id;
     const char* name;
 };
-constexpr std::array<Effect, 6> kEffects{{{"baccan.eq3", "Equalizer"},
+constexpr std::array<Effect, 7> kEffects{{{"baccan.eq3", "Equalizer"},
                                           {"baccan.compressor", "Compressor"},
+                                          {"baccan.limiter", "Limiter"},
                                           {"baccan.reverb", "Reverb"},
                                           {"baccan.delay", "Delay"},
                                           {"baccan.chorus", "Chorus"},

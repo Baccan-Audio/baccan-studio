@@ -30,7 +30,7 @@ const char* kind_icon(const audio::AudioDevice& device) {
     if (device.kind() == audio::DeviceKind::Instrument) {
         return icons::kPiano;
     }
-    if (id == "baccan.compressor" || id == "baccan.meter") {
+    if (id == "baccan.compressor" || id == "baccan.limiter" || id == "baccan.meter") {
         return icons::kGauge;
     }
     if (id == "baccan.eq3" || id == "baccan.spectrum") {

@@ -502,6 +502,118 @@ TEST_CASE("Bus Compressor editor: fits from a narrow Inspector to a wide window,
     }
 }
 
+namespace {
+
+/// The id of a parameter slider (param_slider: PushID(param), "##v") in a window.
+ImGuiID slider_id(ImGuiID window_id, std::uint32_t param) {
+    const int key = static_cast<int>(param);
+    return ImHashStr("##v", 0, ImHashData(&key, sizeof key, window_id));
+}
+
+} // namespace
+
+TEST_CASE("Limiter editor: fits from a narrow Inspector to a wide window; the ceiling drags on the history",
+          "[limiter][ui]") {
+    using Lim = fx::BaccanLimiter;
+    for (const ImVec2 size : {ImVec2(1100.0F, 620.0F), ImVec2(700.0F, 640.0F), ImVec2(420.0F, 900.0F)}) {
+        const auto dev = audio::create_builtin_device("baccan.limiter");
+        REQUIRE(dev != nullptr);
+        dev->activate(kRate, 512);
+        dev->set_param_normalized(Lim::InputGain, Lim::input_gain_normalized(12.0F)); // into the ceiling
+        INFO(size.x << "x" << size.y);
+        Editor editor(*dev, size);
+        for (int i = 0; i < 6; ++i) {
+            feed(*dev, 4096);
+            editor.ui.frame();
+        }
+        CHECK(editor.overflow_x <= 0.5F);
+        CHECK(editor.ui.vertices > 0);
+        // the history is the leftmost card in every layout: look for it in the left part (its height
+        // is what matters below)
+        const ImRect history = editor.ui.rect_of(ImHashStr("##history", 0, editor.window_id),
+                                                 ImRect(0.0F, 0.0F, 0.4F * size.x, size.y));
+        REQUIRE(history.GetWidth() > 100.0F);
+        CHECK(history.Max.x <= size.x);
+        const ImGuiID closeup_id = ImHashStr("##closeup", 0, editor.window_id);
+        const ImVec2 in_closeup = editor.ui.locate(closeup_id, editor.area());
+        REQUIRE(in_closeup.x > 0.0F);
+        const ImRect closeup = editor.ui.rect_of(
+            closeup_id, ImRect(in_closeup.x - 0.45F * size.x, 0.0F, in_closeup.x + 0.55F * size.x, size.y));
+        REQUIRE(closeup.GetWidth() > 100.0F);
+        CHECK(closeup.Max.x <= size.x);
+        CHECK(closeup.Max.y <= size.y);
+        // the controls are in view: the ceiling slider and the over lamp
+        const ImVec2 ceiling = editor.ui.locate(slider_id(editor.window_id, Lim::Ceiling), editor.area());
+        CHECK(ceiling.x > 0.0F);
+        const ImVec2 lamp = editor.ui.locate(ImHashStr("##over", 0, editor.window_id), editor.area());
+        CHECK(lamp.x > 0.0F);
+        CHECK(lamp.y < size.y);
+        // the limiter really reduced, and the readings say the ceiling held
+        dev->pump_analysis();
+        const auto& r = static_cast<const Lim&>(*dev).analyzer().readings();
+        CHECK(r.max_reduction_db < -3.0F);
+        CHECK(r.overs == 0U);
+
+        // Drag the ceiling line 6 dB down (the level lane spans +12..-36 dB under the reduction lane).
+        const float h = history.GetHeight();
+        const float gr_h = std::clamp(h * 0.28F, 20.0F, 64.0F);
+        const float top = history.Min.y + gr_h + 5.0F;
+        const float lane = history.Max.y - top;
+        const auto y_of = [&](float db) { return top + (12.0F - db) / 48.0F * lane; };
+        const float x = history.Min.x + 0.3F * history.GetWidth();
+        editor.changes.clear();
+        editor.ui.drag(ImVec2(x, y_of(-1.0F)), ImVec2(x, y_of(-7.0F)), 10);
+        REQUIRE_FALSE(editor.changes.empty());
+        CHECK(editor.changes.back().id == Lim::Ceiling);
+        CHECK(Lim::ceiling_db_for(editor.changes.back().value) == Approx(-7.0F).margin(0.6F));
+        // A press away from the line changes nothing.
+        editor.changes.clear();
+        editor.ui.drag(ImVec2(x, y_of(-30.0F)), ImVec2(x, y_of(-20.0F)), 5);
+        CHECK(editor.changes.empty());
+    }
+}
+
+TEST_CASE("Limiter editor: in an Inspector of any width the cards and the controls stay in view", "[limiter][ui]") {
+    using Lim = fx::BaccanLimiter;
+    for (const float width : {260.0F, 340.0F, 480.0F, 720.0F}) {
+        INFO("width " << width);
+        const auto dev = audio::create_builtin_device("baccan.limiter");
+        dev->activate(kRate, 512);
+        dev->set_param_normalized(Lim::InputGain, Lim::input_gain_normalized(9.0F));
+        Ui ui;
+        float overflow = 0.0F;
+        ImGuiID window_id = 0;
+        float bottom = 0.0F;
+        ui.body = [&] {
+            ImGui::SetNextWindowPos(ImVec2(0.0F, 0.0F));
+            ImGui::SetNextWindowSize(ImVec2(width, 1000.0F));
+            ImGui::Begin("inspector", nullptr, ImGuiWindowFlags_NoScrollbar);
+            // as the Inspector draws it: a width, no height (device_panel.cpp)
+            (void)fx::draw_analyzer_editor(*dev, ImVec2(ImGui::GetContentRegionAvail().x, 0.0F),
+                                           [&](std::uint32_t id, float v) { dev->set_param_normalized(id, v); });
+            overflow = ImGui::GetCurrentWindow()->DC.CursorMaxPos.x - ImGui::GetCurrentWindow()->InnerRect.Max.x;
+            bottom = ImGui::GetCurrentWindow()->DC.CursorMaxPos.y;
+            window_id = ImGui::GetCurrentWindow()->ID;
+            ImGui::End();
+        };
+        for (int i = 0; i < 4; ++i) {
+            feed(*dev, 4096);
+            ui.frame();
+        }
+        CHECK(overflow <= 0.5F);
+        CHECK(bottom < 1000.0F);
+        const ImRect area(0.0F, 0.0F, width, 1000.0F);
+        for (const std::uint32_t p : {Lim::InputGain, Lim::Ceiling, Lim::Lookahead}) {
+            const ImVec2 at = ui.locate(slider_id(window_id, p), area);
+            INFO("parameter " << p);
+            CHECK(at.x > 0.0F);
+            CHECK(at.x < width);
+        }
+        CHECK(ui.locate(ImHashStr("##closeup", 0, window_id), area).x > 0.0F);
+        CHECK(ui.locate(ImHashStr("##over", 0, window_id), area).x > 0.0F);
+    }
+}
+
 TEST_CASE("Editor frame: bypass and A/B stay in view and act through the CommandBus", "[frame][ui]") {
     audio::AudioEngine engine;
     core::CommandBus bus{core::make_empty_project()};

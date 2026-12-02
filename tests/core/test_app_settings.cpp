@@ -1,4 +1,5 @@
 #include "core/app_settings.hpp"
+#include "core/preset_aliases.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -152,4 +153,16 @@ TEST_CASE("M13 renderer preference round-trips and invalid values fall back to a
     CHECK_FALSE(back.idle_power_saving);
     CHECK(baccan::core::settings_from_json(R"({"renderer":"directx"})").renderer == "auto");
     CHECK(baccan::core::settings_from_json(R"({"renderer":"opengl"})").renderer == "opengl");
+}
+
+TEST_CASE("A renamed factory preset keeps its star and is found by its old name", "[settings][presets]") {
+    CHECK(baccan::core::current_preset_name("baccan.compressor", "Brickwall Safety Limiter") == "Soft Safety Limiter");
+    CHECK(baccan::core::current_preset_name("baccan.compressor", "brickwall safety limiter") == "Soft Safety Limiter");
+    CHECK(baccan::core::current_preset_name("baccan.compressor", "NY Parallel Crush") == "NY Parallel Crush");
+    CHECK(baccan::core::current_preset_name("baccan.limiter", "Brickwall Safety Limiter") == "Brickwall Safety Limiter");
+    const AppSettings s = baccan::core::settings_from_json(R"({"favorite_presets": [
+        "baccan.compressor/Brickwall Safety Limiter", "baccan.reverb/Plate", "baccan.compressor/Soft Safety Limiter"]})");
+    REQUIRE(s.favorite_presets.size() == 2); // the old key and the new one are one favourite
+    CHECK(s.favorite_presets[0] == "baccan.compressor/Soft Safety Limiter");
+    CHECK(s.favorite_presets[1] == "baccan.reverb/Plate");
 }

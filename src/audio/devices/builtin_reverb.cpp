@@ -13,6 +13,7 @@
 #endif
 #include "baccan_fx/analyzers.hpp"
 #include "baccan_fx/fx_suite_dsp.hpp"
+#include "baccan_fx/limiter.hpp"
 #include "baccan_fx/voice.hpp"
 
 #include <algorithm>
@@ -287,6 +288,9 @@ std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, b
     }
     if (device_id == "baccan.compressor") {
         return std::make_unique<fx::BaccanCompressor>(is_on_aux);
+    }
+    if (device_id == "baccan.limiter") {
+        return std::make_unique<fx::BaccanLimiter>(is_on_aux);
     }
     if (device_id == "baccan.voice") {
         return std::make_unique<fx::BaccanVoice>();

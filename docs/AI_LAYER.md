@@ -51,7 +51,7 @@ flowchart TB
 | `sampler_spread_keys`, `sampler_move_slice` (sliced samplers only), `drums_update_pad`, `player_cancel`, `transport_audition` | The remaining editor actions |
 | `midi_edit_controller_point` | Add, move or delete one point of a controller curve |
 | `audio_preview`, `transport_panic` | Play a file or a clip for the person to hear; release stuck notes and stop previews |
-| `analyzer_read` | The live readings of a Baccan Meter (peaks, hold, RMS, true peak, overs); its `reset` parameter clears them |
+| `analyzer_read` | The live readings of a Baccan Meter (peaks, hold, RMS, true peak, overs; its `reset` parameter clears them), a Bus Compressor or a Limiter (`reset: true` clears their maxima). The Limiter reports its ceiling, input and output true peaks, gain reduction, `over` / `overs` / `safety_clips`, the look-ahead and its latency, the output loudness and `bypassed` |
 | `autosave_recover`, `autosave_discard` | Crash recovery (`baccan://autosaves`) |
 | `extension_action_run` | The Extensions menu (`baccan://extensions`); needs the window, refused over HTTP |
 | `plugin_scan` | Look for installed plugins again, as Settings → Plugins; needs the window |

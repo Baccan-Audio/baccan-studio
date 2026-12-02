@@ -135,6 +135,7 @@ add_executable(baccan_tests
     audio/test_groups_m24.cpp
     audio/test_sidechain_m24.cpp
     audio/test_compressor_telemetry.cpp
+    audio/test_limiter.cpp
     audio/test_pdc_m24.cpp
     audio/test_render_m24.cpp
     audio/test_render_in_place.cpp
