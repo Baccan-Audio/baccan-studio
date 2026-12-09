@@ -17,7 +17,7 @@ Write, record, mix and master with a GPU-accelerated interface, a real-time safe
 [Roadmap](ROADMAP.md) •
 [Contributing](CONTRIBUTING.md)
 
-<img src="media/screenshots/main.png" alt="Baccan Studio with the timeline, piano roll, mixer and device rack open on the demo song" width="100%">
+<img src="media/screenshots/main.png" alt="Baccan Studio with the Browser, Timeline, Mixer and Inspector open on the Scrapyard Orbit demo song" width="100%">
 
 </div>
 

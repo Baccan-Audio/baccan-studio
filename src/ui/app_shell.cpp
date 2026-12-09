@@ -1746,7 +1746,8 @@ void AppShell::Impl::draw_frame() {
     }
     // Scripted screenshots and measurements of the editors (docs/UI_DESIGN.md): after a few frames,
     // BACCAN_INSPECT=<track>:<slot> shows that slot in the Inspector, BACCAN_OPEN_EDITOR=<track>:<slot>
-    // opens a first-party editor in its own window, BACCAN_PLAY=1 starts playback.
+    // opens a first-party editor in its own window, BACCAN_PIANO_ROLL=<track>:<clip> opens a MIDI clip
+    // in the Piano Roll (as a double-click on it in the Timeline), BACCAN_PLAY=1 starts playback.
     if (scripted_frames < 3 && ++scripted_frames == 3) {
         const auto slot_of = [](std::string_view text, std::uint32_t& track, int& slot) {
             const auto colon = text.find(':');
@@ -1766,6 +1767,9 @@ void AppShell::Impl::draw_frame() {
         }
         if (slot_of(env_or_empty("BACCAN_OPEN_EDITOR"), track, slot)) {
             plugin_editors.open(track, slot);
+        }
+        if (slot_of(env_or_empty("BACCAN_PIANO_ROLL"), track, slot) && piano_roll != nullptr && slot > 0) {
+            piano_roll->open_clip(track, static_cast<std::uint32_t>(slot));
         }
         // BACCAN_LAYOUT=<name> loads a saved layout; BACCAN_LAYOUTS_PREVIEW=menu|save[:name]|manage
         // shows View > Layouts or one of its dialogs (screenshots of docs/UI_WINDOWING.md).

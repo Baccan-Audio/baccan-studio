@@ -391,9 +391,11 @@ the synth) and are withdrawn.
 ### Scripted runs
 
 `BACCAN_INSPECT=<track>:<slot>` shows that slot in the Inspector (scrolled to it),
-`BACCAN_OPEN_EDITOR=<track>:<slot>` opens a first-party editor in its own window and
+`BACCAN_OPEN_EDITOR=<track>:<slot>` opens a first-party editor in its own window,
+`BACCAN_PIANO_ROLL=<track>:<clip>` opens a MIDI clip in the Piano Roll and
 `BACCAN_PLAY=1` starts playback, a few frames after the start. They exist for screenshots and
-measurements with signal.
+measurements with signal. [tools/take_screenshots.py](../tools/take_screenshots.py) uses them to
+take the README and website screenshots from the demo song, offscreen and without sound.
 
 ## Checking for overflow
 
