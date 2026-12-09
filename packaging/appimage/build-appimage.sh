@@ -19,7 +19,7 @@ work="$root/build/appimage"
 appdir="$work/AppDir"
 app_id="io.github.Baccan_Audio.BaccanStudio"
 version="$(sed -n '/^project(/,/)/ s/.*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' "$root/CMakeLists.txt" | head -n 1)"
-version="${version:-0.3.0}"
+version="${version:-0.1.0}"
 
 mkdir -p "$work"
 rm -rf "$appdir"

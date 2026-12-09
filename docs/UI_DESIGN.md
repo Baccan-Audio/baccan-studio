@@ -1,5 +1,8 @@
 # Interface design system
 
+> Commit hashes and internal version numbers in this document refer to the development history before
+> the first public release (0.1.0); that history is not part of this repository.
+
 The interface is Dear ImGui, redesigned in stages ([UI_STUDY.md](UI_STUDY.md), section 6). This
 page describes what stages 0 to 3 built, and the rules every panel follows. Stage 2 is the main
 window (Transport, panel chrome, track headers, mixer strips, the Inspector, Browser, editor

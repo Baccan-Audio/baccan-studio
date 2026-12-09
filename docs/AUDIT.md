@@ -1,5 +1,8 @@
 # Pre-publication audit (November 2026)
 
+> Commit hashes and internal version numbers in this document refer to the development history before
+> the first public release (0.1.0); that history is not part of this repository.
+
 Code review, security, memory and real-time safety, dead and duplicated code, on `main` after the
 merge of Baccan Tune stage 5 (`fe3628c`). Line numbers refer to that state.
 
@@ -101,7 +104,7 @@ Nothing was removed. Candidates, largest effect first:
   `CommandBus::enqueue_async` and its queue (the SPEC still requires it); small unused methods and
   fields in the UI, plugin and audio headers.
 - The "Dear ImGui demo" menu item ships in release builds.
-- `baccan-plugin-worker --version` prints `0.1.0-alpha`; the CLAP host URL, the dummy plugins, the
+- `baccan-plugin-worker --version` printed an outdated version string; the CLAP host URL, the dummy plugins, the
   CHANGELOG links and the ROADMAP still point to the old GitHub account; the `baccan_ctl.py` header
   names the wrong XDG variable; `project_session.hpp` says autosaves are `.baccan.json`.
 - The standalone `baccan-synth` CLAP build assumes 48 kHz.

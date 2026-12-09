@@ -4,9 +4,8 @@ This plan covers how Baccan Studio and its three plugin repositories (`baccan-sy
 `baccan-drums`) become public. It complements the [publication audit](PUBLICATION_AUDIT.md), which
 records what was checked in the code.
 
-**Nothing in this plan has been run yet.** The history rewrite and the new tags are the **last step**,
-taken right before publishing and only on the maintainer's explicit go-ahead. Until then, work continues on
-the current repositories and history as usual.
+This plan was carried out for the 0.1.0 release in December 2026. The history rewrite and the new
+tags were the **last step**, taken right before publishing on the maintainer's go-ahead.
 
 ## Decisions
 

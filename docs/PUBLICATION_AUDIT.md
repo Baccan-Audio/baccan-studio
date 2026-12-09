@@ -1,5 +1,8 @@
 # Publication audit and clean setup
 
+> Commit hashes and internal version numbers in this document refer to the development history before
+> the first public release (0.1.0); that history is not part of this repository.
+
 This pass follows the [first audit](AUDIT.md), [second audit](AUDIT_2.md) and [MCP audit](AUDIT_MCP.md).
 It covers the publication path and selected open findings on Studio `000dafc` and the three first-party
 plugin repositories. It is not a full re-review of each audio and UI module or a security certification.
@@ -86,4 +89,4 @@ Do not call the code release-ready until the maintainer has checked them by hand
 3. Last, publish as 0.1.0 following the [publication plan](PUBLICATION_PLAN.md): renumber, back up,
    rebuild the histories with a `noreply` author in new repositories (the current ones become private
    archives), push the plugins before Studio, verify an anonymous recursive clone and green CI, then
-   tag `v0.1.0`. No history, tags, remote visibility or releases have been changed by the audit.
+   tag `v0.1.0`. The audit itself changed no history, tags, remote visibility or releases.

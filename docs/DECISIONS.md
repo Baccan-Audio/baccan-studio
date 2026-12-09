@@ -44,10 +44,10 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
 - **Status:** Accepted (from the spec)
 - **Decision:** on Wayland, use XWayland (`SDL_HINT_VIDEO_DRIVER="x11"`), configurable, for multi-monitor positioning and XID embedding of plugin GUIs. Details in [UI_WINDOWING.md](UI_WINDOWING.md).
 
-## D-007 — Scope of v0.1.0-alpha
+## D-007 — Scope of the first milestone release (M0–M5)
 
 - **Status:** Accepted
-- **Decision:** out of scope for the alpha: direct ALSA backend, full out-of-process sandbox (skeleton only), AI Layer 2, Browser view, audio recording, automation. Full list in the [ROADMAP](../ROADMAP.md) backlog.
+- **Decision:** out of scope for that first release: direct ALSA backend, full out-of-process sandbox (skeleton only), AI Layer 2, Browser view, audio recording, automation. Full list in the [ROADMAP](../ROADMAP.md) backlog.
 
 ## D-008 — First Playable gate, built-in devices and WAV export
 
@@ -91,7 +91,7 @@ Statuses: **Accepted** · **Proposed** · **Open** · **Superseded**.
 - **Status:** Accepted (2026-11-20)
 - **Context:** M19 asked for native Wayland "with detached panels". ImGui's SDL3 backend does not enable platform viewports on Wayland (no global mouse state, clients cannot position windows), so no extra OS windows can be created (verified: one viewport only, with Vulkan and OpenGL).
 - **Decision:** reduced acceptance. On drivers without platform viewports a "detached" panel is a **floating window inside the main window** (button *Float*); the persisted `detached` flag means "not docked" there, geometry saved on X11 is clamped into the main window. Plugin editors are unaffected: they use X11 windows created on XWayland (D-011). X11/XWayland remains the default.
-- **Consequences:** real detached OS windows on native Wayland would require a patched SDL3 backend with virtual viewport positions (compositor-managed windows, per-window mouse coordinates). Tracked as a possible follow-up, not part of `v0.3.0`.
+- **Consequences:** real detached OS windows on native Wayland would require a patched SDL3 backend with virtual viewport positions (compositor-managed windows, per-window mouse coordinates). Tracked as a possible follow-up.
 
 ## D-013 — Own project file type: `.baccan` (post-M20)
 

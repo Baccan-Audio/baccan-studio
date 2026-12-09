@@ -24,6 +24,19 @@ jobs:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
 
+      - name: Check that the tag matches the CMake version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n '/^project(/,/)/ s/.*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          suffix="$(sed -n 's/^set(BACCAN_VERSION_SUFFIX "\([^"]*\)".*/\1/p' CMakeLists.txt)"
+          expected="v${version}${suffix:+-$suffix}"
+          if [ "$TAG" != "$expected" ]; then
+            echo "::error::tag $TAG does not match the CMake version $expected"
+            exit 1
+          fi
+
       - name: Install dependencies
         run: |
           sudo apt-get update

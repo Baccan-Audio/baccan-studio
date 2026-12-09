@@ -536,7 +536,7 @@ void PluginScanner::populate_builtins_locked() {
         d.id            = id;
         d.name          = name;
         d.vendor        = "Baccan Audio";
-        d.version       = "0.1.5";
+        d.version       = "0.1.0";
         d.format        = PluginFormat::Builtin;
         d.is_instrument = is_inst;
         d.is_effect     = is_fx;

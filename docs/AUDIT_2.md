@@ -1,5 +1,8 @@
 # Second pre-publication audit (November 2026)
 
+> Commit hashes and internal version numbers in this document refer to the development history before
+> the first public release (0.1.0); that history is not part of this repository.
+
 Made on 26–27 November 2026 by a separate agent, on `main` after the sampler, the preset player, the
 Audio Editor, tempo following, the voice processor and render in place. The first audit is
 [AUDIT.md](AUDIT.md). Line numbers refer to the state that was audited.

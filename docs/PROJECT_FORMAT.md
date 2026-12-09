@@ -68,7 +68,7 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
   "format": "baccan-project",
   "format_version": 1,
   "title": "Baccan First Playable Demo",
-  "app": { "name": "Baccan Studio", "version": "0.1.0-alpha" },
+  "app": { "name": "Baccan Studio", "version": "0.1.0" },
   "transport": {
     "bpm": 120.0,
     "time_signature": [4, 4],

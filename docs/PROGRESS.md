@@ -1,12 +1,15 @@
 # Development progress log (hand-off)
 
+> Commit hashes and internal version numbers in this document refer to the development history before
+> the first public release (0.1.0); that history is not part of this repository.
+>
 > **Purpose:** let any developer or AI agent resume work in a new session without prior context.
 > Update this file at every step (start of a task, decisions, end of a task, before committing).
 > Rules for agents: [AGENTS.md](../AGENTS.md). Plan: [ROADMAP.md](../ROADMAP.md).
 
 ## Current state (keep at the top, overwrite as you go)
 
-- **Publication plan:** [PUBLICATION_PLAN.md](PUBLICATION_PLAN.md). The first public version is 0.1.0; the history rewrite and new tags come last, right before publishing, in new repositories (the current ones become private archives). Open decisions are listed at the top of the plan. Nothing has been run.
+- **0.1.0 (2026-12-09):** the first public release, following [PUBLICATION_PLAN.md](PUBLICATION_PLAN.md): versions renumbered to 0.1.0 in Studio and the three plugins, history rebuilt as one commit per group of milestones in new repositories, tag `v0.1.0`. Still not verified by hand: listening on real hardware, third-party CLAP/VST3/yabridge plugins, the interface by mouse (including *Get sounds*) and the AppImage on a clean system.
 
 - **Baciccia downloads in the app and MCP:** `core::SoundSetup` reads `downloads.json` and runs `setup_baciccia.py` (new `--progress`, hidden test-only `--manifest`) via `posix_spawnp` with a minimal environment, its own process group and SIGINT cancel (SIGKILL after 20 s). Player window *Get sounds...* (consent popup, progress bar, cancel, rescan on install), MCP `player_sound_*`, `player_open_editor view=downloads`, CLI `player downloads|install|install-status|install-cancel`. Tests: MCP install from a fixture ZIP, tampered hash, conflict folder, cancel of a slow fake download, UI popup + browser rescan, audit refusals, MCP song listing. Setup files come only from `<prefix>/share/baccan-studio/baciccia` or, for a program inside its own build folder, the source tree (no upward search: an AppImage would reach `/tmp`); the script refuses Python < 3.10 with a readable reason. Checked with the built and installed binaries against the real manifest (wrong archive refused, nothing left). Real download through the built program (headless MCP): Rubner Double Bass installed in 14 s, listed, loaded (210 zones), not silent. Not tried: the AppImage, or the window by hand.
 

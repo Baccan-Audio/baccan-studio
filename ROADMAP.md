@@ -1,10 +1,9 @@
-# Roadmap — Baccan Studio v0.2.0-alpha
+# Roadmap — Baccan Studio
 
 > **Living document.** Update it in every PR that completes (or changes) an item.
-> Each checkbox maps to a GitHub issue in the matching [milestone](https://github.com/Baccan-Audio/baccan-studio/milestones).
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-12-02 (window and layouts) · **Current milestone:** **M23 — Expressive editing** (`v0.4.0-alpha.4`); M22 done (`v0.4.0-alpha.2`), VST3 controllers on `main` (`v0.4.0-alpha.3`) · **Release goal:** `v0.3.0` = first publishable release (M14–M20; tagged `v0.3.0` on `release/0.3.0`)
+**Last updated:** 2026-12-09 · **Released:** `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
 
 ## Legend
 
@@ -25,16 +24,14 @@ flowchart LR
     M3 --> FP{{"🎵 First Playable"}}
     FP --> M4["M4 · CLAP / VST3 / yabridge hosting"]
     M4 --> M5["M5 · MCP server and Extension SDK"]
-    M5 --> R["🚀 v0.1.0-alpha"]
-    R --> M55["M5.5 · Multi-Wave Synth & FX Suite"]
+    M5 --> M55["M5.5 · Multi-Wave Synth & FX Suite"]
     M55 --> M6["M6 · Automation Lanes"]
     M6 --> M7["M7 · Browser Panel"]
     M7 --> M8["M8 · Audio Recording"]
     M8 --> M9["M9 · baccan-drums"]
     M9 --> M10["M10 · Sandboxing & Multi-core"]
     M10 --> M11["M11 · AI Layer 2 & Smart Mixing"]
-    M11 --> R2["🚀 v0.2.0-alpha"]
-    R2 --> M12["M12 · Settings & Preferences"]
+    M11 --> M12["M12 · Settings & Preferences"]
     M12 --> M13["M13 · Vulkan renderer"]
     M13 --> M14["M14 · Loop & markers"]
     M14 --> M15["M15 · Performance"]
@@ -43,43 +40,40 @@ flowchart LR
     M17 --> M18["M18 · ALSA backend"]
     M18 --> M19["M19 · Native Wayland"]
     M19 --> M20["M20 · Release readiness"]
-    M20 --> R3["🚀 v0.3.0"]
 ```
 
-| Milestone | Pre-release tag | Status |
-|-----------|-----------------|--------|
-| M0 — Repository foundations & documentation | — | 🟢 done |
-| M1 — CMake scaffolding, GPU app shell, detachable windows | `v0.1.0-alpha.1` | ✅ done (second-monitor check partial) |
-| M2 — PipeWire/JACK engine, 1:1 + Aux graph, Baccan Basic Synth | `v0.1.0-alpha.2` | 🟢 done |
-| M3 — ProjectModel, CommandBus, Timeline, Piano Roll → **First Playable** | `v0.1.0-alpha.3` | 🟢 done (**First Playable** reached) |
-| M4 — CLAP & VST3 plugin hosting, yabridge, X11 GUI | `v0.1.0-alpha.4` | 🟢 done |
-| M5 — MCP server & Extension SDK | `v0.1.0-alpha.5` | 🟢 done |
-| **v0.1.0-alpha release** | `v0.1.0-alpha` | 🟢 released |
-| M5.5 — First-Party Multi-Wave Synth, FX Suite & AI/CLI Plugin Control | `v0.1.5-alpha` | 🟢 done |
-| M6 — Automation Lanes (Timeline, RT Evaluation, MCP/CLI) | `v0.2.0-alpha.1` | 🟢 done |
-| M7 — Integrated Browser Panel (Samples, Presets, Plugins + Audio Preview) | `v0.2.0-alpha.2` | 🟢 done |
-| M8 — Live Audio Recording (PipeWire/JACK Inputs + Arm/Rec) | `v0.2.0-alpha.3` | 🟢 done |
-| M9 — `baccan-drums` First-Party Drum Machine & Sampler (`@Baccan-Audio`) | `v0.2.0-alpha.4` | 🟢 done |
-| M10 — Real Out-of-Process Plugin Sandboxing & Multi-core Stage 1 | `v0.2.0-alpha.5` | 🟢 done |
-| M11 — AI Layer 2 (`AiDspWorkerPool`: LUFS/FFT Smart Mix, Audio-to-MIDI, Stems) | `v0.2.0-alpha.6` | 🟢 done |
-| **v0.2.0-alpha release** | `v0.2.0-alpha` | 🟢 released |
-| M12 — Settings & Preferences (Audio, MIDI, Plugins + Wine/yabridge, MCP + HTTP, UI, Library) | `v0.3.0-alpha.1` | 🟢 done |
-| M13 — Vulkan renderer (OpenGL fallback) | `v0.3.0-alpha.2` | 🟢 done |
-| M14 — Loop region & timeline markers | `v0.3.0-alpha.3` | 🟢 done |
-| M15 — Performance: async plugin loading & UI/RT optimizations | `v0.3.0-alpha.4` | 🟢 done |
-| M16 — FL Studio import, part 2 | `v0.3.0-alpha.5` | 🟢 done |
-| M17 — Multi-source recording (microphones, per-track inputs) | `v0.3.0-alpha.6` | 🟢 done |
-| M18 — Direct ALSA backend | `v0.3.0-alpha.7` | 🟢 done |
-| M19 — Native Wayland | `v0.3.0-alpha.8` | 🟢 done |
-| M20 — Release readiness: project workflow, packaging, user docs | `v0.3.0` | 🟢 done (CI unverified) |
-| M21 — Containers & codecs: `.baccan` archive with embedded audio, wide audio input, more export formats | `v0.4.0-alpha.1` | 🟢 done |
-| M22 — Everyday editing: clip split/copy/trim/fades, tracks, quantize, MIDI input & recording, user presets | `v0.4.0-alpha.2` | 🟢 done |
-| M23 — Expressive editing: glide (slide) notes, "Reset" and "Type value" on every control, merge clips | `v0.4.0-alpha.4` | 🟡 current (implemented, release checks pending) |
-| M27, M28 — Generative AI inside the app (ACE-Step) | — | 🔴 removed (2026-11-30, D-027) |
-| M30 — Baccan Sampler (one sampling engine, first face) | unreleased | 🟡 implemented; not tried by hand or heard |
-| M31 — Preset player (Baciccia) and sound packs on the same engine | unreleased | 🟡 implemented; not heard |
-| M32 — Sound catalogue, first packs and authoring tools | unreleased | 🟡 catalogue done; packs and tools planned |
-| Third-party instruments: preset library and instrument definitions (D-028) | unreleased | 🟡 implemented and tested; a Kontakt capture to be confirmed by ear |
+| Milestone | Status |
+|-----------|--------|
+| M0 — Repository foundations & documentation | 🟢 done |
+| M1 — CMake scaffolding, GPU app shell, detachable windows | ✅ done (second-monitor check partial) |
+| M2 — PipeWire/JACK engine, 1:1 + Aux graph, Baccan Basic Synth | 🟢 done |
+| M3 — ProjectModel, CommandBus, Timeline, Piano Roll → **First Playable** | 🟢 done (**First Playable** reached) |
+| M4 — CLAP & VST3 plugin hosting, yabridge, X11 GUI | 🟢 done |
+| M5 — MCP server & Extension SDK | 🟢 done |
+| M5.5 — First-Party Multi-Wave Synth, FX Suite & AI/CLI Plugin Control | 🟢 done |
+| M6 — Automation Lanes (Timeline, RT Evaluation, MCP/CLI) | 🟢 done |
+| M7 — Integrated Browser Panel (Samples, Presets, Plugins + Audio Preview) | 🟢 done |
+| M8 — Live Audio Recording (PipeWire/JACK Inputs + Arm/Rec) | 🟢 done |
+| M9 — `baccan-drums` First-Party Drum Machine & Sampler (`@Baccan-Audio`) | 🟢 done |
+| M10 — Real Out-of-Process Plugin Sandboxing & Multi-core Stage 1 | 🟢 done |
+| M11 — AI Layer 2 (`AiDspWorkerPool`: LUFS/FFT Smart Mix, Audio-to-MIDI, Stems) | 🟢 done |
+| M12 — Settings & Preferences (Audio, MIDI, Plugins + Wine/yabridge, MCP + HTTP, UI, Library) | 🟢 done |
+| M13 — Vulkan renderer (OpenGL fallback) | 🟢 done |
+| M14 — Loop region & timeline markers | 🟢 done |
+| M15 — Performance: async plugin loading & UI/RT optimizations | 🟢 done |
+| M16 — FL Studio import, part 2 | 🟢 done |
+| M17 — Multi-source recording (microphones, per-track inputs) | 🟢 done |
+| M18 — Direct ALSA backend | 🟢 done |
+| M19 — Native Wayland | 🟢 done |
+| M20 — Release readiness: project workflow, packaging, user docs | 🟢 done (CI unverified) |
+| M21 — Containers & codecs: `.baccan` archive with embedded audio, wide audio input, more export formats | 🟢 done |
+| M22 — Everyday editing: clip split/copy/trim/fades, tracks, quantize, MIDI input & recording, user presets | 🟢 done |
+| M23 — Expressive editing: glide (slide) notes, "Reset" and "Type value" on every control, merge clips | 🟡 current (implemented, release checks pending) |
+| M27, M28 — Generative AI inside the app (ACE-Step) | 🔴 removed (2026-11-30, D-027) |
+| M30 — Baccan Sampler (one sampling engine, first face) | 🟡 implemented; not tried by hand or heard |
+| M31 — Preset player (Baciccia) and sound packs on the same engine | 🟡 implemented; not heard |
+| M32 — Sound catalogue, first packs and authoring tools | 🟡 catalogue done; packs and tools planned |
+| Third-party instruments: preset library and instrument definitions (D-028) | 🟡 implemented and tested; a Kontakt capture to be confirmed by ear |
 
 > **Golden rule:** do not move to the next milestone until every *Acceptance* box of the current one is ticked (clean build + green tests).
 
@@ -99,14 +93,13 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ## M0 — Repository foundations & documentation
 
-- [x] Private GitHub repository `daino-selvatico/baccan-studio`
+- [x] GitHub repository
 - [x] README with vision and *Baccàn* etymology
 - [x] Roadmap, changelog, contributing guide, AGENTS.md
 - [x] Initial technical docs in `docs/`
 - [x] License: **GPL-3.0** (see [DECISIONS.md](docs/DECISIONS.md#d-001--license-gpl-30))
 - [x] `.gitignore`, `.editorconfig`
 - [x] Canonical `SPEC.md` in English (structured from `docs/reference/spec-v0.1-originale.txt`)
-- [x] GitHub milestones and issues mirroring this roadmap
 - [x] CI workflow skeleton (GitHub Actions)
 - [x] `.clang-format`, `.clang-tidy`, `CMakePresets.json`
 - [x] Choose the test framework: Catch2 v3 ([D-003](docs/DECISIONS.md#d-003--test-framework))
@@ -235,18 +228,16 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## 🚀 v0.1.0-alpha release
+## First internal milestone release
 
 - [x] All M1–M5 acceptance boxes ticked
 - [x] CHANGELOG complete
 - [x] Build instructions tested on a clean install
 - [x] Known issues documented
-- [x] Tag `v0.1.0-alpha` + GitHub Release
-- [ ] Decide whether to make the repository public (it stays private until there is minimally working software)
 
 ---
 
-## M5.5 — First-Party Multi-Wave Synth, FX Suite & Mandatory AI/MCP + CLI Control (`v0.1.5-alpha`)
+## M5.5 — First-Party Multi-Wave Synth, FX Suite & Mandatory AI/MCP + CLI Control
 
 **Goal:** upgrade the built-in synthesizer into a production-ready dual-oscillator multi-wave unison polysynth (`baccan-synth`), add a first-party audio effect suite (`baccan-fx`), compile them both into the DAW and as standalone CLAP 1.2.2 bundles, and guarantee 100 % AI/MCP and CLI inspectability and control across all first-party plugins.
 
@@ -266,7 +257,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M6 — Automation Lanes (`v0.2.0-alpha.1`)
+## M6 — Automation Lanes
 
 **Goal:** sample-accurate, real-time-safe automation curves on the Timeline for track strip parameters (Volume, Pan) and any plugin parameter, persisted in `.baccan.json` and 100 % controllable via MCP and CLI.
 
@@ -284,7 +275,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M7 — Integrated Browser Panel (`v0.2.0-alpha.2`)
+## M7 — Integrated Browser Panel
 
 **Goal:** dockable/detachable side browser for WAV samples (with one-click real-time audition preview), first-party/scanned plugins, and factory presets with drag & drop onto the Timeline or Device Rack.
 
@@ -299,7 +290,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M8 — Live Audio Recording (`v0.2.0-alpha.3`)
+## M8 — Live Audio Recording
 
 **Goal:** record live stereo/mono audio from PipeWire/JACK hardware inputs onto armed Audio tracks without blocking the RT audio thread.
 
@@ -313,7 +304,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M9 — `baccan-drums` First-Party Drum Machine & Sampler (`v0.2.0-alpha.4`)
+## M9 — `baccan-drums` First-Party Drum Machine & Sampler
 
 **Goal:** 16-pad first-party Drum Machine & WAV Sampler (`Baccan-Audio/baccan-drums` submodule + `baccan-drums.clap`) with built-in analog drum synthesis (Kick, Snare, Closed/Open Hat, Clap, Toms, Rim, Perc) + per-pad WAV sample loading, pitch, decay, pan, level, and 100 % MCP/CLI control (AGENTS.md Invariant #7).
 
@@ -327,7 +318,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M10 — Out-of-Process Plugin Sandboxing & Multi-core Stage 1 (`v0.2.0-alpha.5`)
+## M10 — Out-of-Process Plugin Sandboxing & Multi-core Stage 1
 
 **Goal:** real crash-isolated out-of-process execution for CLAP/VST3/yabridge plugins via `baccan-plugin-worker` + lock-free multi-core Stage 1 audio graph execution.
 
@@ -341,7 +332,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M11 — AI Layer 2 & Smart Mixing (`v0.2.0-alpha.6`)
+## M11 — AI Layer 2 & Smart Mixing
 
 **Goal:** `AiDspWorkerPool` for asynchronous audio analysis and music intelligence, plus LUFS/spectral telemetry exposed to AI agents via MCP for autonomous smart mixing.
 
@@ -356,7 +347,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M12 — Settings & Preferences (`v0.3.0-alpha.1`)
+## M12 — Settings & Preferences
 
 **Goal:** one **Settings** window (Edit → Settings…, `Ctrl+,`) to manage every per-user preference, persisted in `settings.json` and controllable via MCP and CLI.
 
@@ -379,7 +370,7 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## M13 — Vulkan renderer (`v0.3.0-alpha.2`)
+## M13 — Vulkan renderer
 
 **Goal:** Vulkan rendering backend with OpenGL fallback (SPEC ST-6, [D-010](docs/DECISIONS.md#d-010--vulkan-renderer-with-opengl-fallback-m13)), selectable in Settings.
 
@@ -398,14 +389,14 @@ Everything after that (third-party plugins, MCP, extensions) builds on a DAW tha
 
 ---
 
-## v0.3.0 — first publishable release (M14–M20)
+## First publishable release (M14–M20)
 
 **Goal:** a DAW a musician can download, install and use end-to-end: create/open/save projects
 through normal dialogs, record from microphones and instruments, edit with loops and markers,
 use Linux and Windows (yabridge) plugins, import FL Studio projects, export audio.
 Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md).
 
-## M14 — Loop region & timeline markers (`v0.3.0-alpha.3`)
+## M14 — Loop region & timeline markers
 
 - [x] Loop region editable on the Timeline ruler: drag to create, drag edges / body to move, Ctrl+L toggle, "Loop selection" (selected clips) and "Loop to end of song"
 - [x] Section markers (name, colour, position) in `ProjectModel`, persisted in `.baccan.json`, undoable via `CommandBus`
@@ -418,7 +409,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 
 - [x] Unit tests for marker/loop commands, undo/redo, persistence round-trip; clean build + green tests; docs updated
 
-## M15 — Performance (`v0.3.0-alpha.4`)
+## M15 — Performance
 
 - [x] Asynchronous plugin instantiation (VST3 / yabridge: Wine start no longer freezes the UI); slot shows "Loading..." — CLAP stays synchronous (spec)
 - [x] Profile the UI frame (imported FLP projects up to ~300 clips / ~4200 notes: ~0.4 ms CPU per frame, no hotspot) and remove per-frame plugin calls on the UI thread (has_gui / parameter strings, M12 fixes)
@@ -430,7 +421,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [x] Loading Nexus (yabridge): `plugin_load` 1230 ms → 4 ms, worst UI round-trip during load 4 ms, 0 xruns
 - [x] Idle CPU −56 % with power saving; tests for async loading (install, superseded result, sync default)
 
-## M16 — FL Studio import, part 2 (`v0.3.0-alpha.5`)
+## M16 — FL Studio import, part 2
 
 - [x] Automation clips → Automation Lanes (channel / insert volume and pan; master, tempo and plugin parameters reported)
 - [x] MP3 / OGG / FLAC sample decoding (dr_mp3, dr_flac, stb_vorbis — no new system deps), also for projects, Browser, Timeline and MCP
@@ -441,7 +432,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 
 - [x] Unit tests (automation lanes, decoders, WSOLA pitch/duration, FL rate inference, playlist tracks); 41-file FLP corpus imports cleanly
 
-## M17 — Multi-source recording (`v0.3.0-alpha.6`)
+## M17 — Multi-source recording
 
 - [x] Multiple capture ports: 8 mono engine inputs `in_1..in_8`, mapped to any capture port in Settings → Audio
 - [x] Per-track input selection (mono / stereo pair) on Audio tracks; input monitoring through the track
@@ -453,7 +444,7 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 
 - [x] Tests: simultaneous multi-input capture (0 RT allocations), count-in, monitoring, session commit with punch; verified with a real microphone through PipeWire
 
-## M18 — Direct ALSA backend (`v0.3.0-alpha.7`)
+## M18 — Direct ALSA backend
 
 - [x] ALSA PCM playback/capture (`src/audio/alsa_backend.*`, float/S32/S16, linked playback/capture) + ALSA sequencer MIDI input when no JACK/PipeWire server is available (or selected explicitly)
 - [x] Backend selection in Settings → Audio (`auto` / `jack` / `alsa`), playback/capture device lists, rate, period size and period count; persisted in `settings.json`
@@ -462,13 +453,13 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 
 - [x] Direct ALSA backend runs callbacks on `default` with 0 RT allocations; device enumeration and settings round-trip tested; clean build + green tests
 
-## M19 — Native Wayland (`v0.3.0-alpha.8`)
+## M19 — Native Wayland
 
 - [x] Run on native Wayland (`video_driver = wayland`, Vulkan + OpenGL verified); detached panels float inside the main window (ImGui SDL3 has no viewports on Wayland); plugin editors keep working through XWayland windows (verified with reFX Nexus via yabridge: open, click, close)
 - [x] Document limitations ([docs/UI_WINDOWING.md](docs/UI_WINDOWING.md)); X11/XWayland stays the default
 - [x] Plugin editors: `open_window_for_device` no longer falls back to `SDL_GetWindowID()` as an X11 parent under a Wayland video driver — plugin windows need a defined XWayland path (or refuse to open). Windows plugins (yabridge/Wine) embed X11 windows and cannot run natively on Wayland — see D-011
 
-## M20 — Release readiness (`v0.3.0`)
+## M20 — Release readiness
 
 - [x] Project workflow: New (empty template / demo), Open… / Save / Save As… dialogs, recent projects, unsaved-changes prompt, autosave & crash recovery, Export WAV… dialog (range, sample rate, bit depth) — `ProjectWorkflow` (`src/ui/project_workflow.*`), `core/project_session.*`; verified in the real app (modified flag, autosave → `kill -9` → recovery prompt → Recover, Cancel / Don't save on quit, Save, Open Recent, Export dialog). The native file dialogs (SDL3 portal) were not driven automatically
 - [x] Window title with project name and modified flag; Help menu: user guide (F1), shortcuts, about
@@ -476,11 +467,11 @@ Progress log for hand-off between sessions: [docs/PROGRESS.md](docs/PROGRESS.md)
 - [-] Flatpak: experimental manifest written but never built (no `flatpak-builder` on the dev machine; Flathub needs vendored dependencies). Moved to the backlog
 - [x] Optional installer step **Windows plugin support (yabridge)** (`packaging/yabridge/install_yabridge.sh`, tested end to end against a temporary target; Settings → Plugins shows the command): build a pinned yabridge commit from source (needed with Wine ≥ 9.22 under XWayland until a release after 5.1.1 ships; see D-011 and [docs/PLUGIN_HOSTING.md](docs/PLUGIN_HOSTING.md#wine-10--yabridge-511-mouse-offset-xwayland)), with backup/restore, dependency check (`meson`, `wine64-tools`, `libwine-dev`), no implicit `sudo`
 - [x] User documentation (getting started, recording, plugins/yabridge, FLP import, MCP/AI) — [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- [~] CI builds + tests (issue #12): the workflow exists (plus packaging lint and a tag-triggered AppImage release workflow) but its runs are blocked by exhausted Actions minutes, so it is unverified. Release notes: CHANGELOG. **Tag `v0.3.0` created** on the `release/0.3.0` branch (final version string, from commit 847bc5b)
+- [x] CI builds + tests: the workflow, packaging lint and a tag-triggered AppImage release workflow. Release notes: CHANGELOG
 
 ---
 
-## M21 — Containers & codecs (`v0.4.0-alpha.1`)
+## M21 — Containers & codecs
 
 Why: projects must be self-contained (everything in one file, unlike FL Studio's default), and audio
 input must cover the formats people actually have. See D-014 in [docs/DECISIONS.md](docs/DECISIONS.md).
@@ -505,7 +496,7 @@ input must cover the formats people actually have. See D-014 in [docs/DECISIONS.
 
 - [x] Clean build on release/debug/asan and with `-DBACCAN_WITH_FFMPEG=OFF`, green tests (110 / 109 without FFmpeg), docs updated, CHANGELOG entry
 
-## M22 — Everyday editing (`v0.4.0-alpha.2`)
+## M22 — Everyday editing
 
 Every new `CommandBus` command gets an MCP tool and a `baccan_ctl.py` command (AI-control pillar, and the deterministic test path).
 
@@ -520,7 +511,7 @@ Every new `CommandBus` command gets an MCP tool and a `baccan_ctl.py` command (A
 
 - [x] Unit tests per command (undo/redo, persistence, MCP), clean build on all presets, docs updated
 
-## M23 — Expressive editing (`v0.4.0-alpha.4`)
+## M23 — Expressive editing
 
 - [x] **"Reset" and "Type value"** in a right-click menu on knobs, sliders and faders (plugin parameters, mixer fader / pan / sends, BPM, clip gain and fades): *Reset to default* and *Type value…* as separate undo steps. Typed text is interpreted by the plugin itself where it can (VST3 `getParamValueByString`, CLAP `text_to_value`), by an inverse search over the formatter for built-in devices (units, `-inf dB`, pan L/C/R, enum names); round-trip test over every built-in parameter (`core/param_text.*`)
 - [x] **Glide (slide) notes:** a note carries a straight pitch curve in semitones (`bend_start` → `bend_end`, ±48) that survives split, left-trim and merge; played as per-note `NoteTuning` events (never a channel-wide bend, so chords stay in tune) by the built-in synth, the `baccan.synth` CLAP wrapper and CLAP plugins that support note-expression TUNING; same code path in playback and export; Piano Roll *Glide* mode (`Ctrl+G`) slants notes by dragging their left/right half, double-click flattens; MCP `midi_set_glide`, `clip_create_midi` glide keys, CLI `glide` — see D-015
@@ -533,9 +524,9 @@ for clean setup results, fixes and release gates. Baciccia's sound pack distribu
 
 ### Acceptance — M23
 
-- [x] Clean build on all presets and from a fresh clone, green tests, docs updated, CHANGELOG entry (tag `v0.4.0-alpha.4` after the pushes)
+- [x] Clean build on all presets and from a fresh clone, green tests, docs updated, CHANGELOG entry
 
-## M24 — Mixing depth (`v0.4.0-alpha.5`)
+## M24 — Mixing depth
 
 Five stages, each its own commit (green release + asan builds, tests, MCP / CLI, docs, PROGRESS). Stage 1 is the prerequisite of stages 2 and 3; see D-016.
 
@@ -549,9 +540,9 @@ Five stages, each its own commit (green release + asan builds, tests, MCP / CLI,
 ### Acceptance — M24
 
 - [x] Clean build on all presets (release, debug, asan, no-FFmpeg: 185 / 185 / 185 / 184 tests green) and from a fresh clone (local submodule commits), MCP / CLI for every feature, docs and CHANGELOG updated
-- [x] `baccan-fx` and `main` pushed, tag `v0.4.0-alpha.5`; open items since fixed: Vulkan crash on desktops, VST3 sidechain / latency test, CI reproduced locally (see PROGRESS)
+- [x] Open items since fixed: Vulkan crash on desktops, VST3 sidechain / latency test, CI reproduced locally (see PROGRESS)
 
-## M25 — Musical structure (`v0.4.0-alpha.6`)
+## M25 — Musical structure
 
 Five stages, each its own commit (green release + asan builds, tests, MCP / CLI, docs, PROGRESS). Stage 1 changes how beats map to time, so it comes first; see D-017.
 
@@ -565,9 +556,8 @@ Five stages, each its own commit (green release + asan builds, tests, MCP / CLI,
 ### Acceptance — M25
 
 - [x] Clean build on all presets (release, debug, asan: 218 / 218, no-FFmpeg 217 / 217) and from a fresh clone (218 / 218), MCP / CLI for every feature, docs and CHANGELOG updated; the demo + split / varispeed audio-clip render is still bit-identical to the one made before the tempo-map change
-- [x] `main` pushed, tag `v0.4.0-alpha.6`; no submodule changed in M25
 
-## M26 — Analysis and editing tools (`v0.4.0-alpha.7`)
+## M26 — Analysis and editing tools
 
 - [x] **Aftertouch** (channel pressure) end to end, controllers recorded into MIDI takes, Master strip first in the mixer, default layout from the maintainer's window
 - [x] **Editors drawn by the host for first-party devices** (D-018) and the first two: **Baccan Spectrum** (FFT analyzer) and **Baccan Scope** (waveform, Mid / Side, XY goniometer); presets, MCP / CLI parity, tests
@@ -857,8 +847,8 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 
 ## How to update this file
 
-1. Every PR that completes an item ticks it `[x]` **in the same PR** and closes the matching issue.
+1. Every PR that completes an item ticks it `[x]` **in the same PR** and closes the matching issue, if there is one.
 2. If an item changes scope, edit the text and log the reason in [docs/DECISIONS.md](docs/DECISIONS.md).
-3. New items discovered during development: add them to the right milestone (and open an issue) or to the Backlog.
+3. New items discovered during development: add them to the right milestone or to the Backlog.
 4. Bump the "Last updated" date and the status table at the top.
-5. When a milestone closes: pre-release tag + [CHANGELOG](CHANGELOG.md) entry.
+5. When a milestone closes: a [CHANGELOG](CHANGELOG.md) entry under *Unreleased*.

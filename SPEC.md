@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | Canonical — supersedes the original Italian draft ([docs/reference/spec-v0.1-originale.txt](docs/reference/spec-v0.1-originale.txt)) |
-| **Target release** | v0.1.0-alpha |
+| **First target** | The first milestone release (M0–M5) |
 | **Audience** | Human contributors and AI development agents |
 | **Planning** | [ROADMAP.md](ROADMAP.md) · **Decisions** [docs/DECISIONS.md](docs/DECISIONS.md) |
 
@@ -67,13 +67,13 @@ From Genoese *baccàn*: both "racket / sonic energy" and, in Ligurian maritime t
 4. play back through PipeWire/JACK, adjusting synth parameters, faders and pan;
 5. save, reopen, and export the song to WAV.
 
-### 2.2 In scope for v0.1.0-alpha
+### 2.2 In scope for the first milestone release (M0–M5)
 
 GPU app shell with detachable panels · JACK/PipeWire engine · 1:1 + Aux routing · built-in synth and effects · Timeline, MIDI clips, audio clips (WAV in RAM), Piano Roll · undo/redo · project save/load · WAV export · CLAP and VST3 hosting with X11 GUIs (incl. yabridge) · out-of-process IPC skeleton · MCP server (Layer 1) · Extension SDK v1.
 
-### 2.3 Out of scope for v0.1.0-alpha
+### 2.3 Out of scope for the first milestone release
 
-Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Browser view · audio recording · multi-core graph execution · automation lanes · native Wayland · packaging. Tracked in the ROADMAP backlog ([D-007](docs/DECISIONS.md#d-007--scope-of-v010-alpha)).
+Direct ALSA backend · full plugin sandbox · AI Layer 2 implementation · Browser view · audio recording · multi-core graph execution · automation lanes · native Wayland · packaging. Tracked in the ROADMAP backlog ([D-007](docs/DECISIONS.md#d-007--scope-of-the-first-milestone-release-m0m5)).
 
 ---
 

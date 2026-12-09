@@ -9,7 +9,7 @@
 >
 > Study only, dated 2026-11-30. Nothing in the application was changed.
 >
-> - Measurements use the release build of the main checkout (`build/release/baccan-studio`, RelWithDebInfo, 0.4.0-alpha, built 2026-11-30 17:51).
+> - Measurements use the release build of the main checkout (`build/release/baccan-studio`, RelWithDebInfo, built 2026-11-30 17:51).
 > - Images, mockups and the prototype are in [ui-study/](ui-study/).
 > - Each claim is marked **measured**, **read in the code** or **researched**. Researched claims come from primary sources, linked in §4.
 

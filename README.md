@@ -8,7 +8,7 @@
 
 Write, record, mix and master with a GPU-accelerated interface, a real-time safe audio engine, the plugins you already own, and an AI-ready control interface.
 
-![status](https://img.shields.io/badge/status-alpha-orange) ![platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational) ![license](https://img.shields.io/badge/license-GPL--3.0-green) ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
+![status](https://img.shields.io/badge/status-early%20release-orange) ![platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational) ![license](https://img.shields.io/badge/license-GPL--3.0-green) ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 
 [Features](#features) •
 [Install](#install) •
@@ -32,7 +32,7 @@ It is built **for Linux first**, in C++20, rather than ported to it. It borrows 
 - from **FL Studio**, flexible windows: every main view and every plugin editor can be detached into its own native window, across as many monitors as you have;
 - from **Bitwig and Ableton**, a tidy mixer: every track has exactly one channel strip, and shared effects live on Aux returns fed by pre- or post-fader sends.
 
-> **Alpha software.** Baccan Studio works and is used to make music, but it is young: expect rough edges, and file-format changes between versions. Keep backups of projects you care about.
+> **Early release (0.1.0).** Baccan Studio works and is used to make music, but it is young: expect rough edges, and file-format changes between versions. Keep backups of projects you care about.
 
 ## Features
 

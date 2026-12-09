@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-studio
-    VERSION 0.4.0
+    VERSION 0.1.0
     DESCRIPTION "Open-source Linux DAW"
     HOMEPAGE_URL "https://github.com/Baccan-Audio/baccan-studio"
     LANGUAGES C CXX)
 
-set(BACCAN_VERSION_SUFFIX "alpha" CACHE STRING "Pre-release suffix appended to the version (empty = final release)")
+set(BACCAN_VERSION_SUFFIX "" CACHE STRING "Pre-release suffix appended to the version (empty = final release)")
 if(BACCAN_VERSION_SUFFIX)
     set(BACCAN_VERSION_FULL "${PROJECT_VERSION}-${BACCAN_VERSION_SUFFIX}")
 else()
