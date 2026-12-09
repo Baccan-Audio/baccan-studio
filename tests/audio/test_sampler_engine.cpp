@@ -1040,7 +1040,7 @@ TEST_CASE("Sampler: a zone's velocity sensitivity replaces the instrument's and 
     const AudioPtr audio = constant(48000, 1.0F);
     Zone z = zone_for(audio);
     z.velocity_track = 0.8F;
-    for (const auto [scale, expected] : {std::pair{1.0F, 0.2F + 0.8F * 0.25F}, std::pair{0.5F, 0.6F + 0.4F * 0.25F},
+    for (const auto& [scale, expected] : {std::pair{1.0F, 0.2F + 0.8F * 0.25F}, std::pair{0.5F, 0.6F + 0.4F * 0.25F},
                                          std::pair{0.0F, 1.0F}}) {
         Rig rig;
         rig.settings.velocity_amount = 0.0F;

@@ -179,7 +179,7 @@ TEST_CASE("WAV: extensible files decode to their sound, unknown formats never to
         return file;
     };
     for (const bool extensible : {false, true}) {
-        for (const auto [format, bits] : {std::pair<std::uint16_t, std::uint16_t>{1, 16}, {1, 24}, {1, 32}, {3, 32}}) {
+        for (const auto& [format, bits] : {std::pair<std::uint16_t, std::uint16_t>{1, 16}, {1, 24}, {1, 32}, {3, 32}}) {
             INFO("format " << format << ", " << bits << " bit, extensible " << extensible);
             const auto audio = load_audio_file(write("a.wav", format, bits, extensible));
             REQUIRE(audio != nullptr);
