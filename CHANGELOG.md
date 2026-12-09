@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- The website calls 0.1.0 an early release, as the README does, instead of alpha.
+- New screenshots of the current interface in the README and on the website (and its social card),
+  taken from the Scrapyard Orbit demo song by `tools/take_screenshots.py`, offscreen and silent.
+  `BACCAN_PIANO_ROLL=<track>:<clip>` opens a clip in the Piano Roll for such scripted runs.
+
 ## [0.1.0] - 2026-12-09
 
 The first public release. Baccan Studio is young: it is used to make music, but expect rough edges

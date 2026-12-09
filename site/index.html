@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Baccan Studio — a free, native Linux DAW</title>
-<meta name="description" content="Baccan Studio is a free, open-source digital audio workstation built for Linux: detachable windows, a tidy mixer, CLAP, VST3 and Windows plugins, FL Studio import and an MCP server for AI assistants. Alpha software.">
+<meta name="description" content="Baccan Studio is a free, open-source digital audio workstation built for Linux: detachable windows, a tidy mixer, CLAP, VST3 and Windows plugins, FL Studio import and an MCP server for AI assistants. Early release (0.1.0).">
 <meta name="theme-color" content="#0b0d11">
 <link rel="canonical" href="https://baccan-audio.github.io/baccan-studio/">
 <meta property="og:site_name" content="Baccan Studio">
@@ -32,11 +32,12 @@
   "applicationCategory": "MultimediaApplication",
   "applicationSubCategory": "Digital audio workstation",
   "operatingSystem": "Linux",
-  "description": "A free, open-source, native digital audio workstation for Linux (alpha).",
+  "description": "A free, open-source, native digital audio workstation for Linux (early release, 0.1.0).",
   "license": "https://www.gnu.org/licenses/gpl-3.0.html",
   "url": "https://baccan-audio.github.io/baccan-studio/",
   "downloadUrl": "https://github.com/Baccan-Audio/baccan-studio/releases",
   "codeRepository": "https://github.com/Baccan-Audio/baccan-studio",
+  "softwareVersion": "0.1.0",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" }
 }
 </script>
@@ -161,6 +162,8 @@ h3 { font-family: var(--display); }
 @media (max-width: 900px) { .split, .split.flip { grid-template-columns: 1fr; gap: 28px; } .split.flip .text { order: 0; } .split + .split { margin-top: 56px; } }
 .split > *, .dl > *, .cards > *, .grid > *, .docs > * { min-width: 0; }
 .pic { margin: 0; border-radius: 12px; border: 1px solid var(--line); overflow: hidden; background: var(--bg-2); box-shadow: 0 24px 60px -28px rgba(0,0,0,.8); }
+.pic.narrow { max-width: 360px; justify-self: center; }
+.pic.narrow img { width: 100%; }
 .pic figcaption { padding: 10px 16px; font-size: 13.5px; color: var(--dim); border-top: 1px solid var(--line); background: var(--surface); }
 .text h3 { font-size: 26px; letter-spacing: -.015em; margin: 0 0 6px; }
 .text .tagline { margin: 0 0 14px; color: var(--amber-hi); font: 500 14px var(--mono); }
@@ -264,7 +267,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
 <main id="main">
 <header class="hero" id="top">
   <div class="wrap">
-    <span class="eyebrow">Free &amp; open source · Linux · Alpha</span>
+    <span class="eyebrow">Free &amp; open source · Linux · Early release 0.1.0</span>
     <h1>Take the helm<br>of your <span class="accent">sound.</span></h1>
     <p class="lead">Baccan Studio is a native digital audio workstation for Linux. Write, record, mix and master with a GPU-accelerated interface, a real-time safe audio engine and the plugins you already own.</p>
     <div class="cta">
@@ -275,7 +278,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
     </div>
     <p class="fine">GPL-3.0 · PipeWire / JACK / ALSA · Linux x86_64</p>
     <div class="shot reveal">
-      <img src="assets/main.webp" width="1600" height="972" alt="Baccan Studio's main window showing the browser, timeline, piano roll, mixer and device rack open on the demo song">
+      <img src="assets/main.webp" width="1600" height="972" alt="Baccan Studio's main window showing the Browser, Timeline, Mixer and Inspector open on the Scrapyard Orbit demo song">
     </div>
     <ul class="facts">
       <li><b>Detachable windows</b><span>Every view and plugin editor can become its own window.</span></li>
@@ -328,7 +331,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
           <li><strong>Record</strong> several inputs at once, with count-in, punch and input monitoring.</li>
         </ul>
       </div>
-      <figure class="pic reveal"><img src="assets/timeline.webp" width="732" height="484" alt="The Timeline with two instrument tracks and two Aux returns" loading="lazy"><figcaption>The Timeline: instrument clips, Aux returns, loop region.</figcaption></figure>
+      <figure class="pic reveal"><img src="assets/timeline.webp" width="988" height="524" alt="The Timeline with drums, bass, stabs, lead, arp and pad tracks, section markers and the loop region" loading="lazy"><figcaption>The Timeline: instrument clips, section markers, loop region.</figcaption></figure>
     </div>
 
     <div class="split flip">
@@ -342,7 +345,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
           <li><strong>Built-in instruments</strong>: a multi-wave synth and a 16-pad drum machine.</li>
         </ul>
       </div>
-      <figure class="pic reveal"><img src="assets/piano-roll.webp" width="575" height="484" alt="The Piano Roll with a lead melody and its velocity lane" loading="lazy"><figcaption>The Piano Roll with its velocity lane.</figcaption></figure>
+      <figure class="pic reveal"><img src="assets/piano-roll.webp" width="988" height="524" alt="The Piano Roll with a lead melody, a glide and its velocity lane" loading="lazy"><figcaption>The Piano Roll with its velocity lane.</figcaption></figure>
     </div>
 
     <div class="split">
@@ -357,7 +360,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
           <li><strong>Freeze, bounce and stem export</strong>.</li>
         </ul>
       </div>
-      <figure class="pic reveal"><img src="assets/mixer.webp" width="732" height="376" alt="The Mixer with two instrument strips, two Aux returns and the Master" loading="lazy"><figcaption>The Mixer: strips, sends, Aux returns and the Master.</figcaption></figure>
+      <figure class="pic reveal"><img src="assets/mixer.webp" width="988" height="368" alt="The Mixer with the Master, six instrument strips and an Aux return, each with its effects and sends" loading="lazy"><figcaption>The Mixer: the Master, strips with their effects and sends, Aux returns.</figcaption></figure>
     </div>
 
     <ul class="grid">
@@ -385,7 +388,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
           <li>User presets work for every plugin, third-party ones included.</li>
         </ul>
       </div>
-      <figure class="pic reveal"><img src="assets/device-rack.webp" width="575" height="376" alt="The Device Rack showing the parameters of the built-in multi-wave synth" loading="lazy"><figcaption>The Device Rack, here with the built-in multi-wave synth.</figcaption></figure>
+      <figure class="pic narrow reveal"><img src="assets/inspector.webp" width="332" height="446" alt="The Inspector showing the editor of the built-in Multi-Wave Synth: presets, A/B compare and the oscillator with its waveform" loading="lazy"><figcaption>The Inspector, here with the built-in Multi-Wave Synth.</figcaption></figure>
     </div>
   </div>
 </section>
@@ -417,7 +420,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
 <section id="status">
   <div class="wrap">
     <p class="kicker">Where it stands</p>
-    <h2>Honest about being alpha.</h2>
+    <h2>Honest about being an early release.</h2>
     <p class="sub">Baccan Studio is used to make music, and it is also young. Here is what to expect.</p>
     <div class="status">
       <div class="card reveal">
@@ -473,7 +476,7 @@ footer .links { display: flex; gap: 8px 22px; flex-wrap: wrap; }
   <div class="wrap center">
     <p class="kicker">Download</p>
     <h2>Get Baccan Studio.</h2>
-    <p class="sub">Free, with no account and no installer. Baccan Studio is alpha software for Linux x86_64.</p>
+    <p class="sub">Free, with no account and no installer. Baccan Studio 0.1.0 is an early release for Linux x86_64.</p>
     <div class="dl">
       <div class="card">
         <h3>AppImage <span class="tag">Linux x86_64</span></h3>
@@ -515,7 +518,7 @@ cmake --build --preset release
         <div class="a"><p>Often, yes. Windows VST3 plugins such as Kontakt or Nexus run through Wine and <a href="https://github.com/robbert-vdh/yabridge">yabridge</a>; Baccan finds your Wine prefixes and registers the plugins for you. Results depend on the plugin and on your Wine and yabridge versions, and some combinations have known quirks (see the <a href="https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/USER_GUIDE.md#4-plugins-clap-vst3-windows-plugins">user guide</a>).</p><p>Native Linux CLAP and VST3 plugins need nothing extra. VST2 plugins are not supported.</p></div>
       </details>
       <details>
-        <summary>What does “alpha” mean here?</summary>
+        <summary>What does “early release” mean here?</summary>
         <div class="a"><p>It works and it is used to make music, but features are still arriving, rough edges are expected and the project file format may change between versions. Keep backups of projects you care about.</p></div>
       </details>
       <details>
