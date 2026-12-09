@@ -1,14 +1,11 @@
 name: Pages
 
 # Publishes the project website (site/) to GitHub Pages.
-#
-# Not active yet: it only runs on demand. When the repository goes public, enable Pages
-# (Settings -> Pages -> Source: GitHub Actions) and uncomment the push trigger below.
 on:
   workflow_dispatch:
-  # push:
-  #   branches: [main]
-  #   paths: ["site/**", ".github/workflows/pages.yml"]
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/pages.yml"]
 
 permissions:
   contents: read

@@ -62,10 +62,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # the first-party plugins are submodules (baccan-synth / -fx / -drums); while they are
-          # private add a token with read access as the SUBMODULES_TOKEN secret
+          # the first-party plugins are submodules (baccan-synth / -fx / -drums)
           submodules: recursive
-          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
 
       - name: Check for CMake project
         id: guard

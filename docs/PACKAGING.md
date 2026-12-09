@@ -86,6 +86,4 @@ pin can be dropped.
 
 Tagging `vX.Y.Z` runs `.github/workflows/release.yml`, which builds the AppImage and attaches it to
 the GitHub release. The AppImage build was reproduced in an Ubuntu 24.04 container (the same steps
-as the workflow) and the result starts and renders with Vulkan on the host; the first run of the
-workflow itself on GitHub still needs the `SUBMODULES_TOKEN` secret while the plugin repositories
-are private.
+as the workflow) and the result starts and renders with Vulkan on the host.
