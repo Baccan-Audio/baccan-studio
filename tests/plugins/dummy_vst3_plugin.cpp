@@ -542,7 +542,7 @@ public:
         *info = {};
         std::snprintf(info->vendor, sizeof(info->vendor), "%s", "Baccan Test Suite");
         std::snprintf(info->url, sizeof(info->url), "%s",
-                      "https://github.com/daino-selvatico/baccan-studio");
+                      "https://github.com/Baccan-Audio/baccan-studio");
         std::snprintf(info->email, sizeof(info->email), "%s", "test@baccan.studio");
         return kResultOk;
     }

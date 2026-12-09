@@ -45,8 +45,15 @@ and tests load synchronously.
 
 ## ClapHost / Vst3Host
 
-- Lifecycle: load → init → activate(sample_rate, block_size) → process → deactivate → destroy (destruction via graveyard, never on the RT thread).
+- Lifecycle: load → init → activate(sample_rate, block_size) → process → deactivate → destroy.
+  Before a slot or a track is retired, the graph owner closes the native editor. The RT thread
+  acknowledges the change through the graveyard; the graph owner, not the maintenance worker,
+  finalizes retired hosted plugins. A full queue defers retirement to a later block.
 - Note and parameter events delivered with the processing block.
+- CLAP audio buffers follow the declared layout (up to 32 ports and 64 total channels per direction).
+  The main output feeds the stereo strip (a mono output is duplicated) and the first mono/stereo
+  auxiliary input on effects can receive the sidechain. Other inputs receive silence and auxiliary
+  outputs are discarded. These buffers are allocated before activation; they do not add graph routes.
 - Plugin state (`clap_plugin_state` / `IComponent::getState`) saved in the project as a base64 blob.
 
 ## PluginWindow and X11 GUIs

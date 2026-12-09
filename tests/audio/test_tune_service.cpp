@@ -13,6 +13,7 @@
 #include <fstream>
 #include <memory>
 #include <numbers>
+#include <semaphore>
 #include <thread>
 
 using baccan::audio::TuneService;
@@ -72,9 +73,10 @@ TEST_CASE("tune service analyses in the background and caches", "[tune][service]
     TempDir dir("baccan_tune_service_test");
     const auto buf = melody();
     {
-        TuneService service(options(dir.path));
         std::atomic<int> woken{0};
-        service.set_wake_callback([&] { ++woken; });
+        std::binary_semaphore first_wake{0};
+        TuneService service(options(dir.path));
+        service.set_wake_callback([&] { if (++woken == 1) { first_wake.release(); } });
         CHECK(service.status(buf, 1.0).state == TuneState::None);
 
         const TuneStatus first = service.request(buf, 1.0);
@@ -85,6 +87,8 @@ TEST_CASE("tune service analyses in the background and caches", "[tune][service]
         REQUIRE(done.result != nullptr);
         CHECK_FALSE(done.from_disk_cache);
         CHECK(done.progress == 1.0F);
+        // The worker publishes the result and signals idle just before invoking the wake callback.
+        REQUIRE(first_wake.try_acquire_for(5s));
         CHECK(woken.load() == 1);
         const auto& edit = *done.result->seed;
         REQUIRE(edit.notes.size() == 2);

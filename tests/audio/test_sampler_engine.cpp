@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -1048,4 +1049,30 @@ TEST_CASE("Sampler: a zone's velocity sensitivity replaces the instrument's and 
         rig.on(60, 0.5F);
         CHECK(rig.render(100).l[50] == Approx(expected).margin(0.002));
     }
+}
+
+TEST_CASE("Sampler: non-finite MIDI expressions and interpolator fractions stay in bounds",
+          "[audio][sampler][rt]") {
+    const AudioPtr audio = constant(48000, 0.5F);
+    Rig rig;
+    rig.load(audio, zone_for(audio));
+    rig.on(60, 0.8F);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    rig.engine.pitch_bend(0, nan);
+    rig.engine.controller(0, 1, nan);
+    rig.engine.channel_pressure(0, nan);
+    rig.engine.note_tuning(0, 60, nan);
+    const Audio rendered = rig.render(256);
+    for (float sample : rendered.l) {
+        CHECK(std::isfinite(sample));
+    }
+
+    const SincTables& tables = SincTables::get();
+    std::array<float, 2 * kMaxKernelHalf> samples{};
+    samples.fill(0.25F);
+    float out_l = 0.0F;
+    float out_r = 0.0F;
+    sinc_read(tables.bank_for(1.0), static_cast<double>(nan), samples.data(), samples.data(), out_l, out_r);
+    CHECK(std::isfinite(out_l));
+    CHECK(std::isfinite(out_r));
 }

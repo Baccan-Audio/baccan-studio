@@ -8,10 +8,14 @@ Graveyard::~Graveyard() {
     stop_maintenance_thread();
 }
 
-std::size_t Graveyard::drain() noexcept {
+std::size_t Graveyard::drain() noexcept { return drain_queue(queue_); }
+
+std::size_t Graveyard::drain_owner() noexcept { return drain_queue(owner_queue_); }
+
+std::size_t Graveyard::drain_queue(Queue& queue) noexcept {
     std::size_t count = 0;
     GarbageItem item;
-    while (queue_.try_pop(item)) {
+    while (queue.try_pop(item)) {
         if (item.ptr != nullptr && item.destroy != nullptr) {
             item.destroy(item.ptr);
             ++count;
@@ -43,6 +47,7 @@ void Graveyard::stop_maintenance_thread() noexcept {
         worker_.join();
     }
     drain();
+    drain_owner();
 }
 
 } // namespace baccan::audio

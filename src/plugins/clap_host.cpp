@@ -73,7 +73,7 @@ ClapHost::ClapHost() noexcept {
     host_.host_data = this;
     host_.name = kAppName;
     host_.vendor = "Baccan Studio";
-    host_.url = "https://github.com/daino-selvatico/baccan-studio";
+    host_.url = "https://github.com/Baccan-Audio/baccan-studio";
     host_.version = kVersionString;
     host_.get_extension = &ClapHost::host_get_extension;
     host_.request_restart = &ClapHost::host_request_restart;
@@ -204,25 +204,58 @@ bool ClapHost::init_plugin(std::string_view binary_path, std::string_view plugin
             plugin_->get_extension(plugin_, CLAP_EXT_LATENCY));
     }
 
-    // M24: an effect with a second, non-main input audio port has a sidechain input.
-    sidechain_port_ = false;
-    if (kind_ == audio::DeviceKind::AudioEffect && plugin_->get_extension != nullptr) {
-        const auto* ports = static_cast<const clap_plugin_audio_ports_t*>(
-            plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS));
-        if (ports != nullptr && ports->count != nullptr && ports->get != nullptr &&
-            ports->count(plugin_, true) >= 2U) {
-            clap_audio_port_info_t info{};
-            if (ports->get(plugin_, 1, true, &info) && (info.flags & CLAP_AUDIO_PORT_IS_MAIN) == 0U &&
-                (info.channel_count == 1U || info.channel_count == 2U)) {
-                sidechain_port_ = true;
-                sidechain_channels_ = info.channel_count;
-            }
-        }
+    if (!init_audio_ports()) {
+        return false;
     }
-
     cache_parameters();
     activate(48000.0, 1024); // also reads the plugin's latency
     return true;
+}
+
+bool ClapHost::init_audio_ports() {
+    const auto* ports = plugin_->get_extension != nullptr
+        ? static_cast<const clap_plugin_audio_ports_t*>(plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS))
+        : nullptr;
+    if (ports != nullptr && (ports->count == nullptr || ports->get == nullptr)) {
+        return false;
+    }
+
+    const auto prepare = [&](AudioPorts& direction, bool input) {
+        // Older Baccan CLAP binaries did not advertise ports but expected stereo I/O. Keep that
+        // fallback only when the extension is absent; a declared count of zero is respected.
+        direction.count = ports != nullptr ? ports->count(plugin_, input) : 1U;
+        if (direction.count > kMaxAudioPorts) {
+            return false;
+        }
+        std::uint32_t total = 0;
+        for (std::uint32_t index = 0; index < direction.count; ++index) {
+            clap_audio_port_info_t info{};
+            if (ports == nullptr) {
+                info.channel_count = 2;
+            } else if (!ports->get(plugin_, index, input, &info)) {
+                return false;
+            }
+            if (info.channel_count == 0 || info.channel_count > kMaxAudioChannels - total ||
+                (index != 0 && (info.flags & CLAP_AUDIO_PORT_IS_MAIN) != 0U)) {
+                return false;
+            }
+            auto& buffer = direction.buffers[index];
+            buffer.channel_count = info.channel_count;
+            buffer.data32 = direction.channels.data() + total;
+            total += info.channel_count;
+
+            if (input && index != 0 && sidechain_port_ == 0 && kind_ == audio::DeviceKind::AudioEffect &&
+                info.channel_count <= 2) {
+                sidechain_port_ = index;
+            }
+        }
+        direction.scratch.resize(static_cast<std::size_t>(total) * kMaxFrames);
+        for (std::uint32_t channel = 0; channel < total; ++channel) {
+            direction.channels[channel] = direction.scratch.data() + channel * kMaxFrames;
+        }
+        return true;
+    };
+    return prepare(audio_inputs_, true) && prepare(audio_outputs_, false);
 }
 
 void ClapHost::cache_parameters() noexcept {
@@ -266,7 +299,7 @@ void ClapHost::activate(double sample_rate, std::uint32_t max_frames) noexcept {
     }
     deactivate();
     sample_rate_ = sample_rate > 1000.0 ? sample_rate : 48000.0;
-    max_frames_ = std::clamp(max_frames, 1U, 4096U);
+    max_frames_ = std::clamp(max_frames, 1U, kMaxFrames);
     if (plugin_->activate(plugin_, sample_rate_, 1, max_frames_)) {
         activated_ = true;
         if (plugin_->start_processing != nullptr) {
@@ -373,12 +406,12 @@ void ClapHost::format_param(std::uint32_t param_id, float normalized, char* buf,
 }
 
 void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
-    if (plugin_ == nullptr || !activated_ || ctx.out_l == nullptr || ctx.out_r == nullptr ||
+    if (plugin_ == nullptr || !processing_ || ctx.out_l == nullptr || ctx.out_r == nullptr ||
         ctx.nframes == 0) {
         return;
     }
 
-    const std::uint32_t nframes = std::min<std::uint32_t>(ctx.nframes, 4096U);
+    const std::uint32_t nframes = std::min(ctx.nframes, max_frames_);
 
     // Build pre-allocated input event list (changed parameters + block note events).
     rt_event_count_ = 0;
@@ -533,38 +566,43 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
         return true;
     };
 
-    const float* src_l = ctx.in_l != nullptr ? ctx.in_l : ctx.out_l;
-    const float* src_r = ctx.in_r != nullptr ? ctx.in_r : ctx.out_r;
-    std::copy_n(src_l, nframes, scratch_in_l_.data());
-    std::copy_n(src_r, nframes, scratch_in_r_.data());
-
-    std::array<float*, 2> in_ch{{scratch_in_l_.data(), scratch_in_r_.data()}};
-    std::array<float*, 2> out_ch{{ctx.out_l, ctx.out_r}};
-
-    clap_audio_buffer_t in_buf{};
-    in_buf.data32 = in_ch.data();
-    in_buf.channel_count = 2;
-
-    clap_audio_buffer_t out_buf{};
-    out_buf.data32 = out_ch.data();
-    out_buf.channel_count = 2;
-
-    // M24: second input port = sidechain key (silence when the strip has no key assigned)
-    std::array<clap_audio_buffer_t, 2> in_bufs{};
-    in_bufs[0] = in_buf;
-    std::array<float*, 2> sc_ch{{scratch_sc_l_.data(), scratch_sc_r_.data()}};
-    std::uint32_t in_count = 1;
-    if (sidechain_port_) {
-        if (ctx.sidechain_l != nullptr && ctx.sidechain_r != nullptr) {
-            std::copy_n(ctx.sidechain_l, nframes, scratch_sc_l_.data());
-            std::copy_n(ctx.sidechain_r, nframes, scratch_sc_r_.data());
-        } else {
-            std::fill_n(scratch_sc_l_.data(), nframes, 0.0F);
-            std::fill_n(scratch_sc_r_.data(), nframes, 0.0F);
+    for (std::uint32_t index = 0; index < audio_inputs_.count; ++index) {
+        auto& port = audio_inputs_.buffers[index];
+        const float* left = nullptr;
+        const float* right = nullptr;
+        if (index == 0) {
+            left = ctx.in_l != nullptr ? ctx.in_l : ctx.out_l;
+            right = ctx.in_r != nullptr ? ctx.in_r : ctx.out_r;
+        } else if (index == sidechain_port_) {
+            left = ctx.sidechain_l;
+            right = ctx.sidechain_r;
         }
-        in_bufs[1].data32 = sc_ch.data();
-        in_bufs[1].channel_count = sidechain_channels_;
-        in_count = 2;
+        port.constant_mask = 0;
+        if (left == nullptr || right == nullptr) {
+            for (std::uint32_t ch = 0; ch < port.channel_count; ++ch) {
+                std::fill_n(port.data32[ch], nframes, 0.0F);
+            }
+        } else if (port.channel_count == 1) {
+            for (std::uint32_t frame = 0; frame < nframes; ++frame) {
+                port.data32[0][frame] = 0.5F * left[frame] + 0.5F * right[frame];
+            }
+        } else {
+            std::copy_n(left, nframes, port.data32[0]);
+            std::copy_n(right, nframes, port.data32[1]);
+            for (std::uint32_t ch = 2; ch < port.channel_count; ++ch) {
+                std::fill_n(port.data32[ch], nframes, 0.0F);
+            }
+        }
+    }
+    for (std::uint32_t index = 0; index < audio_outputs_.count; ++index) {
+        audio_outputs_.buffers[index].constant_mask = 0;
+    }
+    if (audio_outputs_.count != 0) {
+        auto& main = audio_outputs_.buffers[0];
+        main.data32[0] = ctx.out_l;
+        if (main.channel_count >= 2) {
+            main.data32[1] = ctx.out_r;
+        }
     }
 
     clap_event_transport_t tp{};
@@ -578,14 +616,17 @@ void ClapHost::process(const audio::ProcessContext& ctx) noexcept {
     proc.steady_time = steady_time_;
     proc.frames_count = nframes;
     proc.transport = &tp;
-    proc.audio_inputs = in_bufs.data();
-    proc.audio_inputs_count = in_count;
-    proc.audio_outputs = &out_buf;
-    proc.audio_outputs_count = 1;
+    proc.audio_inputs = audio_inputs_.count != 0 ? audio_inputs_.buffers.data() : nullptr;
+    proc.audio_inputs_count = audio_inputs_.count;
+    proc.audio_outputs = audio_outputs_.count != 0 ? audio_outputs_.buffers.data() : nullptr;
+    proc.audio_outputs_count = audio_outputs_.count;
     proc.in_events = &in_events;
     proc.out_events = &out_events;
 
     plugin_->process(plugin_, &proc);
+    if (audio_outputs_.count != 0 && audio_outputs_.buffers[0].channel_count == 1 && ctx.out_l != ctx.out_r) {
+        std::copy_n(ctx.out_l, nframes, ctx.out_r);
+    }
     steady_time_ += nframes;
 }
 

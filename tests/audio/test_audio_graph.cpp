@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <thread>
 
 using namespace baccan::audio;
 using Catch::Approx;
@@ -128,6 +129,70 @@ TEST_CASE("AudioGraph atomic plan swap retires removed tracks to Graveyard with 
     REQUIRE(graveyard.drain() >= 2);
     REQUIRE(graph.find_strip(t1) != nullptr);
     REQUIRE(graph.find_strip(t2) == nullptr);
+}
+
+TEST_CASE("Plugin editor closes on the graph owner before retirement; destruction stays on that thread",
+          "[audio][graph][plugins]") {
+    struct Probe final : AudioDevice {
+        explicit Probe(std::thread::id& destroyed) : destroyed(destroyed) {}
+        ~Probe() override { destroyed = std::this_thread::get_id(); }
+        const char* id() const noexcept override { return "test.plugin"; }
+        const char* name() const noexcept override { return "Test plugin"; }
+        const char* format_name() const noexcept override { return "clap"; }
+        DeviceKind kind() const noexcept override { return DeviceKind::AudioEffect; }
+        void activate(double, std::uint32_t) noexcept override {}
+        void reset() noexcept override {}
+        void process(const ProcessContext&) noexcept override {}
+        std::uint32_t param_count() const noexcept override { return 0; }
+        ParamInfo param_info(std::uint32_t) const noexcept override { return {}; }
+        float get_param_normalized(std::uint32_t) const noexcept override { return 0; }
+        void set_param_normalized(std::uint32_t, float) noexcept override {}
+        void format_param(std::uint32_t, float, char*, std::size_t) const noexcept override {}
+        void detach_gui() noexcept override { detached = true; }
+        std::thread::id& destroyed;
+        bool detached = false;
+    };
+
+    std::thread::id destroyed;
+    const auto owner = std::this_thread::get_id();
+    AudioGraph graph;
+    Graveyard graveyard;
+    auto device = std::make_unique<Probe>(destroyed);
+    const auto* probe = device.get();
+    const auto track = graph.add_track(TrackKind::Audio, "FX");
+    REQUIRE(graph.set_track_insert(track, 0, std::move(device)));
+    graph.swap_pending_plan_rt(graveyard);
+    int closed = 0;
+    graph.set_before_device_retired([&](AudioDevice& retiring) {
+        CHECK(&retiring == probe);
+        CHECK(std::this_thread::get_id() == owner);
+        CHECK_FALSE(probe->detached);
+        ++closed;
+    });
+    SECTION("replacing a slot") { REQUIRE(graph.set_track_insert(track, 0, nullptr)); }
+    SECTION("sync removing a track") { graph.sync_from_project(baccan::core::ProjectModel{}); }
+    REQUIRE(closed == 1);
+    CHECK(probe->detached);
+    CHECK(destroyed == std::thread::id{});
+
+    // Saturate the owner lane with harmless markers. The active plan must retain the retired
+    // plugin until the next callback can hand it to the owner, not fall back to the worker lane.
+    int marker = 0;
+    const auto ignore = [](void*) noexcept {};
+    while (graveyard.retire_item({&marker, ignore, true})) {}
+    reset_rt_alloc_violations();
+    {
+        const ScopedRtAudioGuard guard;
+        graph.swap_pending_plan_rt(graveyard);
+    }
+    CHECK(rt_alloc_violations() == 0);
+    std::thread([&] { graveyard.drain(); }).join();
+    CHECK(destroyed == std::thread::id{});
+    CHECK(graveyard.drain_owner() > 0);
+    CHECK(destroyed == std::thread::id{});
+    graph.swap_pending_plan_rt(graveyard);
+    CHECK(graveyard.drain_owner() == 1);
+    CHECK(destroyed == owner);
 }
 
 TEST_CASE("AudioGraph multi-core Stage 1 matches single-core bit-identically with 0 RT allocations",

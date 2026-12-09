@@ -2,6 +2,7 @@
 
 #include "audio/player_service.hpp"
 #include "core/command_bus.hpp"
+#include "core/sound_setup.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -28,6 +29,7 @@ struct PlayerContext {
     core::CommandBus& bus;
     audio::player::PlayerService& service;
     SoundFolders folders;
+    core::SoundSetup& setup; ///< optional verified sound libraries (player_sound_*)
     PlayerEditorOpener open_editor;
 };
 

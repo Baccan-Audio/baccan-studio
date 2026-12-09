@@ -7,6 +7,7 @@
 #include "core/command_bus.hpp"
 #include "core/sound_catalog.hpp"
 #include "core/sound_library.hpp"
+#include "core/sound_setup.hpp"
 #include "ui/panel.hpp"
 
 #include <array>
@@ -57,6 +58,10 @@ public:
                      std::function<void(const std::filesystem::path&)> add);
     /// Looks through the folders again, on a worker thread; `update` takes the result.
     void rescan();
+    /// The verified libraries *Get sounds...* offers (none: the button is not shown). It must outlive the view.
+    void set_sound_setup(core::SoundSetup* setup) noexcept { setup_ = setup; }
+    /// Opens the *Get sounds* window (as its button does).
+    void open_downloads() noexcept { downloads_wanted_ = true; }
     [[nodiscard]] const core::LibraryScan& library() const noexcept { return library_; }
     /// The catalogue the folders are listed with (default: the application's). It must outlive the view.
     void set_catalog(const core::SoundCatalog& catalog) noexcept {
@@ -77,7 +82,8 @@ public:
     /// Loads into the shown player; into a new track when there is none.
     void load(const audio::player::Source& source);
     void show_tab(Tab tab) noexcept { wanted_tab_ = tab; }
-    /// A section by name (sound, map, about) or a category of the browser; anything else is ignored.
+    /// A section by name (sound, map, about), the Get sounds window (downloads) or a category of the
+    /// browser; anything else is ignored.
     void show(std::string_view view);
     void set_search(std::string_view text) noexcept;
     /// As if `file` (an `.sfz` or a pack's `pack.json`) was picked in *Open file...*; taken up by
@@ -127,6 +133,9 @@ private:
     void open_dialog(bool folder);
 
     void draw_browser(float width, float height);
+    /// The install line under the browser, and the *Get sounds* window with its confirmation.
+    void draw_setup_status();
+    void draw_downloads();
     void draw_library_rows();
     void draw_row(std::size_t index, const std::string& label);
     /// The instruments of `indices` as a tree of libraries.
@@ -173,6 +182,13 @@ private:
     std::uint32_t switched_ = 0; ///< see `take_switched_track`
     std::uint64_t generation_ = 0;
     std::uint64_t seen_job_ = 0; ///< the last finished load that was taken up
+    core::SoundSetup* setup_ = nullptr;
+    std::uint64_t seen_installs_ = 0;   ///< `SoundSetup::installed_count()` when last rescanned
+    std::uint64_t seen_setup_job_ = 0;  ///< the last ended install whose outcome was shown
+    bool downloads_wanted_ = false;
+    core::SoundDownloadList downloads_; ///< read when the window opens
+    std::string confirm_id_;            ///< the library whose download is being confirmed
+    std::string setup_error_;
     std::filesystem::path pack_to_add_; ///< a pack opened as a file: its folder joins once it loads
     std::uint64_t pack_job_ = 0;
     Tab tab_ = Tab::Sound;

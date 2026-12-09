@@ -2,6 +2,7 @@
 #include "audio/audio_graph.hpp"
 #include "audio/device_editing.hpp"
 #include "audio/devices/device.hpp"
+#include "audio/rt_alloc_guard.hpp"
 #include "baccan_fx/fx_suite_dsp.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_io.hpp"
@@ -206,8 +207,8 @@ TEST_CASE("Sidechain: CommandBus rules, deletion, persistence", "[core][m24][sid
            bad.find_track(b)->inserts[0]->sidechain_track_id == 0));
 }
 
-TEST_CASE("CLAP hosting: a plugin with a second input port gets the sidechain key",
-          "[plugins][m24][sidechain]") {
+TEST_CASE("CLAP hosting: all ports have buffers without routing auxiliary output to the mix",
+          "[plugins][m24][sidechain][clap-ports]") {
     auto host = baccan::plugins::ClapHost::create(BACCAN_TEST_SIDECHAIN_CLAP,
                                                   "org.baccan.test.clap_sidechain_fx");
     REQUIRE(host != nullptr);
@@ -235,11 +236,18 @@ TEST_CASE("CLAP hosting: a plugin with a second input port gets the sidechain ke
             ctx.sidechain_l = key.data();
             ctx.sidechain_r = key.data();
         }
-        host->process(ctx);
+        audio::reset_rt_alloc_violations();
+        {
+            audio::ScopedRtAudioGuard rt;
+            host->process(ctx);
+        }
+        CHECK(audio::rt_alloc_violations() == 0U);
+        CHECK(out_r[n - 1] == Approx(out_l[n - 1]));
         return out_l[n - 1];
     };
-    CHECK(run(false) == Approx(0.4F));         // key port fed with silence: untouched
-    CHECK(run(true) == Approx(0.04F));         // the key opens the duck
+    CHECK(run(false) == Approx(0.4F)); // key port fed with silence; no auxiliary output in the mix
+    CHECK(run(true) == Approx(0.04F)); // the key opens the duck
+    CHECK(run(false) == Approx(0.4F)); // no input leaks from the previous block
 }
 
 TEST_CASE("VST3 hosting: an auxiliary input bus is the sidechain and the latency is reported",

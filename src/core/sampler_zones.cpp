@@ -2,6 +2,7 @@
 
 #include "core/sample_processing.hpp"
 #include "core/sfz_import.hpp"
+#include "core/utf8.hpp"
 #include "core/wav_smpl.hpp"
 
 #include <nlohmann/json.hpp>
@@ -85,13 +86,8 @@ void set_instrument_audio_budget_for_tests(std::size_t bytes) noexcept { audio_b
 void sanitize_sound(SoundReference& sound) {
     const auto text = [](std::string& s, std::size_t most) {
         std::erase_if(s, [](unsigned char c) { return c < 0x20 && c != '\n' && c != '\t'; });
-        if (s.size() > most) {
-            std::size_t cut = most;
-            while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U) {
-                --cut; // not inside a UTF-8 character
-            }
-            s.resize(cut);
-        }
+        s = text_to_utf8(s);
+        truncate_utf8(s, most);
     };
     const auto list = [&text](std::vector<std::string>& v, std::size_t entries, std::size_t most) {
         if (v.size() > entries) {

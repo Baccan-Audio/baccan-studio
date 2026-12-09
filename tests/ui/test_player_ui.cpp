@@ -11,12 +11,14 @@
 #include "core/app_settings.hpp"
 #include "core/command_bus.hpp"
 #include "core/project_session.hpp"
+#include "core/sound_setup.hpp"
 
 #include <baccan_sampler/player_parameters.hpp>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <array>
@@ -436,3 +438,35 @@ TEST_CASE("Player window: categories first, then instruments, then their presets
     CHECK(h.view.item_rect(h.item("Low Bass")));
 }
 
+
+TEST_CASE("Player window: Get sounds lists verified libraries, and an installed one joins the browser",
+          "[ui][player][setup]") {
+    baccan::test::TempDir source{"player-ui-download"};
+    const auto fixture = baccan::test::write_sound_download_fixture(source.path);
+    const fs::path manifest = baccan::test::write_text(
+        source.path / "downloads.json", nlohmann::json{{"format", 1}, {"libraries", {fixture.library}}}.dump());
+    core::SoundSetup setup; // outlives the view
+    Harness h;
+    setup.set_files(fs::path(BACCAN_SOURCE_DIR) / "tools" / "setup_baciccia.py", manifest);
+    setup.set_packs_dir(h.dir.path / "packs");
+    h.view.set_sound_setup(&setup);
+    h.frames(3);
+    const std::size_t before = h.view.library().items.size();
+
+    h.view.open_downloads();
+    h.frames(2);
+    const ImGuiWindow* popup = ImGui::FindWindowByName("Get sounds");
+    REQUIRE(popup != nullptr);
+    CHECK(popup->Active);
+
+    REQUIRE(setup.start("fixture", fixture.zip).empty());
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((setup.busy() || h.view.scanning() || h.view.library().items.size() == before) &&
+           std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        h.frame();
+    }
+    INFO(h.view.message());
+    CHECK(h.view.library().items.size() == before + 1U);
+    CHECK(h.view.message().find("Installed") != std::string::npos);
+}

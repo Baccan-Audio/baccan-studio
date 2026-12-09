@@ -254,10 +254,14 @@ bool ProjectWorkflow::apply_load(const LoadRequest& request, std::optional<core:
 }
 
 void ProjectWorkflow::load_async(LoadRequest request, Done done) {
+    const auto load = [](const LoadRequest& item, std::string& error) {
+        return item.kind == LoadKind::Recover ? core::load_trusted_recovery_snapshot(item.file, &error)
+                                              : core::load_project_file(item.file, &error);
+    };
     if (!background()) {
         io_.wait_idle();
         std::string err;
-        auto loaded = core::load_project_file(request.file, &err);
+        auto loaded = load(request, err);
         const bool ok = apply_load(request, std::move(loaded), err);
         if (done) {
             done(ok, ok ? std::string{} : d_.status);
@@ -272,9 +276,9 @@ void ProjectWorkflow::load_async(LoadRequest request, Done done) {
         "project_open", request.kind == LoadKind::Recover ? "Recovering project" : "Opening project", name));
     ++opening_;
     opening_name_ = name;
-    io_.post([this, request = std::move(request), job, done = std::move(done)]() mutable {
+    io_.post([this, request = std::move(request), job, done = std::move(done), load]() mutable {
         std::string err;
-        auto loaded = std::make_shared<std::optional<core::ProjectModel>>(core::load_project_file(request.file, &err));
+        auto loaded = std::make_shared<std::optional<core::ProjectModel>>(load(request, err));
         if (loaded->has_value()) {
             // What is left must happen on the UI thread: creating the project's plugins.
             job->set_label(request.kind == LoadKind::Recover ? "Recovering project: creating its plugins"
@@ -908,7 +912,7 @@ void ProjectWorkflow::check_recovery() {
 
 bool ProjectWorkflow::recover_autosave(const core::AutosaveInfo& info, std::string& error) {
     io_.wait_idle();
-    auto loaded = core::load_project_file(info.project_file, &error);
+    auto loaded = core::load_trusted_recovery_snapshot(info.project_file, &error);
     if (!loaded.has_value()) {
         return false;
     }

@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -136,9 +137,10 @@ struct GraphPlan {
     /// M25: tempo / signature map the audio thread converts with (D-017); immutable once compiled.
     core::TempoMap tempo{120.0};
 
-    /// Objects removed in this topology revision; pushed to the Graveyard by the RT thread as soon
-    /// as this plan replaces the previous plan.
+    /// Objects removed in this topology revision; pushed to the Graveyard by the RT thread once
+    /// this plan replaces the previous plan. A full queue is retried next block.
     std::vector<GarbageItem> retire_on_activate;
+    std::size_t retire_cursor = 0; ///< RT only (once active)
 
     /// A clip that was just muted: if it is under the playhead when this plan starts playing, the
     /// held notes of its track are released (their note-offs went with the clip).
@@ -178,6 +180,11 @@ public:
     /// Non-RT: synchronizes tracks, devices, parameters, sends and timeline clips from `project`
     /// while preserving live `ChannelStrip` and `AudioDevice` instances when IDs match.
     void sync_from_project(const core::ProjectModel& project);
+
+    /// Graph owner thread: close any native editor while the device is still alive.
+    void set_before_device_retired(std::function<void(AudioDevice&)> callback) {
+        before_device_retired_ = std::move(callback);
+    }
 
     /// Non-RT (Baccan Tune): who renders pitch-edited clips while playing. Without one (offline
     /// renders, tests) `sync_from_project` renders them itself before it returns.
@@ -371,7 +378,10 @@ private:
     /// Third-party plugins: the value a parameter had before the project first set it (restored when
     /// the project stops setting it, e.g. on undo). Main thread.
     std::map<const AudioDevice*, std::map<std::uint32_t, float>> origin_params_;
+    bool prepare_device_retirement(AudioDevice* dev);
     void retire_device(std::unique_ptr<AudioDevice> dev);
+    void retire_strip(std::unique_ptr<ChannelStrip> strip);
+    std::function<void(AudioDevice&)> before_device_retired_;
     [[nodiscard]] static bool should_load_async(std::string_view plugin_id);
 
     bool async_loading_ = false;
@@ -390,6 +400,7 @@ private:
     RtThreadPool rt_pool_;
 
     GraphPlan* active_plan_ = nullptr;
+    GraphPlan* plan_waiting_for_retirement_ = nullptr; ///< RT owns it until the graveyard has room
     std::atomic<GraphPlan*> pending_plan_{nullptr};
     std::array<std::atomic<std::uint32_t>, kMaxOverrides> lane_overrides_{};
     bool was_playing_rt_ = false;

@@ -114,7 +114,10 @@ Macros and factory presets are `baccan.player`'s parameters (`plugin_*` tools). 
 | `player_library` | instruments of the sound folders by name and category (`category`, `query`), counts per category, refused packs with the reason | `list [WORDS] [--category C]` |
 | `player_load`, `player_status` | load by path, or by the shown or file name (new track without `track_id`); returns credits and differences | `load PATH [ID]`, `load --name NAME`, `status` |
 | `player_load_preset` | an instrument's own preset | `preset TRACK NAME` |
-| `player_open_editor` | show the window (`sound`, `map`, `about`, or a browser category) | `open TRACK [VIEW]` |
+| `player_open_editor` | show the window (`sound`, `map`, `about`, `downloads` for *Get sounds*, or a browser category) | `open TRACK [VIEW]` |
+| `player_sound_downloads` | verified libraries that can be installed: authors, licence, sizes, `available` / `installed` / `conflict`; nothing is downloaded | `downloads` |
+| `player_sound_install` | download (or read a local `archive`), verify SHA-256 and install one library; needs `consent: true`; not an undo step (user data, not the project) | `install ID --yes [--archive ZIP]` |
+| `player_sound_status` / `player_sound_cancel` | follow or stop the install (cancelling removes its temporary files) | `install-status`, `install-cancel` |
 
 `player credits` prints who made the loaded sounds and what they ask.
 

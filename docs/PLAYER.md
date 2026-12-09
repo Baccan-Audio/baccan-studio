@@ -79,6 +79,50 @@ A folder with a `pack.json` is a pack. Elsewhere every `.sfz` is listed; the fir
 root names the library. Folders called `modules`, `mappings`, `includes`, `controls`, `maps` or
 `keymaps` hold fragments and are passed over. **Sounds are never kept in git.**
 
+### Add sounds on a fresh install
+
+A fresh build or AppImage does not download instrument audio automatically. The catalogue becomes
+playable as you install libraries.
+
+**In the application:** select **Get sounds...** under Baciccia's browser. The window lists the
+verified libraries with their licence and download size. **Install...** shows the authors, the
+source URL, the destination folder and the free space needed, and downloads nothing until you
+select **Download and install**. A progress bar under the browser shows the download and unpacking,
+with **Cancel**; a cancelled or failed install leaves nothing behind. The library appears in the
+browser when it is done. The same is available over MCP (`player_sound_downloads`,
+`player_sound_install` with `consent: true`, `player_sound_status`, `player_sound_cancel`) and the
+CLI (`baccan_ctl.py player downloads`, `player install ID --yes`). The application runs the same
+setup helper as a separate process, so **Python 3.10 or newer must be installed**; when it is
+missing or older, the install is refused with that reason. The helper and its manifest are read only
+from `<prefix>/share/baccan-studio/baciccia/` next to the installed program (or from the source tree
+when the program runs from its own build folder). If a cancelled install does not stop within
+20 seconds it is killed, and a hidden `.baciccia-*` folder may remain in the packs folder: delete it.
+
+**From a terminal**, the setup helper does not need Studio to be running. From the repository root:
+
+```bash
+python3 tools/setup_baciccia.py list
+python3 tools/setup_baciccia.py install rubner-double-bass
+```
+
+`list` shows the available CC0 libraries. **Rubner Double Bass** (bowed and pizzicato, D. Smolken)
+uses a 265 MB pinned upstream archive and needs about 554 MB of free space during setup.
+**Osiris Piano**, **Black and Blue Basses**, **Virtuosity Drums** and **VSCO 2 CE** are also available.
+The helper shows the source and destination and asks for consent; pass `--yes` only when you
+intend to install without prompting. Use `--archive /path/to/archive.zip` for offline setup:
+that ZIP must match the same [pinned manifest](../assets/sound-catalog/downloads.json) and is
+verified before extraction. Existing user folders are not replaced. The CMake install also includes
+`setup_baciccia.py` and its manifest under `<prefix>/share/baccan-studio/baciccia/` by default.
+
+For other libraries, obtain a sound pack or compatible SFZ from its publisher. See
+[Sound Sources](SOUND_SOURCES.md) for options and licences. Keep the directory structure intact
+so programs can find their samples, and keep the licence and credits files.
+
+Put the extracted library under `$XDG_DATA_HOME/baccan-studio/packs` (default
+`~/.local/share/baccan-studio/packs`), or use **Add folder...** in Baciccia and select the library's
+folder. Use **Rescan** after copying a library into an already watched folder. Select a discovered
+sound, or use **Open file...** to verify a particular `.sfz` or `pack.json` directly.
+
 ## What a project keeps
 
 The zones, **the decoded files they use** (embedded in `.baccan` like every sample) and the sound's
@@ -156,7 +200,8 @@ licence**; a pack that lacks any of them for any sample is refused as a whole, w
   `root_key` or `loop` the WAV file's own (`smpl` chunk) apply. Unknown fields refuse the pack.
 - Paths are relative and stay inside the folder (no `..`, no absolute paths, no links that lead out).
 
-There is no downloader or file hash list yet (M32).
+The [optional setup helper](#add-sounds-on-a-fresh-install) installs curated SFZ libraries using
+pinned archive hashes. It does not yet manage arbitrary `pack.json` distributions.
 
 ## SFZ
 
@@ -265,4 +310,5 @@ its files still decoded as silence (fixed since).
 - Opening a project, the saved audio is read on the main thread.
 - Not reproduced: release samples, legato, filters and LFOs per region, controller modulation.
 - The catalogue covers the listed CC0 libraries at their pinned commits only, which must already be on the
-  computer: no downloader of packs, no authoring tools (M32).
+  computer. The optional setup helper installs the curated downloads; not every catalogued library
+  is available this way yet, and pack authoring tools are still pending (M32).

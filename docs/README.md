@@ -27,6 +27,7 @@
 | [SETTINGS.md](SETTINGS.md) | Settings window: audio/MIDI backend, plugins + Wine/yabridge, MCP transports (HTTP), UI, library |
 | [FLP_IMPORT.md](FLP_IMPORT.md) | FL Studio `.flp` import: mapping, limits, file-format notes |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | System dependencies, build, tests, tooling, CI |
+| [PUBLICATION_AUDIT.md](PUBLICATION_AUDIT.md) | Fresh setup, release hardening, tracked files and remaining publication checks |
 | [AUDIT.md](AUDIT.md) | Pre-publication audit: what was checked and fixed, and what is still open |
 | [AUDIT_2.md](AUDIT_2.md) | Second pre-publication audit (27 November 2026): findings by severity, what was run, what is still open |
 | [AUDIT_MCP.md](AUDIT_MCP.md) | MCP and command line coverage audit: can a client do everything a person can, and what is still open |

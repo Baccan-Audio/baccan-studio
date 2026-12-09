@@ -7,6 +7,29 @@ Pre-releases follow the `v0.1.0-alpha.N` scheme (one per milestone, see [ROADMAP
 
 ## [Unreleased]
 
+### Baciccia sound setup
+
+- Optional setup helper installs the CC0 Rubner Double Bass, Osiris Piano, Black and Blue Basses,
+  Virtuosity Drums and VSCO 2 CE directly from their pinned upstream archives or from the same ZIPs
+  offline. Checksums, explicit consent, source credits and installation outside Git.
+
+### Publication hardening
+
+- Optional MCP HTTP now requires a bearer token (`BACCAN_MCP_HTTP_TOKEN`). Unix socket and stdio clients are unchanged.
+- Downloaded build dependencies, linuxdeploy and the AppImage runtime are checked against pinned SHA-256 digests. GitHub Actions are pinned to commit SHAs.
+- Source installs include and locate the SDL3 runtime when built from source; AppImage build and release publication have separate permissions.
+- The CLAP host supplies preallocated buffers for all declared audio ports, keeping auxiliary outputs out of the stereo mix.
+- Native plugin windows close before slot replacement or track removal, and retired hosted plugins are destroyed on the graph owner thread.
+- Received containers must embed their audio. Legacy text projects can only resolve audio within
+  their folder; private autosave recovery still resolves the user's recording paths.
+- Extracted audio uses a SHA-256 cache key instead of CRC32 and is staged in unique temporary files.
+- SFZ parsing avoids repeated scans of long opcode lines, bounds MIDI control values before integer conversion, keeps sample symlinks inside the library root, and converts non-UTF-8 metadata to UTF-8.
+- Sampler and EQ DSP guard non-finite MIDI expressions and interpolator fractions, flush denormals, prevent program retirement overflow, and allow `baccan-fx.clap` to link under sanitizers.
+- Fixed a `PlayerView` use-after-free during parameter drags; discarded stale audio-edit results and pending Sampler dialog results across project reloads; ordered recording capture flags; stopped wake callbacks and workers before `SDL_Quit()`.
+- Deduplicated ALSA card choices in Settings, hid the Dear ImGui demo in Release builds, updated `baccan-plugin-worker --version` and repository URLs.
+- Documented manual sound setup for Baciccia and the outstanding downloadable pack work.
+- **Get sounds in Baciccia:** the verified CC0 libraries can be installed from the player window (with a consent step showing authors, licence, source, destination and space needed), over MCP (`player_sound_downloads`, `player_sound_install`, `player_sound_status`, `player_sound_cancel`) and with `baccan_ctl.py player downloads | install | install-status | install-cancel`. The app runs the same verified setup helper in its own process (Python 3 needed); progress is shown, cancel removes temporary files, and an installed library joins the browser.
+
 ### Limiter follow-ups
 
 - **Typed values over MCP are exact for the Baccan Limiter:** `value_text` "5 ms" sets 5.0 ms (it was the nearest step of the

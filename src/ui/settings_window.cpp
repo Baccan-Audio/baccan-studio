@@ -312,14 +312,17 @@ void SettingsWindow::refresh_ports() {
     playback_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::AudioPlayback);
     capture_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::AudioCapture);
     midi_ports_ = host_.engine.list_ports(audio::AudioEngine::PortKind::MidiSource);
-    alsa_play_.clear();
+    std::vector<audio::AlsaChoice> raw_play;
     for (const auto& d : audio::AlsaBackend::list_pcm_devices(false)) {
-        alsa_play_.push_back(audio::describe_alsa_pcm(d.name, d.description));
+        raw_play.push_back(audio::describe_alsa_pcm(d.name, d.description));
     }
-    alsa_cap_.clear();
+    alsa_play_ = audio::simplify_alsa_list(raw_play, true);
+
+    std::vector<audio::AlsaChoice> raw_cap;
     for (const auto& d : audio::AlsaBackend::list_pcm_devices(true)) {
-        alsa_cap_.push_back(audio::describe_alsa_pcm(d.name, d.description));
+        raw_cap.push_back(audio::describe_alsa_pcm(d.name, d.description));
     }
+    alsa_cap_ = audio::simplify_alsa_list(raw_cap, true);
     ports_loaded_ = true;
 }
 
@@ -1012,8 +1015,8 @@ void SettingsWindow::draw_mcp() {
         host_.mark_dirty();
         host_.apply_mcp();
     }
-    help_marker("Streamable HTTP endpoint POST /mcp and legacy SSE endpoint GET /sse. Only "
-                "loopback connections with a loopback Host/Origin are accepted.");
+    help_marker("HTTP requires BACCAN_MCP_HTTP_TOKEN in the application's environment. "
+                "Clients must send it as an Authorization: Bearer header. Only loopback is accepted.");
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0F);
     if (ImGui::InputInt("Port", &http_port_edit_, 0)) {
         http_port_edit_ = std::clamp(http_port_edit_, 1024, 65535);
@@ -1032,7 +1035,8 @@ void SettingsWindow::draw_mcp() {
                            static_cast<unsigned>(host_.mcp.http_port()));
         char snippet[256];
         std::snprintf(snippet, sizeof(snippet),
-                      "{ \"mcpServers\": { \"baccan\": { \"url\": \"http://127.0.0.1:%u/mcp\" } } }",
+                      "{ \"mcpServers\": { \"baccan\": { \"url\": \"http://127.0.0.1:%u/mcp\", "
+                      "\"headers\": { \"Authorization\": \"Bearer <your token>\" } } } }",
                       static_cast<unsigned>(host_.mcp.http_port()));
         ImGui::TextDisabled("Client config:");
         ImGui::TextUnformatted(snippet);
@@ -1041,8 +1045,9 @@ void SettingsWindow::draw_mcp() {
             ImGui::SetClipboardText(snippet);
         }
     } else if (m.http_enabled) {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger),
-                           "Not listening (port %u busy?)", static_cast<unsigned>(m.http_port));
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().danger), "Not listening");
+        ImGui::TextWrapped("Check BACCAN_MCP_HTTP_TOKEN (32–256 URL-safe characters) and port %u.",
+                           static_cast<unsigned>(m.http_port));
     }
     ImGui::EndDisabled();
 }

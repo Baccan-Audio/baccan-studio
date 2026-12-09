@@ -12,6 +12,7 @@
 #include "core/project_io.hpp"
 #include "core/sample_library.hpp"
 #include "core/sound_library.hpp"
+#include "core/sound_setup.hpp"
 #include "core/project_model.hpp"
 #include "core/asset_cache.hpp"
 #include "core/frame_profiler.hpp"
@@ -284,6 +285,7 @@ struct AppShell::Impl {
     AudioEditorView* audio_editor = nullptr;
     SamplerView* sampler_view = nullptr;
     audio::player::PlayerService player_service{command_bus}; ///< the preset player (window and MCP)
+    core::SoundSetup sound_setup; ///< Baciccia's verified library downloads (window and MCP)
     PlayerView* player_view = nullptr;
     std::unique_ptr<audio::AutomationRecorder> automation_recorder;
     std::unique_ptr<audio::MidiLearn> midi_learn;
@@ -320,7 +322,9 @@ struct AppShell::Impl {
     bool reset_layout_requested = false;
     bool show_about = false;
     bool show_shortcuts = false;
+#ifndef NDEBUG
     bool show_imgui_demo = false;
+#endif
     bool settings_dirty = false;
     std::string status_banner;
     std::uint64_t undo_steps_dropped = 0; ///< as last told to the user
@@ -718,6 +722,22 @@ void AppShell::Impl::init_imgui() {
 }
 
 void AppShell::Impl::shutdown() {
+    set_ui_events_enabled(false);
+    mcp_server.set_wake_callback(nullptr);
+    tune_service.set_wake_callback(nullptr);
+    tune_renderer.set_wake_callback(nullptr);
+    tempo_stretch.set_wake_callback(nullptr);
+    audio_edit.set_wake_callback(nullptr);
+    player_service.set_wake_callback(nullptr);
+    sound_setup.shutdown(); // stops a running download; its temporary files are removed
+    if (player_view != nullptr) {
+        player_view->set_wake_callback(nullptr);
+    }
+    if (workflow != nullptr) {
+        workflow->shutdown();
+    }
+    background_tasks().join_all();
+    after_frame_queue().drop();
     settings_window.reset(); // joins background scan / yabridge jobs
     mcp_server.stop_http_server();
     mcp_server.stop();
@@ -881,8 +901,9 @@ void AppShell::Impl::apply_mcp_settings() {
     }
     if (m.http_enabled) {
         if (!mcp_server.is_http_running() || mcp_server.http_port() != m.http_port) {
-            if (!mcp_server.start_http_server(m.http_port)) {
-                std::fprintf(stderr, "baccan: MCP HTTP port %u unavailable\n",
+            if (!mcp_server.start_http_server(m.http_port, env_or_empty("BACCAN_MCP_HTTP_TOKEN"))) {
+                std::fprintf(stderr, "baccan: MCP HTTP did not start: check BACCAN_MCP_HTTP_TOKEN "
+                                     "(32–256 URL-safe characters) and verify that port %u is available\n",
                              static_cast<unsigned>(m.http_port));
             }
         }
@@ -1455,8 +1476,10 @@ void AppShell::Impl::draw_main_menu() {
             apply_interface_settings();
             maybe_save_settings(true);
         }
+#ifndef NDEBUG
         ImGui::Separator();
         ImGui::MenuItem("Dear ImGui demo", nullptr, &show_imgui_demo);
+#endif
         ImGui::EndMenu();
     }
     if (!extension_manager.actions().empty() && ImGui::BeginMenu("Extensions")) {
@@ -1627,6 +1650,7 @@ void AppShell::Impl::flush_engine_sync(bool force) {
 }
 
 void AppShell::Impl::pump_engine() {
+    (void)audio_engine.graveyard().drain_owner();
     flush_engine_sync(false); // the drag ended, or its next sync is due
     command_bus.drain_async_queue();
     {
@@ -1807,9 +1831,11 @@ void AppShell::Impl::draw_frame() {
     }
     poll_dialog_results();
     draw_flp_report_popup();
+#ifndef NDEBUG
     if (show_imgui_demo) {
         ImGui::ShowDemoWindow(&show_imgui_demo);
     }
+#endif
 }
 
 void AppShell::Impl::drive_layouts_preview() {
@@ -1973,6 +1999,9 @@ int AppShell::run() {
     // Pitch edits are rendered in the background (never while a project loads or a note drags).
     s.audio_engine.set_tune_renderer(&s.tune_renderer);
     s.audio_engine.set_stretch_service(&s.tempo_stretch); // likewise the stretch to the tempo (D-022)
+    s.audio_engine.graph().set_before_device_retired([&s](audio::AudioDevice& device) {
+        s.plugin_windows.close_window_for_device(&device);
+    });
     s.command_bus.set_change_listener([&s, generation = s.command_bus.project_generation()](
                                           const core::ProjectModel& proj) mutable {
         if (generation != s.command_bus.project_generation()) { // another project: ids repeat
@@ -2056,6 +2085,7 @@ int AppShell::run() {
             [&s]() { return core::effective_sample_dir(s.settings.sample_save_dir); }, [] {});
         s.mcp_server.set_sampler_recorder(&s.sampler_recorder);
         s.mcp_server.set_player_service(&s.player_service);
+        s.mcp_server.set_sound_setup(&s.sound_setup);
         s.mcp_server.set_sound_folders([&s]() {
             std::vector<std::filesystem::path> folders = core::default_sound_folders();
             for (const std::string& d : s.settings.sound_dirs) {
@@ -2113,36 +2143,12 @@ int AppShell::run() {
     // Socket / HTTP requests run on this (UI) thread via pump_main_thread_requests(), so MCP
     // mutations never race with ImGui panels reading the ProjectModel.
     s.mcp_server.set_main_thread_dispatch(true);
-    s.mcp_server.set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake); // thread-safe; wakes an idle UI loop
-        }
-    });
-    s.tune_service.set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake);
-        }
-    });
-    s.tune_renderer.set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake);
-        }
-    });
+    s.mcp_server.set_wake_callback([]() { wake_ui(); });
+    s.tune_service.set_wake_callback([]() { wake_ui(); });
+    s.tune_renderer.set_wake_callback([]() { wake_ui(); });
     s.mcp_server.set_tune_service(&s.tune_service);
     s.mcp_server.set_tune_renderer(&s.tune_renderer);
-    s.tempo_stretch.set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake);
-        }
-    });
+    s.tempo_stretch.set_wake_callback([]() { wake_ui(); });
     s.install_mcp_settings_bridge();
     s.apply_mcp_settings();
 
@@ -2272,13 +2278,7 @@ int AppShell::run() {
                 s.browser_panel->rescan_samples();
             }
         });
-    s.audio_edit.set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake);
-        }
-    });
+    s.audio_edit.set_wake_callback([]() { wake_ui(); });
     auto audio_panel = std::make_unique<AudioEditorView>(s.audio_engine, s.command_bus, s.audio_edit,
                                                          &s.tune_renderer);
     s.audio_editor = audio_panel.get();
@@ -2321,22 +2321,12 @@ int AppShell::run() {
         s.sampler_view->show(view);
     });
     s.device_panel->set_sampler_opener(open_sampler);
-    s.player_service.set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake);
-        }
-    });
+    s.player_service.set_wake_callback([]() { wake_ui(); });
+    s.sound_setup.set_wake_callback([]() { wake_ui(); });
     auto player_panel = std::make_unique<PlayerView>(s.audio_engine, s.command_bus, s.player_service);
     s.player_view = player_panel.get();
-    s.player_view->set_wake_callback([]() {
-        SDL_Event wake{};
-        wake.type = SDL_EVENT_USER;
-        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
-            (void)SDL_PushEvent(&wake);
-        }
-    });
+    s.player_view->set_wake_callback([]() { wake_ui(); });
+    s.player_view->set_sound_setup(&s.sound_setup);
     const auto sound_folders = [&s]() {
         std::vector<std::filesystem::path> folders = core::default_sound_folders();
         for (const std::string& d : s.settings.sound_dirs) {
@@ -2356,6 +2346,7 @@ int AppShell::run() {
     };
     s.device_panel->set_player_opener(open_player);
     s.mcp_server.set_player_service(&s.player_service);
+    s.mcp_server.set_sound_setup(&s.sound_setup);
     s.mcp_server.set_sound_folders(sound_folders);
     s.mcp_server.set_player_editor_opener([&s, open_player](std::uint32_t track, const std::string& view) {
         open_player(track);
@@ -2472,7 +2463,6 @@ int AppShell::run() {
         }
         s.last_frame_start = std::chrono::steady_clock::now();
         frame_profiler.begin_frame();
-        s.plugin_windows.poll_x11_events();
         if (s.plugin_windows.open_window_count() > 0) {
             BACCAN_TIMED("close retired plugin windows");
             // Editors of devices that a project change (New/Open/Recover, track removal, plugin
@@ -2499,6 +2489,7 @@ int AppShell::run() {
                                            [&](const auto& strip) { return owns(strip.get()); });
             });
         }
+        s.plugin_windows.poll_x11_events();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             BACCAN_TIMED("events");

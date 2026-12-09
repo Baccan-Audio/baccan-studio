@@ -96,7 +96,9 @@ public:
     /// Non-RT: installs `device` as the instrument (only valid for `TrackKind::Instrument`).
     /// Returns any previously installed device so the caller can retire it if running.
     std::unique_ptr<AudioDevice> set_instrument(std::unique_ptr<AudioDevice> device) noexcept;
-    [[nodiscard]] AudioDevice* instrument() const noexcept { return instrument_.get(); }
+    [[nodiscard]] AudioDevice* instrument() const noexcept {
+        return rt_instrument_.load(std::memory_order_acquire);
+    }
 
     /// Non-RT: installs `device` in insert slot `slot_index` (0..kMaxInserts-1).
     std::unique_ptr<AudioDevice> set_insert(std::size_t slot_index,
@@ -235,8 +237,13 @@ private:
     OnePoleSmoother gain_smoother_{1.0F};
     OnePoleSmoother pan_smoother_{0.0F};
 
+    // The graph owner holds the unique_ptrs and retires their old objects through a plan swap.
+    // Audio readers load the published pointer, never the unique_ptr being updated by the owner.
     std::unique_ptr<AudioDevice> instrument_;
     std::array<std::unique_ptr<AudioDevice>, kMaxInserts> inserts_{};
+    static_assert(std::atomic<AudioDevice*>::is_always_lock_free);
+    std::atomic<AudioDevice*> rt_instrument_{nullptr};
+    std::array<std::atomic<AudioDevice*>, kMaxInserts> rt_inserts_{};
     std::array<std::atomic<const ChannelStrip*>, kMaxInserts> sidechain_{};
     std::array<std::atomic<bool>, kMaxInserts> bypassed_{};
     std::array<bool, kMaxInserts> was_bypassed_{}; ///< audio thread only: reset on the way back on

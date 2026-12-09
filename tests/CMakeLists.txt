@@ -1,5 +1,6 @@
 FetchContent_Declare(Catch2
     URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.16.1.tar.gz
+    URL_HASH SHA256=d16bd1b8b2364918bd472cb216394acb93bde6784890df0d91bccfb3f28d777d
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SYSTEM
     FIND_PACKAGE_ARGS 3 CONFIG)
@@ -168,7 +169,8 @@ target_compile_definitions(baccan_tests PRIVATE
     BACCAN_TEST_SIDECHAIN_CLAP="$<TARGET_FILE:baccan_test_sidechain>"
     BACCAN_TEST_SIDECHAIN_DIR="${BACCAN_TEST_SIDECHAIN_DIR}"
     BACCAN_MCP_CLIENT_SCRIPT="${CMAKE_SOURCE_DIR}/tools/test_mcp_client.py"
-    BACCAN_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data")
+    BACCAN_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data"
+    BACCAN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(baccan_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(baccan_tests PRIVATE baccan_core baccan_audio Catch2::Catch2WithMain baccan::warnings)
 if(TARGET baccan_fx_clap) # the first-party effects as a CLAP plugin
@@ -189,6 +191,11 @@ catch_discover_tests(baccan_tests)
 
 # A song from nothing through MCP and the command line alone, with every first-party plugin.
 find_program(BACCAN_PYTHON python3)
+if(BACCAN_PYTHON)
+    add_test(NAME baciccia_sound_setup COMMAND "${BACCAN_PYTHON}"
+             "${CMAKE_SOURCE_DIR}/tools/test_setup_baciccia.py")
+    set_tests_properties(baciccia_sound_setup PROPERTIES TIMEOUT 30 LABELS "player")
+endif()
 if(BACCAN_PYTHON AND TARGET baccan-studio)
     add_test(NAME mcp_song COMMAND "${BACCAN_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/test_mcp_song.py"
                                    --binary "$<TARGET_FILE:baccan-studio>")
@@ -229,6 +236,7 @@ endif()
 target_sources(baccan_ui_tests PRIVATE ui/test_timeline_tempo_ui.cpp) # D-022
 target_sources(baccan_ui_tests PRIVATE ui/test_sampler_ui.cpp) # M30
 target_sources(baccan_ui_tests PRIVATE ui/test_player_ui.cpp) # M31
+target_compile_definitions(baccan_ui_tests PRIVATE BACCAN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_sources(baccan_ui_tests PRIVATE ui/test_piano_roll_playback_ui.cpp)
 target_sources(baccan_ui_tests PRIVATE ui/test_activity_indicator_ui.cpp ui/test_project_workflow_async.cpp) # docs/ACTIVITY.md
 target_sources(baccan_ui_tests PRIVATE ui/test_kit_ui.cpp) # docs/UI_DESIGN.md

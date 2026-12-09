@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +31,10 @@ namespace {
 using json = nlohmann::json;
 
 constexpr std::size_t kMaxRequestBytes = 8U * 1024U * 1024U;
+constexpr std::size_t kMaxHeaderBytes = 64U * 1024U;
+constexpr std::size_t kMaxClients = 16;
+using Clock = std::chrono::steady_clock;
+constexpr auto kRequestTimeout = std::chrono::seconds(15);
 
 struct HttpRequest {
     std::string method;
@@ -53,6 +59,7 @@ struct Client {
     std::string in;
     bool sse = false;          ///< Long-lived legacy SSE stream
     std::string session_id;    ///< SSE session
+    Clock::time_point deadline;
 };
 
 std::string to_lower(std::string s) {
@@ -76,7 +83,10 @@ std::string trim(std::string_view s) {
 int parse_request(std::string& buf, HttpRequest& req) {
     const std::size_t header_end = buf.find("\r\n\r\n");
     if (header_end == std::string::npos) {
-        return buf.size() > 64U * 1024U ? -1 : 0;
+        return buf.size() > kMaxHeaderBytes ? -1 : 0;
+    }
+    if (header_end > kMaxHeaderBytes) {
+        return -1;
     }
     std::string_view head(buf.data(), header_end);
     const std::size_t line_end = head.find("\r\n");
@@ -107,8 +117,18 @@ int parse_request(std::string& buf, HttpRequest& req) {
         pos = next + 2;
     }
     std::size_t content_length = 0;
-    if (const std::string cl = req.header("content-length"); !cl.empty()) {
-        content_length = static_cast<std::size_t>(std::strtoull(cl.c_str(), nullptr, 10));
+    bool content_length_seen = false;
+    for (const auto& [name, value] : req.headers) {
+        if (name == "transfer-encoding") {
+            return -1; // request bodies must use a single explicit Content-Length
+        }
+        if (name == "content-length") {
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), content_length);
+            if (content_length_seen || ec != std::errc{} || end != value.data() + value.size()) {
+                return -1;
+            }
+            content_length_seen = true;
+        }
     }
     if (content_length > kMaxRequestBytes) {
         return -1;
@@ -163,6 +183,26 @@ bool is_loopback_authority(const std::string& value) {
     return v == "127.0.0.1" || v == "localhost";
 }
 
+bool valid_token(std::string_view token) {
+    return token.size() >= 32 && token.size() <= 256 && std::ranges::all_of(token, [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '-' || c == '_' || c == '.' || c == '~';
+    });
+}
+
+bool authorized(std::string_view value, std::string_view token) {
+    constexpr std::string_view prefix = "Bearer ";
+    if (value.size() != prefix.size() + token.size() || to_lower(std::string(value.substr(0, prefix.size()))) != "bearer ") {
+        return false;
+    }
+    value.remove_prefix(prefix.size());
+    unsigned int difference = 0;
+    for (std::size_t i = 0; i < token.size(); ++i) {
+        difference |= static_cast<unsigned int>(value[i] ^ token[i]);
+    }
+    return difference == 0;
+}
+
 std::string query_param(const std::string& query, std::string_view key) {
     std::size_t pos = 0;
     while (pos <= query.size()) {
@@ -189,8 +229,11 @@ std::string make_session_id() {
 
 } // namespace
 
-bool McpServer::start_http_server(std::uint16_t port) {
+bool McpServer::start_http_server(std::uint16_t port, std::string_view token) {
     stop_http_server();
+    if (!valid_token(token)) {
+        return false;
+    }
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return false;
@@ -216,7 +259,7 @@ bool McpServer::start_http_server(std::uint16_t port) {
     http_fd_ = fd;
     http_port_ = port;
     http_running_.store(true, std::memory_order_release);
-    http_thread_ = std::thread(&McpServer::http_thread_loop, this);
+    http_thread_ = std::thread(&McpServer::http_thread_loop, this, std::string(token));
     return true;
 }
 
@@ -234,7 +277,7 @@ void McpServer::stop_http_server() {
     }
 }
 
-void McpServer::http_thread_loop() {
+void McpServer::http_thread_loop(std::string token) {
     std::vector<Client> clients;
     const auto close_client = [](Client& c) {
         if (c.fd >= 0) {
@@ -244,8 +287,16 @@ void McpServer::http_thread_loop() {
     };
 
     while (http_running_.load(std::memory_order_acquire)) {
+        const auto now = Clock::now();
+        std::erase_if(clients, [&](Client& c) {
+            if (!c.sse && now >= c.deadline) {
+                close_client(c);
+                return true;
+            }
+            return false;
+        });
         std::vector<pollfd> fds;
-        fds.push_back({http_fd_, POLLIN, 0});
+        fds.push_back({http_fd_, clients.size() < kMaxClients ? static_cast<short>(POLLIN) : short{0}, 0});
         for (const Client& c : clients) {
             fds.push_back({c.fd, POLLIN, 0});
         }
@@ -258,7 +309,7 @@ void McpServer::http_thread_loop() {
                 // A client that stops reading must not block this thread (and so quitting).
                 const timeval send_limit{5, 0};
                 (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof(send_limit));
-                clients.push_back(Client{cfd, {}, false, {}});
+                clients.push_back(Client{cfd, {}, false, {}, Clock::now() + kRequestTimeout});
             }
         }
 
@@ -288,8 +339,8 @@ void McpServer::http_thread_loop() {
                 close_client(c);
                 continue;
             }
-            if (!is_loopback_authority(req.header("host")) ||
-                !is_loopback_authority(req.header("origin"))) {
+            const std::string host = req.header("host");
+            if (host.empty() || !is_loopback_authority(host) || !is_loopback_authority(req.header("origin"))) {
                 send_response(c.fd, 403, "Forbidden", "text/plain", "loopback only");
                 close_client(c);
                 continue;
@@ -297,6 +348,10 @@ void McpServer::http_thread_loop() {
 
             if (req.method == "GET" && req.path == "/health") {
                 send_response(c.fd, 200, "OK", "text/plain", "ok");
+                close_client(c);
+            } else if (!authorized(req.header("authorization"), token)) {
+                send_response(c.fd, 401, "Unauthorized", "text/plain", "bearer token required",
+                              "WWW-Authenticate: Bearer\r\n");
                 close_client(c);
             } else if (req.path == "/mcp" && req.method == "POST") {
                 // Streamable HTTP: one JSON-RPC message (or batch) per POST.

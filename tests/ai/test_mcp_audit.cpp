@@ -168,6 +168,8 @@ TEST_CASE("MCP: refusals name what is missing", "[mcp][audit]") {
     CHECK(says(s.refused("marker_delete", {{"marker_id", 9}}), "there is no marker 9"));
     CHECK(says(s.refused("command_redo", json::object()), "nothing to redo"));
     CHECK(says(s.refused("signature_set", {{"bar", 1}, {"numerator", 5}, {"denominator", 3}}), "denominator"));
+    CHECK(says(s.refused("player_sound_install", {{"library_id", "rubner-double-bass"}}), "consent"));
+    CHECK(says(s.refused("player_sound_cancel", json::object()), "No sound library"));
 }
 
 TEST_CASE("MCP: schemas are objects a strict client accepts", "[mcp][audit]") {

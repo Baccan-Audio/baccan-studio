@@ -76,16 +76,26 @@ fs::path extract_asset(ZipReader& zip, const ZipReader::Entry& entry, std::strin
     if (dash != std::string::npos && dash <= 4) {
         base = base.substr(dash + 1);
     }
-    const fs::path dir = asset_cache_dir() / (hex(entry.crc, 8) + "-" + std::to_string(entry.size));
+    const std::string key = zip.asset_key(entry);
+    if (key.empty()) {
+        return {};
+    }
+    const fs::path dir = asset_cache_dir() / key;
     const fs::path dest = dir / safe_name(base);
     std::error_code ec;
-    if (fs::exists(dest, ec) && fs::file_size(dest, ec) == entry.size) {
+    if (fs::is_symlink(fs::symlink_status(dir, ec))) {
+        if (error != nullptr) {
+            *error = "Cannot use a symbolic link as an asset cache entry";
+        }
+        return {};
+    }
+    if (fs::is_regular_file(fs::symlink_status(dest, ec)) && fs::file_size(dest, ec) == entry.size && !ec) {
         fs::last_write_time(dest, fs::file_time_type::clock::now(), ec);
         return dest;
     }
     fs::create_directories(asset_cache_dir(), ec);
     const fs::space_info space = fs::space(asset_cache_dir(), ec);
-    if (!ec && space.available < static_cast<std::uintmax_t>(entry.size) + disk_reserve.load()) {
+    if (!ec && (space.available < entry.size || space.available - entry.size < disk_reserve.load())) {
         if (error != nullptr) {
             *error = "Not enough free disk space for the project's audio (" + std::to_string(entry.size >> 20U) +
                      " MB more needed, and 1 GB is always left free)";

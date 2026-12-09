@@ -65,6 +65,111 @@ std::filesystem::path absolute(const std::string& given) {
     return ec ? std::filesystem::path(given) : file;
 }
 
+const char* setup_state_name(core::SoundSetup::State state) {
+    switch (state) {
+    case core::SoundSetup::State::Idle: return "idle";
+    case core::SoundSetup::State::Running: return "running";
+    case core::SoundSetup::State::Done: return "done";
+    case core::SoundSetup::State::Failed: return "failed";
+    case core::SoundSetup::State::Cancelled: return "cancelled";
+    }
+    return "idle";
+}
+
+json setup_status_json(const core::SoundSetup::Status& s) {
+    json out{{"state", setup_state_name(s.state)}, {"job", s.job}};
+    if (s.state == core::SoundSetup::State::Idle) {
+        return out;
+    }
+    out["library_id"] = s.id;
+    out["name"] = s.folder;
+    out["destination"] = s.destination.string();
+    out["seconds"] = s.seconds;
+    if (s.state == core::SoundSetup::State::Running) {
+        out["phase"] = s.phase;
+        out["bytes"] = s.bytes;
+        out["total_bytes"] = s.total;
+    } else {
+        out["message"] = s.message;
+        out["already_installed"] = s.already_installed;
+    }
+    return out;
+}
+
+PlayerToolResult sound_tool(const std::string& name, const json& args, PlayerContext& ctx) {
+    core::SoundSetup& setup = ctx.setup;
+    if (name == "player_sound_downloads") {
+        const core::SoundDownloadList listing = setup.list();
+        if (!listing.error.empty()) {
+            return fail(listing.error);
+        }
+        json libraries = json::array();
+        for (const core::SoundDownload& lib : listing.libraries) {
+            libraries.push_back(json{{"id", lib.id},
+                                     {"name", lib.folder},
+                                     {"state", core::sound_download_state_name(lib.state)},
+                                     {"authors", lib.authors},
+                                     {"licence", lib.licence},
+                                     {"source", lib.source},
+                                     {"version", lib.version},
+                                     {"download_bytes", lib.archive_bytes},
+                                     {"unpacked_bytes", lib.unpacked_bytes},
+                                     {"disk_space_needed_bytes", lib.archive_bytes + lib.unpacked_bytes},
+                                     {"programs", lib.programs}});
+        }
+        return {json{{"ok", true},
+                     {"packs_folder", listing.packs.string()},
+                     {"libraries", std::move(libraries)},
+                     {"install", setup_status_json(setup.status())}},
+                false};
+    }
+    if (name == "player_sound_install") {
+        std::string bad;
+        const auto id = text(args, "library_id", bad);
+        const auto archive = text(args, "archive", bad);
+        if (!bad.empty()) {
+            return fail(bad);
+        }
+        if (!id.has_value() || id->empty()) {
+            return fail("library_id is required (see player_sound_downloads)");
+        }
+        const auto consent = args.find("consent");
+        if (consent == args.end() || !consent->is_boolean() || !consent->get<bool>()) {
+            return fail("consent must be true: the person has agreed to download and install this library "
+                        "(its size, licence and folder are listed by player_sound_downloads)");
+        }
+        std::optional<std::filesystem::path> file;
+        if (archive.has_value() && !archive->empty()) {
+            file = absolute(*archive);
+        }
+        if (std::string why = setup.start(*id, file); !why.empty()) {
+            return fail(std::move(why));
+        }
+        json reply = setup_status_json(setup.status());
+        reply["ok"] = true;
+        if (reply["state"] == "running") {
+            reply["message"] = "Installing in the background: follow it with player_sound_status; the library "
+                               "appears in player_library once it is done";
+        }
+        return {std::move(reply), false};
+    }
+    if (name == "player_sound_status") {
+        json reply = setup_status_json(setup.status());
+        reply["ok"] = true;
+        return {std::move(reply), false};
+    }
+    if (name != "player_sound_cancel") {
+        return fail("Unknown tool " + name);
+    }
+    if (!setup.cancel()) {
+        return fail("No sound library is being installed");
+    }
+    json reply = setup_status_json(setup.status());
+    reply["ok"] = true;
+    reply["message"] = "Stopping; the temporary files are removed and nothing is installed";
+    return {std::move(reply), false};
+}
+
 core::LibraryScan scan(const PlayerContext& ctx, const std::optional<std::string>& folder) {
     if (folder.has_value()) {
         return core::scan_sound_folders({absolute(*folder)});
@@ -218,9 +323,36 @@ void append_player_tools(json& tools) {
          "Applies one of the loaded instrument's own presets (listed by player_load and baccan://player/credits). The "
          "player's factory presets use plugin_load_preset.",
          json{{"track_id", track}, {"name", text_type}}, json::array({"track_id", "name"}));
+    tool("player_sound_downloads",
+         "Lists the verified, freely licensed sound libraries Baciccia can download and install (nothing is "
+         "downloaded): id, name, authors, licence, source, download size, disk space needed, and state "
+         "(available, installed, or conflict when a folder of that name holds something else). Also the "
+         "install that is running or ended last.",
+         json::object(), json::array());
+    tool("player_sound_install",
+         "Downloads one library from player_sound_downloads over HTTPS (or reads a local ZIP), checks its size and "
+         "SHA-256, unpacks it with its credits into the sound packs folder, and returns at once; follow it with "
+         "player_sound_status. It writes files to the user's data folder, not the project, so it is not an undo "
+         "step: delete the library's folder to remove it. Needs Python 3.",
+         json{{"library_id", {{"type", "string"}, {"description", "The id from player_sound_downloads"}}},
+              {"consent",
+               {{"type", "boolean"},
+                {"description", "Must be true: the person agreed to this download, its size and its licence"}}},
+              {"archive",
+               {{"type", "string"},
+                {"description", "Optional local ZIP of the same library (checked against the same SHA-256) "
+                                "instead of downloading it"}}}},
+         json::array({"library_id", "consent"}));
+    tool("player_sound_status",
+         "The sound library install that is running (phase, bytes so far) or ended last (done, failed with the "
+         "reason, or cancelled).",
+         json::object(), json::array());
+    tool("player_sound_cancel",
+         "Stops the sound library install that is running; its temporary files are removed and nothing is installed.",
+         json::object(), json::array());
     tool("player_open_editor",
-         "Shows the player window (Baciccia) of a track (needs the app window). view: sound, map, about, or a category "
-         "(e.g. Piano) for the browser to list.",
+         "Shows the player window (Baciccia) of a track (needs the app window). view: sound, map, about, downloads "
+         "(the Get sounds window, see player_sound_downloads), or a category (e.g. Piano) for the browser to list.",
          json{{"track_id", track}, {"view", text_type}}, json::array({"track_id"}));
 }
 
@@ -289,6 +421,9 @@ PlayerToolResult call_player_tool(const std::string& name, const json& arguments
     if (name == "player_load") {
         return load(args, ctx);
     }
+    if (name.starts_with("player_sound_")) {
+        return sound_tool(name, args, ctx);
+    }
     if (name == "player_cancel") {
         if (!ctx.service.busy()) {
             return fail("No load is running");
@@ -349,8 +484,9 @@ PlayerToolResult call_player_tool(const std::string& name, const json& arguments
     if (name == "player_open_editor") {
         const std::string view = text(args, "view", bad).value_or("");
         const bool category = view == "Other sounds" || core::SoundCatalog::builtin().category(view) != nullptr;
-        if (!bad.empty() || (!view.empty() && view != "sound" && view != "map" && view != "about" && !category)) {
-            return fail("view must be sound, map, about or a category listed by player_library");
+        if (!bad.empty() || (!view.empty() && view != "sound" && view != "map" && view != "about" &&
+                             view != "downloads" && !category)) {
+            return fail("view must be sound, map, about, downloads or a category listed by player_library");
         }
         if (!ctx.open_editor) {
             return fail("The player window needs the application window");

@@ -271,7 +271,8 @@ json device_to_json(const DeviceInstanceModel& dev) {
 }
 
 std::optional<DeviceInstanceModel> device_from_json(const json& j,
-                                                    const std::filesystem::path& base_dir) {
+                                                    const std::filesystem::path& base_dir,
+                                                    const ProjectAudioResolver& resolve_audio) {
     if (!j.is_object() || !j.contains("plugin_id") || !j["plugin_id"].is_string()) {
         return std::nullopt;
     }
@@ -320,6 +321,9 @@ std::optional<DeviceInstanceModel> device_from_json(const json& j,
             seen[s.slot] = true;
             s.audio_path = sj["audio_path"].get<std::string>();
             s.name = sj.value("name", std::filesystem::path(s.audio_path).filename().string());
+            if (resolve_audio && !s.audio_path.empty()) {
+                s.audio_path = resolve_audio(s.audio_path).string();
+            }
             s.processing.remove_dc = sj.value("remove_dc", false);
             s.processing.trim_silence = sj.value("trim_silence", false);
             s.processing.normalize = sj.value("normalize", false);
@@ -586,7 +590,8 @@ void read_source_tempo(const json& cj, ClipModel& clip) {
     clip.follow_tempo = follow != cj.end() && follow->is_boolean() && follow->get<bool>() && clip.source_tempo.known();
 }
 
-TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir) {
+TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir,
+                           const ProjectAudioResolver& resolve_audio) {
     TrackModel trk;
     trk.track_id = j.value("id", 1U);
     trk.kind = str_to_category(j.value("kind", std::string{"instrument"}));
@@ -604,14 +609,14 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
         trk.strip = strip_from_json(j["strip"]);
     }
     if (j.contains("instrument")) {
-        trk.instrument = device_from_json(j["instrument"], base_dir);
+        trk.instrument = device_from_json(j["instrument"], base_dir, resolve_audio);
     }
     if (j.contains("inserts") && j["inserts"].is_array()) {
         std::size_t fallback_slot = 0;
         for (const auto& ins_j : j["inserts"]) {
             const std::size_t slot = ins_j.value("slot_index", fallback_slot);
             if (slot < TrackModel::kMaxInserts) {
-                trk.inserts[slot] = device_from_json(ins_j, base_dir);
+                trk.inserts[slot] = device_from_json(ins_j, base_dir, resolve_audio);
             }
             ++fallback_slot;
         }
@@ -628,7 +633,7 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
             }
         }
     }
-    const auto clips_from_json = [&base_dir](const json& arr, std::vector<ClipModel>& dest) {
+    const auto clips_from_json = [&base_dir, &resolve_audio](const json& arr, std::vector<ClipModel>& dest) {
         for (const auto& cj : arr) {
             if (!cj.is_object()) {
                 continue;
@@ -691,6 +696,9 @@ TrackModel track_from_json(const json& j, const std::filesystem::path& base_dir)
                 clp.fade_in_beats = std::max(0.0, cj.value("fade_in_beats", 0.0));
                 clp.fade_out_beats = std::max(0.0, cj.value("fade_out_beats", 0.0));
                 if (!clp.audio_path.empty()) {
+                    if (resolve_audio) {
+                        clp.audio_path = resolve_audio(clp.audio_path).string();
+                    }
                     std::filesystem::path wav_p(clp.audio_path);
                     if (wav_p.is_relative() && !base_dir.empty()) {
                         wav_p = base_dir / wav_p;
@@ -842,7 +850,8 @@ namespace {
 
 std::optional<ProjectModel> parse_project(std::string_view json_text,
                                           const std::filesystem::path& base_dir,
-                                          std::string* error_out) {
+                                          std::string* error_out,
+                                          const ProjectAudioResolver& resolve_audio) {
     const json root = json::parse(json_text, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
         if (error_out != nullptr) {
@@ -950,14 +959,14 @@ std::optional<ProjectModel> parse_project(std::string_view json_text,
     if (root.contains("tracks") && root["tracks"].is_array()) {
         for (const auto& tj : root["tracks"]) {
             if (tj.is_object()) {
-                proj.tracks.push_back(track_from_json(tj, base_dir));
+                proj.tracks.push_back(track_from_json(tj, base_dir, resolve_audio));
             }
         }
     }
     if (root.contains("aux_tracks") && root["aux_tracks"].is_array()) {
         for (const auto& aj : root["aux_tracks"]) {
             if (aj.is_object()) {
-                TrackModel aux = track_from_json(aj, base_dir);
+                TrackModel aux = track_from_json(aj, base_dir, resolve_audio);
                 aux.kind = TrackCategory::Aux;
                 proj.tracks.push_back(std::move(aux));
             }
@@ -974,7 +983,7 @@ std::optional<ProjectModel> parse_project(std::string_view json_text,
             for (const auto& ins_j : mj["inserts"]) {
                 const std::size_t slot = ins_j.value("slot_index", fallback_slot);
                 if (slot < MasterModel::kMaxInserts) {
-                    proj.master.inserts[slot] = device_from_json(ins_j, base_dir);
+                    proj.master.inserts[slot] = device_from_json(ins_j, base_dir, resolve_audio);
                 }
                 ++fallback_slot;
             }
@@ -1053,11 +1062,17 @@ std::optional<ProjectModel> parse_project(std::string_view json_text,
 
 std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
                                                      const std::filesystem::path& base_dir,
-                                                     std::string* error_out) {
+                                                     std::string* error_out,
+                                                     const ProjectAudioResolver& resolve_audio) {
     // A damaged or hostile file (a number where text is expected, a size that cannot be allocated)
     // is an error to report, not a reason to end the program.
     try {
-        return parse_project(json_text, base_dir, error_out);
+        return parse_project(json_text, base_dir, error_out, resolve_audio);
+    } catch (const ProjectAudioError& e) {
+        if (error_out != nullptr) {
+            *error_out = e.what();
+        }
+        return std::nullopt;
     } catch (const std::exception& e) {
         if (error_out != nullptr) {
             *error_out = std::string("Invalid project file: ") + e.what();
@@ -1086,8 +1101,10 @@ bool save_project_file(const ProjectModel& project, const std::filesystem::path&
     return save_project_text_file(project, file_path, error_out);
 }
 
-std::optional<ProjectModel> load_project_file(const std::filesystem::path& file_path,
-                                              std::string* error_out) {
+namespace {
+
+std::optional<ProjectModel> load_project(const std::filesystem::path& file_path, std::string* error_out,
+                                        bool is_recovery) {
     if (is_zip_file(file_path)) {
         return load_project_container(file_path, error_out);
     }
@@ -1100,7 +1117,45 @@ std::optional<ProjectModel> load_project_file(const std::filesystem::path& file_
     }
     std::stringstream buf;
     buf << in.rdbuf();
-    return project_from_json_string(buf.str(), file_path.parent_path(), error_out);
+    const auto parent = file_path.parent_path();
+    if (is_recovery) {
+        return project_from_json_string(buf.str(), parent, error_out);
+    }
+    std::error_code ec;
+    const auto root = std::filesystem::canonical(parent.empty() ? std::filesystem::path{"."} : parent, ec);
+    if (ec) {
+        if (error_out != nullptr) {
+            *error_out = "Cannot resolve the project folder: " + ec.message();
+        }
+        return std::nullopt;
+    }
+    const ProjectAudioResolver resolve = [&root](std::string_view ref) {
+        if (ref.find('\0') != std::string_view::npos || ref.find("://") != std::string_view::npos) {
+            throw ProjectAudioError("Non-local audio reference refused");
+        }
+        const std::filesystem::path original(ref);
+        const auto joined = root / original;
+        std::error_code why;
+        const auto path = std::filesystem::weakly_canonical(joined, why);
+        if (why || std::mismatch(root.begin(), root.end(), path.begin(), path.end()).first != root.end()) {
+            throw ProjectAudioError("External audio reference refused; keep legacy project audio inside the project folder");
+        }
+        // Preserve normal relative references for text-project round trips. If a symlink was
+        // resolved, keep its checked target rather than the original spelling.
+        return path == joined.lexically_normal() ? original : path;
+    };
+    return project_from_json_string(buf.str(), root, error_out, resolve);
+}
+
+} // namespace
+
+std::optional<ProjectModel> load_project_file(const std::filesystem::path& file_path, std::string* error_out) {
+    return load_project(file_path, error_out, false);
+}
+
+std::optional<ProjectModel> load_trusted_recovery_snapshot(const std::filesystem::path& file_path,
+                                                           std::string* error_out) {
+    return load_project(file_path, error_out, true);
 }
 
 } // namespace baccan::core

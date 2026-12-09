@@ -1,6 +1,6 @@
-// Minimal CLAP effect with a sidechain input port and 100 samples of latency (M24 host tests).
-// out = in * 0.1 while the key (second, non-main input port) peaks above 0.5, else out = in;
-// the result is delayed by kLatency samples and reported through the CLAP latency extension.
+// CLAP host test effect with a sidechain, extra auxiliary buses and 100 samples of latency.
+// Out = in * 0.1 while the key (port 1) peaks above 0.5, else out = in. The result is delayed by
+// kLatency samples. The unused auxiliary input must be silent and auxiliary outputs writable.
 #include <clap/clap.h>
 
 #include <algorithm>
@@ -38,19 +38,22 @@ constexpr clap_plugin_descriptor_t kDesc = {
     .features = kFeatures,
 };
 
-uint32_t ports_count(const clap_plugin_t*, bool is_input) { return is_input ? 2U : 1U; }
+constexpr std::array<uint32_t, 3> kInputChannels{2, 2, 3};
+constexpr std::array<uint32_t, 3> kOutputChannels{2, 1, 4};
+
+uint32_t ports_count(const clap_plugin_t*, bool) { return 3; }
 
 bool ports_get(const clap_plugin_t*, uint32_t index, bool is_input, clap_audio_port_info_t* info) {
-    if (info == nullptr || index >= (is_input ? 2U : 1U)) {
+    const auto& channels = is_input ? kInputChannels : kOutputChannels;
+    if (info == nullptr || index >= channels.size()) {
         return false;
     }
     *info = {};
-    info->id = is_input ? index : 10U;
-    std::snprintf(info->name, sizeof(info->name), "%s",
-                  !is_input ? "Out" : (index == 0U ? "In" : "Sidechain"));
+    info->id = is_input ? index : 10U + index;
+    std::snprintf(info->name, sizeof(info->name), "%s %u", is_input ? "Input" : "Output", index);
     info->flags = index == 0U ? static_cast<uint32_t>(CLAP_AUDIO_PORT_IS_MAIN) : 0U;
-    info->channel_count = 2U;
-    info->port_type = CLAP_PORT_STEREO;
+    info->channel_count = channels[index];
+    info->port_type = info->channel_count == 2U ? CLAP_PORT_STEREO : nullptr;
     info->in_place_pair = CLAP_INVALID_ID;
     return true;
 }
@@ -74,15 +77,36 @@ const void* p_ext(const clap_plugin_t*, const char* id) {
 
 clap_process_status p_process(const clap_plugin_t* plug, const clap_process_t* p) {
     auto* self = static_cast<Instance*>(plug->plugin_data);
+    const auto correct_layout = [](const clap_audio_buffer_t* ports, uint32_t count, const auto& channels) {
+        if (ports == nullptr || count != channels.size()) {
+            return false;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (ports[i].channel_count != channels[i] || ports[i].data32 == nullptr) {
+                return false;
+            }
+            for (uint32_t ch = 0; ch < channels[i]; ++ch) {
+                if (ports[i].data32[ch] == nullptr) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    if (!correct_layout(p->audio_inputs, p->audio_inputs_count, kInputChannels) ||
+        !correct_layout(p->audio_outputs, p->audio_outputs_count, kOutputChannels)) {
+        return CLAP_PROCESS_ERROR;
+    }
     const clap_audio_buffer_t& out = p->audio_outputs[0];
     const clap_audio_buffer_t& in = p->audio_inputs[0];
-    const bool has_key = p->audio_inputs_count > 1U;
     for (uint32_t i = 0; i < p->frames_count; ++i) {
-        float key = 0.0F;
-        if (has_key) {
-            key = std::max(std::fabs(p->audio_inputs[1].data32[0][i]),
-                           std::fabs(p->audio_inputs[1].data32[1][i]));
+        for (uint32_t ch = 0; ch < kInputChannels[2]; ++ch) {
+            if (p->audio_inputs[2].data32[ch][i] != 0.0F) {
+                return CLAP_PROCESS_ERROR;
+            }
         }
+        const float key = std::max(std::fabs(p->audio_inputs[1].data32[0][i]),
+                                  std::fabs(p->audio_inputs[1].data32[1][i]));
         const float gain = key > 0.5F ? 0.1F : 1.0F;
         const float l = in.data32[0][i] * gain;
         const float r = in.data32[1][i] * gain;
@@ -91,6 +115,11 @@ clap_process_status p_process(const clap_plugin_t* plug, const clap_process_t* p
         self->ring_l[self->pos] = l;
         self->ring_r[self->pos] = r;
         self->pos = (self->pos + 1U) % kLatency;
+    }
+    for (uint32_t port = 1; port < p->audio_outputs_count; ++port) {
+        for (uint32_t ch = 0; ch < kOutputChannels[port]; ++ch) {
+            std::fill_n(p->audio_outputs[port].data32[ch], p->frames_count, 0.25F);
+        }
     }
     return CLAP_PROCESS_CONTINUE;
 }

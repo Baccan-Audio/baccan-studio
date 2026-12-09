@@ -1,5 +1,6 @@
 #include "audio/devices/basic_synth.hpp"
 #include "audio/devices/builtin_delay.hpp"
+#include "baccan/version.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "plugins/sandbox_ipc.hpp"
@@ -116,7 +117,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--socket" && (i + 1) < argc) {
             socket_path = argv[++i];
         } else if (arg == "--version") {
-            std::cout << "baccan-plugin-worker 0.1.0-alpha\n";
+            std::cout << "baccan-plugin-worker " << baccan::kVersionString << '\n';
             return 0;
         }
     }

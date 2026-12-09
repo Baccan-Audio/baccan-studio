@@ -117,6 +117,13 @@ def compose(studio: Studio, folder: Path) -> Path:
     keys = studio.track(tracks["Keys"])
     instances["baccan.player"] = next(p["instance_id"] for p in keys["plugins"] if p["slot_index"] == -1)
     assert studio.read("baccan://player/map")["players"][0]["zones"], "the player reports no zones"
+    # The verified downloads are listed, never fetched here (no network in tests).
+    downloads = do("player_sound_downloads")
+    listed = {lib["id"]: lib for lib in downloads["libraries"]}
+    assert "rubner-double-bass" in listed and listed["rubner-double-bass"]["licence"] == "CC0-1.0", downloads
+    assert all(lib["state"] in ("available", "installed", "conflict") for lib in listed.values()), downloads
+    assert do("player_sound_status")["state"] == "idle"
+    assert "consent" in studio.refused("player_sound_install", library_id="rubner-double-bass")
     do("drums_set_pad_sample", track_id=tracks["Drums"], pad="Hand Clap", audio_path=hits, trim_silence=True)
     do("drums_update_pad", track_id=tracks["Drums"], pad="Hand Clap", normalize=True, author="This test", licence="CC0-1.0")
 

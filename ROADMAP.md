@@ -528,6 +528,9 @@ Every new `CommandBus` command gets an MCP tool and a `baccan_ctl.py` command (A
 - [ ] Follow-ups: glide for **VST3** instruments (note expressions with note ids; today the glide is ignored there), glide *hold* segment, merging **different** audio sources by bouncing them into one clip
 - [x] Full matrix (release, debug, asan, no-FFmpeg: all green) and a fresh-clone build using the local submodule commits; the `baccan-drums` and `baccan-synth` submodule commits must be pushed before `main`
 
+Publication follow-up (not a new milestone): see the [publication audit](docs/PUBLICATION_AUDIT.md)
+for clean setup results, fixes and release gates. Baciccia's sound pack distribution remains under M32.
+
 ### Acceptance — M23
 
 - [x] Clean build on all presets and from a fresh clone, green tests, docs updated, CHANGELOG entry (tag `v0.4.0-alpha.4` after the pushes)
@@ -742,7 +745,10 @@ project's audio off the main thread.
   the detected pitch, batch normalise and trim, loop finder, *Save as pack*
 - [ ] **First packs** from CC0 sources only for now, each sample's author, source and licence recorded in the manifest
   and shown in the application (credited although CC0 does not require it)
-- [ ] Distribution outside git (release assets or a download manager with consent and checksums)
+- [~] Distribution outside Git: opt-in setup for the verified Rubner Double Bass, Osiris Piano,
+  Black and Blue Basses, Virtuosity Drums and VSCO 2 CE archives, online or offline, from the CLI and
+  from Baciccia's **Get sounds...** window and MCP (`player_sound_*`). Black and Green Guitars and VCSL
+  need verified archives hosted outside the upstream ZIPs ([setup guide](docs/PLAYER.md#add-sounds-on-a-fresh-install)).
 
 ### Acceptance — M32
 

@@ -78,6 +78,7 @@ ChannelStrip::set_instrument(std::unique_ptr<AudioDevice> device) noexcept {
     }
     std::unique_ptr<AudioDevice> old = std::move(instrument_);
     instrument_ = std::move(device);
+    rt_instrument_.store(instrument_.get(), std::memory_order_release);
     return old;
 }
 
@@ -91,24 +92,25 @@ ChannelStrip::set_insert(std::size_t slot_index, std::unique_ptr<AudioDevice> de
     }
     std::unique_ptr<AudioDevice> old = std::move(inserts_[slot_index]);
     inserts_[slot_index] = std::move(device);
+    rt_inserts_[slot_index].store(inserts_[slot_index].get(), std::memory_order_release);
     return old;
 }
 
 AudioDevice* ChannelStrip::insert(std::size_t slot_index) const noexcept {
     if (slot_index < kMaxInserts) {
-        return inserts_[slot_index].get();
+        return rt_inserts_[slot_index].load(std::memory_order_acquire);
     }
     return nullptr;
 }
 
 AudioDevice* ChannelStrip::device_at_slot(int slot_index) const noexcept {
     if (slot_index == -1) {
-        return instrument_.get();
+        return instrument();
     }
     if (slot_index >= 0) {
         const auto idx = static_cast<std::size_t>(slot_index);
         if (idx < kMaxInserts) {
-            return inserts_[idx].get();
+            return insert(idx);
         }
     }
     return nullptr;
@@ -149,7 +151,7 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
         return;
     }
 
-    if (kind_ == TrackKind::Instrument && instrument_ != nullptr) {
+    if (AudioDevice* synth = instrument(); kind_ == TrackKind::Instrument && synth != nullptr) {
         // An event can only land inside the block: one stamped at its end (the release at a loop
         // wrap that falls on a block boundary) or past it would be skipped by instruments that only
         // look at offsets below the block length, and its note would never stop.
@@ -168,11 +170,11 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
         ctx.bpm = bpm;
         ctx.note_events = block_notes_.data();
         ctx.note_event_count = block_note_count_;
-        instrument_->process(ctx);
+        synth->process(ctx);
     }
 
     for (std::size_t slot = 0; slot < kMaxInserts; ++slot) {
-        AudioDevice* ins = inserts_[slot].get();
+        AudioDevice* ins = insert(slot);
         if (ins != nullptr && bypassed_[slot].load(std::memory_order_acquire)) {
             was_bypassed_[slot] = true; // skipped: its input passes through untouched
             continue;

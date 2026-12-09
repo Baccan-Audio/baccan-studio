@@ -213,6 +213,8 @@ void PlayerView::show(std::string_view view) {
         wanted_tab_ = Tab::Map;
     } else if (view == "about") {
         wanted_tab_ = Tab::About;
+    } else if (view == "downloads") {
+        downloads_wanted_ = setup_ != nullptr;
     }
 }
 
@@ -280,6 +282,22 @@ void PlayerView::update() {
         message_.clear();
     }
     watch_instrument();
+    if (setup_ != nullptr) {
+        if (const std::uint64_t n = setup_->installed_count(); n != seen_installs_) {
+            seen_installs_ = n;
+            rescan(); // the new library shows up in the browser
+        }
+        const core::SoundSetup::Status s = setup_->status();
+        if (s.job != seen_setup_job_ && s.state != core::SoundSetup::State::Running &&
+            s.state != core::SoundSetup::State::Idle) {
+            seen_setup_job_ = s.job;
+            message_ = s.folder + ": " + s.message;
+            message_is_error_ = s.state == core::SoundSetup::State::Failed;
+            if (!downloads_.libraries.empty()) {
+                downloads_ = setup_->list();
+            }
+        }
+    }
     const audio::player::Status& status = service_.status();
     if (status.job != seen_job_ && status.state != audio::player::State::Loading) {
         seen_job_ = status.job;
@@ -537,15 +555,21 @@ void PlayerView::draw_browser(float width, float height) {
     }
     ImGui::SetNextItemWidth(-1.0F);
     ImGui::InputTextWithHint("##player_search", "Search sounds", search_.data(), search_.size());
+    const bool installing = setup_ != nullptr && setup_->busy();
     const float buttons = ImGui::GetFrameHeightWithSpacing() * (library_.refused.empty() ? 1.0F : 2.0F) +
-                          (width < 250.0F * scale ? ImGui::GetFrameHeightWithSpacing() : 0.0F);
+                          (width < 250.0F * scale ? ImGui::GetFrameHeightWithSpacing() : 0.0F) +
+                          (setup_ != nullptr ? ImGui::GetFrameHeightWithSpacing() : 0.0F) +
+                          (installing ? 2.0F * ImGui::GetFrameHeightWithSpacing() : 0.0F);
     if (ImGui::BeginChild("##player_list", ImVec2(0.0F, -buttons))) {
         if (scanning_) {
             ImGui::TextDisabled("Looking through the sound folders...");
         }
         if (library_.items.empty()) {
             if (!scanning_) {
-                ImGui::TextWrapped("No sounds yet. Add a folder that holds sound packs or SFZ instruments.");
+                ImGui::TextWrapped(setup_ != nullptr
+                                       ? "No sounds yet. Use Get sounds... below, or add a folder that holds "
+                                         "sound packs or SFZ instruments."
+                                       : "No sounds yet. Add a folder that holds sound packs or SFZ instruments.");
             }
         } else {
             draw_library_rows();
@@ -579,7 +603,146 @@ void PlayerView::draw_browser(float width, float height) {
     if (ImGui::Button("Rescan")) {
         rescan();
     }
+    if (setup_ != nullptr) {
+        draw_setup_status();
+        if (ImGui::Button("Get sounds...", ImVec2(-1.0F, 0.0F))) {
+            downloads_wanted_ = true;
+        }
+        ImGui::SetItemTooltip("Download free, verified sound libraries with their credits");
+        draw_downloads();
+    }
     ImGui::EndChild();
+}
+
+void PlayerView::draw_setup_status() {
+    const core::SoundSetup::Status s = setup_->status();
+    if (s.state != core::SoundSetup::State::Running) {
+        return;
+    }
+    const auto mb = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1.0e6; };
+    char text[160]{};
+    if (s.phase == "extract") {
+        std::snprintf(text, sizeof text, "Unpacking %s...", s.folder.c_str());
+    } else if (s.phase == "download") {
+        std::snprintf(text, sizeof text, "%s: %.0f of %.0f MB", s.folder.c_str(), mb(s.bytes), mb(s.total));
+    } else {
+        std::snprintf(text, sizeof text, "Starting %s...", s.folder.c_str());
+    }
+    ImGui::TextUnformatted(text);
+    const float fraction = s.phase == "download" && s.total > 0
+                               ? static_cast<float>(static_cast<double>(s.bytes) / static_cast<double>(s.total))
+                           : s.phase == "extract" ? 1.0F
+                                                  : 0.0F;
+    const float cancel = ImGui::CalcTextSize("Cancel").x + 2.0F * ImGui::GetStyle().FramePadding.x +
+                         ImGui::GetStyle().ItemSpacing.x;
+    ImGui::ProgressBar(fraction, ImVec2(-cancel, 0.0F), "");
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##sound_setup")) {
+        (void)setup_->cancel();
+    }
+    ImGui::SetItemTooltip("Stop; nothing is installed and the temporary files are removed");
+}
+
+void PlayerView::draw_downloads() {
+    const char* const kPopup = "Get sounds";
+    if (downloads_wanted_) {
+        downloads_wanted_ = false;
+        downloads_ = setup_->list();
+        confirm_id_.clear();
+        setup_error_.clear();
+        ImGui::OpenPopup(kPopup);
+    }
+    const float scale = ui_scale();
+    ImGui::SetNextWindowSize(ImVec2(620.0F * scale, 0.0F), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(kPopup, nullptr, ImGuiWindowFlags_NoSavedSettings)) {
+        return;
+    }
+    const auto mb = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1.0e6; };
+    const bool busy = setup_->busy();
+    if (!downloads_.error.empty()) {
+        ImGui::TextColored(kError(), "%s", downloads_.error.c_str());
+    }
+    const auto chosen = std::ranges::find(downloads_.libraries, confirm_id_, &core::SoundDownload::id);
+    if (chosen != downloads_.libraries.end()) {
+        const core::SoundDownload& lib = *chosen;
+        std::string authors;
+        for (const std::string& a : lib.authors) {
+            authors += (authors.empty() ? "" : ", ") + a;
+        }
+        ImGui::TextUnformatted(lib.folder.c_str());
+        ImGui::TextWrapped("By %s. Licence: %s.", authors.c_str(), lib.licence.c_str());
+        ImGui::TextWrapped("Downloads %.0f MB from %s", mb(lib.archive_bytes), lib.archive_url.c_str());
+        ImGui::TextWrapped("Installs in %s and needs about %.0f MB of free space while installing. The download "
+                           "is checked against its SHA-256 before anything is unpacked.",
+                           (downloads_.packs / lib.folder).string().c_str(), mb(lib.archive_bytes + lib.unpacked_bytes));
+        if (!setup_error_.empty()) {
+            ImGui::TextColored(kError(), "%s", setup_error_.c_str());
+        }
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("Download and install")) {
+            setup_error_ = setup_->start(lib.id);
+            if (setup_error_.empty()) {
+                confirm_id_.clear();
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Back")) {
+            confirm_id_.clear();
+            setup_error_.clear();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::TextWrapped("Free sound libraries checked by Baccan Studio. Each downloads from its authors' "
+                       "published archive and installs with its credits; nothing is downloaded until you agree.");
+    if (busy) {
+        ImGui::TextColored(kWarning(), "Another library is being installed; it can be followed in the browser.");
+    }
+    if (ImGui::BeginTable("##sound_downloads", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Library", ImGuiTableColumnFlags_WidthStretch, 3.0F);
+        ImGui::TableSetupColumn("Licence", ImGuiTableColumnFlags_WidthStretch, 1.2F);
+        ImGui::TableSetupColumn("Download", ImGuiTableColumnFlags_WidthStretch, 1.2F);
+        ImGui::TableSetupColumn("##action", ImGuiTableColumnFlags_WidthStretch, 1.4F);
+        ImGui::TableHeadersRow();
+        for (const core::SoundDownload& lib : downloads_.libraries) {
+            ImGui::PushID(lib.id.c_str());
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(lib.folder.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(lib.licence.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%.0f MB", mb(lib.archive_bytes));
+            ImGui::TableNextColumn();
+            switch (lib.state) {
+            case core::SoundDownload::State::Installed:
+                ImGui::TextDisabled("Installed");
+                break;
+            case core::SoundDownload::State::Conflict:
+                ImGui::TextColored(kWarning(), "Folder in use");
+                ImGui::SetItemTooltip("%s already holds other files; they are left untouched",
+                                      (downloads_.packs / lib.folder).string().c_str());
+                break;
+            case core::SoundDownload::State::Available:
+                ImGui::BeginDisabled(busy);
+                if (ImGui::SmallButton("Install...")) {
+                    confirm_id_ = lib.id;
+                    setup_error_.clear();
+                }
+                ImGui::EndDisabled();
+                break;
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("Installed in %s", downloads_.packs.string().c_str());
+    if (ImGui::Button("Close")) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 // ---- The loaded instrument --------------------------------------------------------------------
@@ -842,6 +1005,7 @@ void PlayerView::draw_envelope(const core::TrackModel& t, ImVec2 size) {
         envelope_node_ = -1;
         bus_.break_coalescing();
     }
+    // `set_params` / `break_coalescing` above may replace `bus_.model().tracks`, invalidating `t`.
     ImGui::SetItemTooltip("Drag the points: attack, decay and release of this sound");
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -891,9 +1055,10 @@ void PlayerView::draw_envelope(const core::TrackModel& t, ImVec2 size) {
 
 void PlayerView::draw_tone(const core::TrackModel& t, ImVec2 size) {
     const float scale = ui_scale();
-    const float tone = value(t, pp::kTone);
-    const float resonance = value(t, pp::kResonance);
-    const float contour = pp::contour_octaves(value(t, pp::kContour));
+    float tone = value(t, pp::kTone);
+    float resonance = value(t, pp::kResonance);
+    float contour = pp::contour_octaves(value(t, pp::kContour));
+    float velocity_tone = value(t, pp::kVelocityTone);
 
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##player_tone", size);
@@ -913,6 +1078,12 @@ void PlayerView::draw_tone(const core::TrackModel& t, ImVec2 size) {
         set_params({{pp::kTone, std::clamp((mouse.x - left) / width, 0.0F, 1.0F)},
                     {pp::kResonance, std::clamp((zero - mouse.y) / std::max(1.0F, zero - top), 0.0F, 1.0F)}},
                    "Tone", true);
+        if (const core::TrackModel* now = track()) {
+            tone = value(*now, pp::kTone);
+            resonance = value(*now, pp::kResonance);
+            contour = pp::contour_octaves(value(*now, pp::kContour));
+            velocity_tone = value(*now, pp::kVelocityTone);
+        }
     }
     if (ImGui::IsItemDeactivated()) {
         tone_drag_ = false;
@@ -930,7 +1101,7 @@ void PlayerView::draw_tone(const core::TrackModel& t, ImVec2 size) {
     }
     dl->AddLine(ImVec2(left, zero), ImVec2(left + width, zero), kGraphGrid());
     const bool open = tone >= 0.999F && resonance <= 0.001F && std::fabs(contour) < 0.02F &&
-                      value(t, pp::kVelocityTone) <= 0.001F;
+                      velocity_tone <= 0.001F;
     const double cutoff = bs::cutoff_hz(tone);
     const auto curve_at = [&](double cut, ImU32 line, bool filled) {
         std::vector<ImVec2> curve;
@@ -980,7 +1151,9 @@ void PlayerView::draw_sound_tab(const core::TrackModel& t) {
     if (side) {
         ImGui::SameLine();
     }
-    draw_tone(t, ImVec2(graph_width, graph_height));
+    if (const core::TrackModel* now = track()) {
+        draw_tone(*now, ImVec2(graph_width, graph_height));
+    }
 
     struct Control {
         std::uint32_t id;
@@ -1017,7 +1190,9 @@ void PlayerView::draw_sound_tab(const core::TrackModel& t) {
             if (i > 0 && ImGui::GetItemRectMax().x + spacing + cell <= right) {
                 ImGui::SameLine();
             }
-            knob(t, group.controls[i].id, group.controls[i].label);
+            if (const core::TrackModel* now = track()) {
+                knob(*now, group.controls[i].id, group.controls[i].label);
+            }
         }
         ImGui::EndGroup();
     }
@@ -1364,7 +1539,13 @@ void PlayerView::draw_instrument(float height) {
         }
     }
     draw_header(*t);
+    if (t = track(); t == nullptr || !t->instrument->sound.has_value() || t->instrument->slots().empty()) {
+        return;
+    }
     draw_presets(*t);
+    if (t = track(); t == nullptr || !t->instrument->sound.has_value() || t->instrument->slots().empty()) {
+        return;
+    }
     // In a low window the controls come first: the waveform makes room.
     const bool low = height < 430.0F * scale;
     const float keys = low ? 30.0F * scale : std::clamp(0.09F * height, 40.0F * scale, 64.0F * scale);
@@ -1387,18 +1568,24 @@ void PlayerView::draw_instrument(float height) {
             };
             if (item(Tab::Sound, "Sound")) {
                 if (ImGui::BeginChild("##player_sound")) {
-                    draw_sound_tab(*t);
+                    if (const core::TrackModel* now = track()) {
+                        draw_sound_tab(*now);
+                    }
                 }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
             if (item(Tab::Map, "Map")) {
-                draw_map_tab(*t, ImGui::GetContentRegionAvail().y);
+                if (const core::TrackModel* now = track()) {
+                    draw_map_tab(*now, ImGui::GetContentRegionAvail().y);
+                }
                 ImGui::EndTabItem();
             }
             if (item(Tab::About, "About this sound")) {
                 if (ImGui::BeginChild("##player_about")) {
-                    draw_about_tab(*t);
+                    if (const core::TrackModel* now = track()) {
+                        draw_about_tab(*now);
+                    }
                 }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
@@ -1410,7 +1597,9 @@ void PlayerView::draw_instrument(float height) {
         }
     }
     ImGui::EndChild();
-    draw_keyboard(*t, ImVec2(ImGui::GetContentRegionAvail().x, keys));
+    if (const core::TrackModel* now = track()) {
+        draw_keyboard(*now, ImVec2(ImGui::GetContentRegionAvail().x, keys));
+    }
 }
 
 void PlayerView::draw() {

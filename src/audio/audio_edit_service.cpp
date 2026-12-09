@@ -190,9 +190,10 @@ AudioEditStatus AudioEditService::start(std::uint32_t track_id, std::uint32_t cl
     }
     status.state = AudioEditState::Running;
     replace_status(status);
+    const std::uint64_t generation = bus_.project_generation();
     auto activity = std::make_shared<core::JobRegistry::Job>(
         core::JobRegistry::global().start("audio_edit", "Editing audio", core::audio_edit_op_label(op)));
-    editor_.post([this, job = std::move(job), activity] {
+    editor_.post([this, job = std::move(job), generation, activity] {
         core::AudioEditOutput output;
         try {
             output = core::render_audio_edit(job);
@@ -206,7 +207,7 @@ AudioEditStatus AudioEditService::start(std::uint32_t track_id, std::uint32_t cl
         }
         {
             const std::scoped_lock lock(mutex_);
-            done_ = Finished{job, std::move(output), false};
+            done_ = Finished{job, std::move(output), generation, false};
         }
         wake();
     });
@@ -255,9 +256,10 @@ AudioEditStatus AudioEditService::save_selection(std::uint32_t track_id, std::ui
     job.clip = *clip;
     job.transport = zone_id.has_value() ? core::zone_edit_transport() : bus_.model().transport;
     job.output_dir = sample_directory_();
+    const std::uint64_t generation = bus_.project_generation();
     auto activity = std::make_shared<core::JobRegistry::Job>(
         core::JobRegistry::global().start("audio_save_sample", "Saving the selection as a sample", job.clip.name));
-    editor_.post([this, job = std::move(job), activity] {
+    editor_.post([this, job = std::move(job), generation, activity] {
         core::AudioEditOutput output;
         try {
             const core::TempoMap tempo = job.transport.tempo_map();
@@ -285,7 +287,7 @@ AudioEditStatus AudioEditService::save_selection(std::uint32_t track_id, std::ui
         }
         {
             const std::scoped_lock lock(mutex_);
-            done_ = Finished{job, std::move(output), true};
+            done_ = Finished{job, std::move(output), generation, true};
         }
         wake();
     });
@@ -307,6 +309,15 @@ void AudioEditService::poll() {
         }
     }
     if (!done.has_value()) {
+        return;
+    }
+    if (done->generation != bus_.project_generation()) {
+        if (!done->sample && !done->output.path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(done->output.path, ec);
+        }
+        status_.state = AudioEditState::Failed;
+        status_.error = "Project changed before the edit finished";
         return;
     }
     const core::AudioEditOutput& output = done->output;

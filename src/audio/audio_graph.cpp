@@ -159,6 +159,7 @@ AudioGraph::~AudioGraph() {
     const GraphPlan* pending = pending_plan_.exchange(nullptr, std::memory_order_acq_rel);
     delete pending;
     delete active_plan_;
+    delete plan_waiting_for_retirement_;
     active_plan_ = nullptr;
     for (const GarbageItem& item : pending_retire_) {
         if (item.ptr != nullptr && item.destroy != nullptr) {
@@ -184,11 +185,8 @@ void AudioGraph::sync_from_project(const core::ProjectModel& project) {
         const std::uint32_t tid = (*it)->track_id();
         const core::TrackModel* tm = project.find_track(tid);
         if (tm == nullptr || to_audio_kind(tm->kind) != (*it)->kind()) {
-            GarbageItem item;
-            item.ptr = static_cast<void*>(it->release());
-            item.destroy = [](void* p) noexcept { delete static_cast<ChannelStrip*>(p); };
+            retire_strip(std::move(*it));
             it = strips_.erase(it);
-            pending_retire_.push_back(item);
         } else {
             ++it;
         }
@@ -672,11 +670,8 @@ bool AudioGraph::remove_track(std::uint32_t track_id) {
         return m.strip != nullptr && m.strip->track_id() == track_id;
     });
 
-    GarbageItem item;
-    item.ptr = static_cast<void*>(it->release());
-    item.destroy = [](void* p) noexcept { delete static_cast<ChannelStrip*>(p); };
+    retire_strip(std::move(*it));
     strips_.erase(it);
-    pending_retire_.push_back(item);
 
     publish_plan();
     return true;
@@ -750,13 +745,7 @@ bool AudioGraph::set_track_instrument(std::uint32_t track_id, std::unique_ptr<Au
     if (strip == nullptr || strip->kind() != TrackKind::Instrument) {
         return false;
     }
-    std::unique_ptr<AudioDevice> old = strip->set_instrument(std::move(device));
-    if (old != nullptr) {
-        GarbageItem item;
-        item.ptr = static_cast<void*>(old.release());
-        item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
-        pending_retire_.push_back(item);
-    }
+    retire_device(strip->set_instrument(std::move(device)));
     publish_plan();
     return true;
 }
@@ -767,13 +756,7 @@ bool AudioGraph::set_track_insert(std::uint32_t track_id, std::size_t slot_index
     if (strip == nullptr || slot_index >= ChannelStrip::kMaxInserts) {
         return false;
     }
-    std::unique_ptr<AudioDevice> old = strip->set_insert(slot_index, std::move(device));
-    if (old != nullptr) {
-        GarbageItem item;
-        item.ptr = static_cast<void*>(old.release());
-        item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
-        pending_retire_.push_back(item);
-    }
+    retire_device(strip->set_insert(slot_index, std::move(device)));
     publish_plan();
     return true;
 }
@@ -1146,19 +1129,39 @@ void AudioGraph::begin_tune_block_rt(std::uint64_t clock, std::uint32_t fade_fra
 }
 
 void AudioGraph::swap_pending_plan_rt(Graveyard& graveyard) noexcept {
+    const auto queue_retired = [&](GraphPlan* plan) {
+        if (plan == nullptr) {
+            return true;
+        }
+        while (plan->retire_cursor < plan->retire_on_activate.size()) {
+            GarbageItem& item = plan->retire_on_activate[plan->retire_cursor];
+            if (!graveyard.retire_item(item)) {
+                return false;
+            }
+            item.ptr = nullptr;
+            ++plan->retire_cursor;
+        }
+        return true;
+    };
+    if (plan_waiting_for_retirement_ != nullptr) {
+        if (!graveyard.retire(plan_waiting_for_retirement_)) {
+            return;
+        }
+        plan_waiting_for_retirement_ = nullptr;
+    }
+    // A plan must not go to the maintenance lane with owner-thread objects still attached.
+    if (!queue_retired(active_plan_)) {
+        return;
+    }
     GraphPlan* next = pending_plan_.exchange(nullptr, std::memory_order_acquire);
     if (next == nullptr) {
         return;
     }
-    if (active_plan_ != nullptr) {
-        graveyard.retire(active_plan_);
-    }
-    for (GarbageItem& item : next->retire_on_activate) {
-        if (item.ptr != nullptr && graveyard.retire_item(item)) {
-            item.ptr = nullptr;
-        }
+    if (!graveyard.retire(active_plan_)) {
+        plan_waiting_for_retirement_ = active_plan_;
     }
     active_plan_ = next;
+    (void)queue_retired(active_plan_);
 }
 
 ChannelStrip* AudioGraph::find_strip_rt(std::uint32_t track_id) const noexcept {
@@ -1797,18 +1800,37 @@ void AudioGraph::process_rt(float* out_l, float* out_r, std::uint32_t nframes, d
 
 // ---- Async plugin loading (M15) ----------------------------------------------------------------
 
+bool AudioGraph::prepare_device_retirement(AudioDevice* dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    const bool external = std::string_view(dev->format_name()) != "builtin";
+    if (external) {
+        if (before_device_retired_) {
+            before_device_retired_(*dev);
+        }
+        dev->detach_gui();
+    }
+    listed_params_.erase(dev);
+    origin_params_.erase(dev);
+    return external;
+}
+
 void AudioGraph::retire_device(std::unique_ptr<AudioDevice> dev) {
     if (dev != nullptr) {
-        // Main thread: an open plugin editor must let go of the view before the device is retired
-        // (the UI closes the now-orphaned editor window on its next frame).
-        dev->detach_gui();
-        listed_params_.erase(dev.get());
-        origin_params_.erase(dev.get());
-        GarbageItem item;
-        item.ptr = static_cast<void*>(dev.release());
-        item.destroy = [](void* p) noexcept { delete static_cast<AudioDevice*>(p); };
-        pending_retire_.push_back(item);
+        const bool owner = prepare_device_retirement(dev.get());
+        pending_retire_.push_back({dev.get(), [](void* p) noexcept { delete static_cast<AudioDevice*>(p); }, owner});
+        (void)dev.release();
     }
+}
+
+void AudioGraph::retire_strip(std::unique_ptr<ChannelStrip> strip) {
+    bool owner = prepare_device_retirement(strip->instrument());
+    for (std::size_t i = 0; i < ChannelStrip::kMaxInserts; ++i) {
+        owner |= prepare_device_retirement(strip->insert(i));
+    }
+    pending_retire_.push_back({strip.get(), [](void* p) noexcept { delete static_cast<ChannelStrip*>(p); }, owner});
+    (void)strip.release();
 }
 
 bool AudioGraph::should_load_async(std::string_view plugin_id) {
@@ -1952,8 +1974,9 @@ void AudioGraph::sync_slot(ChannelStrip& s, int slot, const core::DeviceInstance
         return;
     }
     loading_.erase(key);
-    retire_device(set_slot_device(s, slot, create_device_from_model(model, is_aux)));
-    apply_model_to_device(slot_device(s, slot), model, true);
+    auto device = create_device_from_model(model, is_aux);
+    apply_model_to_device(device.get(), model, true);
+    retire_device(set_slot_device(s, slot, std::move(device)));
 }
 
 bool AudioGraph::is_slot_loading(std::uint32_t track_id, int slot_index) const {
@@ -1984,8 +2007,8 @@ bool AudioGraph::poll_async_loads() {
             continue;
         }
         loading_.erase(it);
+        apply_model_to_device(r.device.get(), r.model, true);
         retire_device(set_slot_device(*strip, r.slot, std::move(r.device)));
-        apply_model_to_device(slot_device(*strip, r.slot), r.model, true);
     }
     // Join the loader threads whose result was just delivered (their last action was the push).
     std::erase_if(loader_threads_, [&finished](std::thread& t) {

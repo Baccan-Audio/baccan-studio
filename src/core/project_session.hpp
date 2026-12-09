@@ -37,12 +37,12 @@ void push_recent_project(std::vector<std::string>& recent, const std::filesystem
 bool prune_missing_recent_projects(std::vector<std::string>& recent);
 
 // ---- Crash-recovery autosave (M20) ------------------------------------------------------------
-// Each running instance writes `<config_dir>/autosave/autosave-<pid>.baccan.json` plus a small
+// Each running instance writes `<config_dir>/autosave/autosave-<pid>.baccan` plus a small
 // `autosave-<pid>.meta.json` sidecar while its project has unsaved changes. A clean exit removes
 // both. Files left behind by a process that is no longer alive are offered for recovery.
 
 struct AutosaveInfo {
-    std::filesystem::path project_file;  ///< autosave-<pid>.baccan.json
+    std::filesystem::path project_file;  ///< autosave-<pid>.baccan
     std::filesystem::path meta_file;     ///< autosave-<pid>.meta.json
     std::string original_path;           ///< project path at the time (empty = untitled)
     std::int64_t saved_at_unix = 0;      ///< seconds since the Unix epoch

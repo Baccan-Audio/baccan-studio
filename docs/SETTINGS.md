@@ -62,17 +62,25 @@ Baccan does not host.
 
 ## MCP HTTP transport
 
-Disabled by default. When enabled it listens on `127.0.0.1:<port>` (default 8765) only:
+Disabled by default. Before enabling it in **Settings → MCP**, set `BACCAN_MCP_HTTP_TOKEN` in the
+application's environment. Use a randomly generated secret (for example, `openssl rand -hex 32`),
+32–256 characters from `A–Z`, `a–z`, `0–9`, `-`, `_`, `.`, `~`. HTTP refuses to start without it;
+the token is not stored in Baccan's settings. The Unix socket and CLI do not need this token.
+
+The HTTP listener binds only to `127.0.0.1:<port>` (default 8765). Send `Authorization: Bearer <token>`
+on every MCP request, including both legs of SSE. Missing or incorrect credentials get `401`:
 
 - **Streamable HTTP:** `POST /mcp` with one JSON-RPC message or a batch → `application/json`
   response (`202 Accepted` for notifications). `GET /mcp` → 405 (no server-initiated stream).
 - **Legacy HTTP+SSE:** `GET /sse` opens an event stream announcing
   `event: endpoint` → `/messages?session_id=…`; `POST` JSON-RPC there, responses arrive as
   `event: message`.
-- `GET /health` → `ok`.
-- Requests whose `Host` or `Origin` is not loopback get `403` (DNS-rebinding protection).
+- `GET /health` → `ok` without credentials; it does not expose project data.
+- A missing or non-loopback `Host`, or a non-loopback `Origin`, gets `403`.
 
-Client configuration example: `{ "mcpServers": { "baccan": { "url": "http://127.0.0.1:8765/mcp" } } }`.
+In clients that support custom headers, set `url` to `http://127.0.0.1:8765/mcp` and set
+`headers.Authorization` to `Bearer <token>`. Keep the client configuration private. Do not expose
+this unencrypted loopback service through a network listener or proxy.
 
 ## Power saving (M15)
 

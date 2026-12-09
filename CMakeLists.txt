@@ -74,6 +74,7 @@ add_library(baccan_core STATIC
     src/core/sfz_import.cpp
     src/core/sound_catalog.cpp
     src/core/sound_library.cpp
+    src/core/sound_setup.cpp
     src/core/sample_analysis.cpp
     src/core/device_gesture.cpp
     src/core/wav_io.cpp
@@ -112,6 +113,10 @@ target_include_directories(baccan_core PUBLIC
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(baccan_core PUBLIC nlohmann_json::nlohmann_json
                                   PRIVATE baccan_audio_decoders ZLIB::ZLIB baccan::warnings)
+# A program run from this build tree uses the source tree's sound setup files; installed ones use
+# <prefix>/share/baccan-studio/baciccia only (never a folder found by walking up from the program).
+set_source_files_properties(src/core/sound_setup.cpp PROPERTIES COMPILE_DEFINITIONS
+    "BACCAN_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\";BACCAN_BINARY_DIR=\"${CMAKE_BINARY_DIR}\"")
 if(BACCAN_WITH_FFMPEG)
     target_link_libraries(baccan_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(baccan_core PUBLIC BACCAN_HAVE_FFMPEG=1)
@@ -291,6 +296,12 @@ endif()
 add_subdirectory(plugins/baccan-drums)
 
 include(GNUInstallDirs)
+if(sdl3_SOURCE_DIR)
+    # The fetched SDL3 runtime is installed alongside the application (not necessarily in ld.so's
+    # search path). Keep the install usable at any prefix, including a staged AppImage.
+    file(RELATIVE_PATH _baccan_lib_from_bin "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+    set_property(TARGET baccan-studio APPEND PROPERTY INSTALL_RPATH "$ORIGIN/${_baccan_lib_from_bin}")
+endif()
 install(TARGETS baccan-studio baccan-plugin-worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES include/baccan_sdk/baccan_extension_api.h DESTINATION include/baccan_sdk)
 
@@ -313,6 +324,10 @@ install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio
 install(FILES assets/fonts/README.md assets/fonts/Inter-LICENSE.txt assets/fonts/Lucide-LICENSE.txt
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/fonts)
 install(DIRECTORY assets/instrument-definitions DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
+# Baciccia libraries are optional; installing Studio does not download samples.
+set(BACCAN_SOUND_SETUP_DIR ${CMAKE_INSTALL_DATADIR}/baccan-studio/baciccia)
+install(PROGRAMS tools/setup_baciccia.py DESTINATION ${BACCAN_SOUND_SETUP_DIR})
+install(FILES assets/sound-catalog/downloads.json DESTINATION ${BACCAN_SOUND_SETUP_DIR})
 install(PROGRAMS packaging/yabridge/install_yabridge.sh
         DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio/yabridge)
 

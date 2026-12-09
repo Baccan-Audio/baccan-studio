@@ -13,6 +13,7 @@ namespace baccan::audio {
 struct GarbageItem {
     void* ptr = nullptr;
     void (*destroy)(void*) noexcept = nullptr;
+    bool on_owner_thread = false; ///< plugin objects whose destruction can call main-thread APIs
 };
 static_assert(std::is_trivially_copyable_v<GarbageItem>);
 
@@ -37,7 +38,7 @@ public:
         if (item.ptr == nullptr || item.destroy == nullptr) {
             return true;
         }
-        return queue_.try_push(item);
+        return item.on_owner_thread ? owner_queue_.try_push(item) : queue_.try_push(item);
     }
 
     /// RT-safe: enqueues `ptr` for destruction on the maintenance thread.
@@ -53,8 +54,11 @@ public:
         return queue_.try_push(item);
     }
 
-    /// Non-RT: drains and destroys all currently queued items. Returns the count destroyed.
+    /// Non-RT: drains the maintenance lane (only when the worker is stopped or from the worker).
     std::size_t drain() noexcept;
+
+    /// Graph owner thread only: finalizes plugins after the audio callback gives them back.
+    std::size_t drain_owner() noexcept;
 
     /// Non-RT: starts the background maintenance thread that drains the queue every ~15 ms.
     void start_maintenance_thread();
@@ -62,13 +66,18 @@ public:
     /// Non-RT: stops the background maintenance thread and performs a final drain.
     void stop_maintenance_thread() noexcept;
 
-    [[nodiscard]] std::size_t pending_count() const noexcept { return queue_.size_approx(); }
+    [[nodiscard]] std::size_t pending_count() const noexcept {
+        return queue_.size_approx() + owner_queue_.size_approx();
+    }
     [[nodiscard]] std::size_t total_destroyed() const noexcept {
         return total_destroyed_.load(std::memory_order_acquire);
     }
 
 private:
-    core::SpscQueue<GarbageItem, kCapacity> queue_;
+    using Queue = core::SpscQueue<GarbageItem, kCapacity>;
+    std::size_t drain_queue(Queue& queue) noexcept;
+    Queue queue_;
+    Queue owner_queue_;
     std::atomic<bool> running_{false};
     std::atomic<std::size_t> total_destroyed_{0};
     std::thread worker_;

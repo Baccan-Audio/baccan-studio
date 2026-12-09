@@ -1,10 +1,18 @@
 #include "core/zip_archive.hpp"
 
+#include "core/sha256.hpp"
+
 #include <zlib.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace baccan::core {
 
@@ -315,14 +323,21 @@ bool is_zip_file(const std::filesystem::path& path) {
 }
 
 bool ZipReader::open(const std::filesystem::path& path) {
-    path_ = path;
     entries_.clear();
     error_.clear();
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
+    file_size_ = 0;
+    if (in_.is_open()) {
+        in_.close();
+    }
+    in_.clear();
+    in_.open(path, std::ios::binary | std::ios::ate);
+    auto& in = in_;
+    const auto end = in.tellg();
+    if (!in || end < 0) {
         return fail("Cannot open " + path.string());
     }
-    const auto file_size = static_cast<std::uint64_t>(in.tellg());
+    const auto file_size = static_cast<std::uint64_t>(end);
+    file_size_ = file_size;
     const std::uint64_t tail = std::min<std::uint64_t>(file_size, 22U + 65535U + 20U);
     std::vector<unsigned char> buf(static_cast<std::size_t>(tail));
     in.seekg(static_cast<std::streamoff>(file_size - tail));
@@ -359,7 +374,7 @@ bool ZipReader::open(const std::filesystem::path& path) {
         cd_size = get64(rec + 40);
         cd_offset = get64(rec + 48);
     }
-    if (cd_offset + cd_size > file_size || cd_size > (1ULL << 28)) {
+    if (cd_offset > file_size || cd_size > file_size - cd_offset || cd_size > (1ULL << 28)) {
         return fail("Corrupt central directory");
     }
     std::vector<unsigned char> cd(static_cast<std::size_t>(cd_size));
@@ -419,20 +434,47 @@ const ZipReader::Entry* ZipReader::find(std::string_view name) const {
     return it == entries_.end() ? nullptr : &*it;
 }
 
-bool ZipReader::stream(const Entry& entry,
-                       const std::function<bool(const char*, std::size_t)>& sink) {
-    std::ifstream in(path_, std::ios::binary);
-    if (!in) {
-        return fail("Cannot open " + path_.string());
-    }
+bool ZipReader::seek_data(const Entry& entry) {
     unsigned char lh[30] = {};
-    in.seekg(static_cast<std::streamoff>(entry.offset));
-    in.read(reinterpret_cast<char*>(lh), sizeof lh);
-    if (in.gcount() != static_cast<std::streamsize>(sizeof lh) || get32(lh) != kLocalSig) {
+    if (entry.offset > file_size_ || file_size_ - entry.offset < sizeof lh) {
         return fail("Corrupt local header for " + entry.name);
     }
-    const std::uint64_t data_start = entry.offset + 30 + get16(lh + 26) + get16(lh + 28);
-    in.seekg(static_cast<std::streamoff>(data_start));
+    in_.clear();
+    in_.seekg(static_cast<std::streamoff>(entry.offset));
+    in_.read(reinterpret_cast<char*>(lh), sizeof lh);
+    if (in_.gcount() != static_cast<std::streamsize>(sizeof lh) || get32(lh) != kLocalSig) {
+        return fail("Corrupt local header for " + entry.name);
+    }
+    const std::uint64_t header_size = sizeof lh + get16(lh + 26) + get16(lh + 28);
+    const std::uint64_t available = file_size_ - entry.offset;
+    if (header_size > available || entry.comp_size > available - header_size) {
+        return fail("Truncated entry " + entry.name);
+    }
+    in_.seekg(static_cast<std::streamoff>(entry.offset + header_size));
+    return in_.good() || fail("Cannot seek to " + entry.name);
+}
+
+std::string ZipReader::asset_key(const Entry& entry) {
+    if (!seek_data(entry)) {
+        return {};
+    }
+    const std::string payload = sha256_stream_hex(in_, entry.comp_size);
+    if (payload.empty()) {
+        fail("Cannot read " + entry.name);
+        return {};
+    }
+    // Include the decoding fields so no alternate interpretation of the same bytes can hit a
+    // cache entry produced under a different layout or checksum.
+    return sha256_hex(payload + ':' + std::to_string(entry.method) + ':' + std::to_string(entry.size) +
+                      ':' + std::to_string(entry.crc));
+}
+
+bool ZipReader::stream(const Entry& entry,
+                       const std::function<bool(const char*, std::size_t)>& sink) {
+    if (!seek_data(entry)) {
+        return false;
+    }
+    auto& in = in_;
 
     std::uint32_t crc = static_cast<std::uint32_t>(crc32(0L, nullptr, 0));
     std::uint64_t produced = 0;
@@ -533,30 +575,37 @@ bool ZipReader::extract(const Entry& entry, const std::filesystem::path& dest) {
             return fail("Not enough disk space to extract " + entry.name);
         }
     }
-    std::filesystem::path tmp = dest;
-    tmp += ".part";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return fail("Cannot write " + tmp.string());
-        }
-        const bool ok = stream(entry, [&out](const char* d, std::size_t n) {
-            out.write(d, static_cast<std::streamsize>(n));
-            return static_cast<bool>(out);
-        });
-        out.close();
-        if (!ok) {
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
+    struct TempFile {
+        std::string name;
+        ~TempFile() { if (!name.empty()) { (void)::unlink(name.c_str()); } }
+    };
+    std::string pattern = (dest.parent_path() / ".baccan-extract.XXXXXX").string();
+    const int fd = ::mkostemp(pattern.data(), O_CLOEXEC);
+    if (fd < 0) {
+        return fail("Cannot create temporary file for " + dest.string());
+    }
+    TempFile tmp{std::move(pattern)};
+    const auto close_file = [](std::FILE* file) noexcept { (void)std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close_file)> out(::fdopen(fd, "wb"), close_file);
+    if (!out) {
+        (void)::close(fd);
+        return fail("Cannot open temporary file for " + dest.string());
+    }
+    const bool ok = stream(entry, [&out](const char* d, std::size_t n) {
+        return std::fwrite(d, 1, n, out.get()) == n;
+    });
+    if (std::fclose(out.release()) != 0) {
+        return fail("Cannot finish writing " + dest.string());
+    }
+    if (!ok) {
+        return false;
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, dest, ec);
+    std::filesystem::rename(tmp.name, dest, ec);
     if (ec) {
-        std::filesystem::remove(tmp, ec);
         return fail("Cannot move " + dest.string() + " into place");
     }
+    tmp.name.clear();
     return true;
 }
 

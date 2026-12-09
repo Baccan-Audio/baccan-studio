@@ -5,14 +5,20 @@
 #include "ai/mcp_server.hpp"
 #include "audio/audio_engine.hpp"
 #include "core/command_bus.hpp"
+#include "core/job_registry.hpp"
 #include "core/project_session.hpp"
+#include "core/sound_setup.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
+#include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 using nlohmann::json;
 using namespace baccan;
@@ -129,4 +135,156 @@ TEST_CASE("MCP player: bad requests change nothing", "[mcp][player]") {
     CHECK(s.call("player_open_editor", {{"track_id", 999}})["ok"] == false);
     CHECK(s.call("player_nonsense", json::object())["ok"] == false);
     CHECK(s.bus.undo_count() == steps);
+}
+
+// ---- Verified sound libraries (player_sound_*) -------------------------------------------------
+
+namespace {
+
+json wait_for_install(Studio& s) {
+    for (int i = 0; i < 300; ++i) {
+        json status = s.call("player_sound_status", json::object());
+        if (status["state"] != "running") {
+            return status;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    FAIL("the install did not end");
+    return {};
+}
+
+} // namespace
+
+TEST_CASE("MCP player: a verified sound library installs from a local archive, with consent",
+          "[mcp][player][setup]") {
+    namespace fs = std::filesystem;
+    Studio s;
+    const test::SoundDownloadFixture f = test::write_sound_download_fixture(s.dir.path);
+    json broken = f.library;
+    broken["id"] = "tampered";
+    broken["folder"] = "Tampered Library";
+    broken["sha256"] = std::string(64, '0');
+    const fs::path manifest = test::write_text(
+        s.dir.path / "downloads.json", json{{"format", 1}, {"libraries", {f.library, broken}}}.dump());
+    const fs::path packs = s.dir.path / "data" / "packs";
+    core::SoundSetup setup;
+    setup.set_files(fs::path(BACCAN_SOURCE_DIR) / "tools" / "setup_baciccia.py", manifest);
+    setup.set_packs_dir(packs);
+    s.mcp.set_sound_setup(&setup);
+
+    json listed = s.call("player_sound_downloads", json::object());
+    REQUIRE(listed["ok"] == true);
+    REQUIRE(listed["libraries"].size() == 2U);
+    CHECK(listed["libraries"][0]["state"] == "available");
+    CHECK(listed["libraries"][0]["authors"][0] == "Fixture Author");
+    CHECK(listed["packs_folder"] == packs.string());
+
+    // Nothing happens without consent, for an unknown library or with nothing to cancel.
+    json refused = s.call("player_sound_install", {{"library_id", "fixture"}});
+    CHECK(refused["ok"] == false);
+    CHECK(refused["error"].get<std::string>().find("consent") != std::string::npos);
+    refused = s.call("player_sound_install", {{"library_id", "nothing"}, {"consent", true}});
+    CHECK(refused["error"].get<std::string>().find("available: fixture, tampered") != std::string::npos);
+    CHECK(s.call("player_sound_cancel", json::object())["ok"] == false);
+    CHECK_FALSE(fs::exists(packs));
+
+    json started = s.call("player_sound_install",
+                          {{"library_id", "fixture"}, {"consent", true}, {"archive", f.zip.string()}});
+    REQUIRE(started["ok"] == true);
+    json done = wait_for_install(s);
+    INFO(done.dump());
+    REQUIRE(done["state"] == "done");
+    CHECK(done["already_installed"] == false);
+    CHECK(setup.installed_count() == 1U);
+    CHECK(fs::is_regular_file(packs / "Fixture Library" / "test.sfz"));
+    const json credits = json::parse(std::ifstream(packs / "Fixture Library" / "credits.json"));
+    CHECK(credits["licence"] == "CC0-1.0");
+    CHECK(s.call("player_sound_downloads", json::object())["libraries"][0]["state"] == "installed");
+    const json library = s.call("player_library", {{"folder", packs.string()}});
+    CHECK(library["count"] == 1);
+
+    // Installing again changes nothing and says so.
+    const json again = s.call("player_sound_install", {{"library_id", "fixture"}, {"consent", true}});
+    CHECK(again["ok"] == true);
+    CHECK(again["already_installed"] == true);
+    CHECK(setup.installed_count() == 1U);
+
+    // An archive that is not the published one is refused, and leaves nothing behind.
+    REQUIRE(s.call("player_sound_install", {{"library_id", "tampered"}, {"consent", true}, {"archive", f.zip.string()}})
+                ["ok"] == true);
+    const json failed = wait_for_install(s);
+    CHECK(failed["state"] == "failed");
+    CHECK(failed["message"].get<std::string>().find("SHA-256") != std::string::npos);
+    std::vector<std::string> left;
+    for (const auto& entry : fs::directory_iterator(packs)) {
+        left.push_back(entry.path().filename().string());
+    }
+    CHECK(left == std::vector<std::string>{"Fixture Library"});
+
+    // A folder of the same name that the setup did not make is left alone.
+    fs::create_directories(packs / "Tampered Library");
+    CHECK(s.call("player_sound_downloads", json::object())["libraries"][1]["state"] == "conflict");
+    CHECK(s.call("player_sound_install", {{"library_id", "tampered"}, {"consent", true}})["error"]
+              .get<std::string>()
+              .find("left untouched") != std::string::npos);
+}
+
+TEST_CASE("MCP player: a running sound install is cancelled and tells why", "[mcp][player][setup]") {
+    namespace fs = std::filesystem;
+    Studio s;
+    const test::SoundDownloadFixture f = test::write_sound_download_fixture(s.dir.path);
+    const fs::path manifest =
+        test::write_text(s.dir.path / "downloads.json", json{{"format", 1}, {"libraries", {f.library}}}.dump());
+    // Stands in for a slow download: reports progress, then waits until it is interrupted.
+    const fs::path slow = test::write_text(s.dir.path / "slow_setup.py",
+                                           "import sys, time\n"
+                                           "try:\n"
+                                           "    print('progress download 10 100', flush=True)\n"
+                                           "    time.sleep(60)\n"
+                                           "except KeyboardInterrupt:\n"
+                                           "    print('Installation cancelled.', file=sys.stderr)\n"
+                                           "    sys.exit(130)\n");
+    core::SoundSetup setup;
+    setup.set_files(slow, manifest);
+    setup.set_packs_dir(s.dir.path / "data" / "packs");
+    s.mcp.set_sound_setup(&setup);
+
+    REQUIRE(s.call("player_sound_install", {{"library_id", "fixture"}, {"consent", true}})["ok"] == true);
+    json running;
+    for (int i = 0; i < 200; ++i) {
+        running = s.call("player_sound_status", json::object());
+        if (running["phase"] == "download") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK(running["bytes"] == 10);
+    const json busy = s.call("player_sound_install", {{"library_id", "fixture"}, {"consent", true}});
+    CHECK(busy["error"].get<std::string>().find("Another sound library") != std::string::npos);
+    const auto asked = std::chrono::steady_clock::now();
+    REQUIRE(s.call("player_sound_cancel", json::object())["ok"] == true);
+    const json ended = wait_for_install(s);
+    CHECK(ended["state"] == "cancelled");
+    CHECK(std::chrono::steady_clock::now() - asked < std::chrono::seconds(5)); // interrupted, not killed
+    CHECK(setup.installed_count() == 0U);
+
+    // The activity indicator and activity_cancel reach the same install.
+    REQUIRE(s.call("player_sound_install", {{"library_id", "fixture"}, {"consent", true}})["ok"] == true);
+    std::uint64_t job = 0;
+    for (int i = 0; i < 200 && job == 0; ++i) {
+        for (const core::JobRegistry::Info& info : core::JobRegistry::global().snapshot(true)) {
+            if (info.kind == "sound_install" && info.state == core::JobRegistry::State::Running && info.cancellable) {
+                job = info.id;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(job != 0);
+    for (int i = 0; i < 200 && s.call("player_sound_status", json::object())["phase"] != "download"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    const json via_activity = s.call("activity_cancel", {{"id", job}});
+    INFO(via_activity.dump());
+    CHECK(via_activity["ok"] == true);
+    CHECK(wait_for_install(s)["state"] == "cancelled");
 }

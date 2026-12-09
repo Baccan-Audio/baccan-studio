@@ -30,8 +30,9 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
   several clips are stored once. Original bytes are kept (an MP3 stays an MP3), so nothing is
   re-encoded; files are copied in a streaming fashion, so projects of any size can be saved.
 - Opening extracts the audio into a content-addressed cache (`~/.cache/baccan-studio/assets/`,
-  override with `$BACCAN_CACHE_DIR`) and the clips point at the extracted files; the cache is
-  garbage-collected (30 days unused). Nothing is ever written next to the project.
+  override with `$BACCAN_CACHE_DIR`) and the clips point at the extracted files. The cache key is
+  SHA-256 of the stored entry bytes and decoding fields, not the ZIP's CRC32. Entries are extracted
+  through private temporary files and garbage-collected after 30 days unused.
 - Recordings of a container project are written to a per-project working directory in the cache
   (`<cache>/work/<id>/Recordings`) and embedded when the project is saved, so takes are not stored
   twice next to the project file.
@@ -45,7 +46,13 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
 - `project.json` is human-readable (`2`-space indented JSON, keys sorted) and the container is a standard ZIP.
 - Mandatory integer `format_version` (currently `1`); the loader validates it.
 - Stable integer IDs (`id`, `instance_id`) preserved across save/load round-trips (`SPEC PS-2`).
-- Audio referenced by `audio_path`: an embedded entry name in a container, otherwise a path (relative to the project folder or absolute, `SPEC PS-3`); preloaded into RAM (`AudioClipBuffer`) on load (`SPEC CL-2`).
+- `audio_path` is an embedded entry name in a container. When opening a legacy text project,
+  Baccan resolves relative paths from the project folder and refuses references that lead outside it,
+  including through symbolic links. If an older text project uses media elsewhere, move its audio
+  into the project folder and update the paths before opening it. Private autosave recovery still
+  reads recordings from working and cache folders. Audio is preloaded into RAM (`AudioClipBuffer`).
+  A container save keeps the names and settings of missing clips or pads, but not paths to files
+  that it could not embed.
 - Built-in device parameters stored as `{ "id": <param_id>, "value": <normalized_0_to_1> }` arrays; external plugin state stored as `state_b64` blobs (`SPEC PS-4`).
 - Audio clips (M16, optional): `playback_rate` (source seconds per timeline second) and `preserve_pitch` (time-stretch vs varispeed); `source_offset_beats` is the offset into the source file.
 - Audio clips (M22, optional): `gain_db` (-60..+24), `fade_in_beats`, `fade_out_beats` (linear, timeline beats); absent = 0.

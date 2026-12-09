@@ -159,7 +159,8 @@ std::vector<AutosaveInfo> find_recoverable_autosaves(const std::filesystem::path
     }
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const std::string name = entry.path().filename().string();
-        if (!name.starts_with("autosave-") || !name.ends_with(".meta.json")) {
+        if (!name.starts_with("autosave-") || !name.ends_with(".meta.json") ||
+            !std::filesystem::is_regular_file(entry.symlink_status(ec))) {
             continue;
         }
         std::ifstream in(entry.path());
@@ -174,7 +175,7 @@ std::vector<AutosaveInfo> find_recoverable_autosaves(const std::filesystem::path
         }
         info.meta_file = entry.path();
         info.project_file = dir / (autosave_stem(info.pid) + kProjectExtension);
-        if (!std::filesystem::exists(info.project_file, ec)) {
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(info.project_file, ec))) {
             continue;
         }
         info.original_path = meta.value("original_path", std::string{});

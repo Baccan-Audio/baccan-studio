@@ -1,6 +1,7 @@
 # Third-party dependencies (SPEC ST-4). Versions are pinned; system packages are preferred when
-# available (FIND_PACKAGE_ARGS), otherwise sources are downloaded.
+# available (FIND_PACKAGE_ARGS), otherwise sources are downloaded and checked against SHA-256.
 include(FetchContent)
+set(CMAKE_TLS_VERIFY ON)
 set(FETCHCONTENT_QUIET ON)
 
 # Conda environments on PATH expose their own headers/libraries (e.g. nlohmann_json, zlib) that
@@ -25,8 +26,10 @@ endif()
 set(SDL_SHARED ON  CACHE BOOL "" FORCE)
 set(SDL_STATIC OFF CACHE BOOL "" FORCE)
 set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL ON CACHE BOOL "Install the SDL3 runtime when built from source" FORCE)
 FetchContent_Declare(SDL3
     URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.2/SDL3-3.4.2.tar.gz
+    URL_HASH SHA256=ef39a2e3f9a8a78296c40da701967dd1b0d0d6e267e483863ce70f8a03b4050c
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SYSTEM
     FIND_PACKAGE_ARGS 3.2 CONFIG)
@@ -34,6 +37,7 @@ FetchContent_Declare(SDL3
 # ---- nlohmann/json ------------------------------------------------------------------------
 FetchContent_Declare(nlohmann_json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+    URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SYSTEM
     FIND_PACKAGE_ARGS 3.11 CONFIG)
@@ -41,20 +45,24 @@ FetchContent_Declare(nlohmann_json
 # ---- Dear ImGui (docking branch) ----------------------------------------------------------
 FetchContent_Declare(imgui
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b-docking.tar.gz
+    URL_HASH SHA256=90ded916bd57db2e0e171b6b098940a47c6f5042725dcdc67fb19940ca8bfdcc
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
 # ---- CLAP (official C ABI headers, SPEC ST-9) ---------------------------------------------
 FetchContent_Declare(clap
     URL https://github.com/free-audio/clap/archive/refs/tags/1.2.2.tar.gz
+    URL_HASH SHA256=1472bfe3b9f4eac3d7aca57d4a528f0c39709a2af82900253ce6a5b86e0b60e1
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SYSTEM)
 
 # M16: single-header audio decoders (MP3 / FLAC: dr_libs, Ogg Vorbis: stb_vorbis), pinned commits.
 FetchContent_Declare(dr_libs
     URL https://github.com/mackron/dr_libs/archive/7f032b984ae5dd3ab8a58721375aca9200f91965.tar.gz
+    URL_HASH SHA256=c5e9f50b4a97b2de0feb72c27a8c6b00d4849e9d53fb71fea36edced9103fe77
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_Declare(stb
     URL https://github.com/nothings/stb/archive/033efa1bcb750136ac98e997d53833b758e0089b.tar.gz
+    URL_HASH SHA256=bd07d2d5afbcfc0fe07b314ff9db0ae73047f92534937530d83a12aaf362b17f
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
 FetchContent_MakeAvailable(SDL3 nlohmann_json imgui clap dr_libs stb)

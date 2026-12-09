@@ -245,7 +245,7 @@ AppReply recover(const json& args, AppContext& ctx) {
             return fail("recovery failed: " + error);
         }
     } else {
-        auto loaded = core::load_project_file(it->project_file, &error);
+        auto loaded = core::load_trusted_recovery_snapshot(it->project_file, &error);
         if (!loaded.has_value()) {
             return fail("recovery failed: " + error);
         }

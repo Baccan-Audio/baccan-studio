@@ -231,8 +231,12 @@ std::string http_exchange(std::uint16_t port, const std::string& raw, int read_t
     return out;
 }
 
+constexpr std::string_view kTestHttpToken = "this-is-a-test-only-http-token-0000";
+const std::string kHttpAuthorization = "Authorization: Bearer " + std::string(kTestHttpToken) + "\r\n";
+const std::string kAuthenticatedHeaders = "Host: 127.0.0.1\r\n" + kHttpAuthorization;
+
 std::string post(const std::string& path, const std::string& body,
-                 const std::string& extra_headers = "Host: 127.0.0.1\r\n") {
+                 const std::string& extra_headers = kAuthenticatedHeaders) {
     return "POST " + path + " HTTP/1.1\r\n" + extra_headers +
            "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
            "\r\n\r\n" + body;
@@ -243,10 +247,24 @@ std::string post(const std::string& path, const std::string& body,
 
 TEST_CASE("MCP HTTP transport: Streamable HTTP POST /mcp, loopback checks", "[mcp][http][m12]") {
     Fixture f;
-    REQUIRE(f.mcp.start_http_server(0)); // ephemeral port: no clashes between parallel tests
+    CHECK_FALSE(f.mcp.start_http_server(0, ""));
+    CHECK_FALSE(f.mcp.start_http_server(0, "short"));
+    CHECK_FALSE(f.mcp.start_http_server(0, "this invalid token contains spaces"));
+    CHECK_FALSE(f.mcp.is_http_running());
+    REQUIRE(f.mcp.start_http_server(0, kTestHttpToken)); // ephemeral port for parallel tests
     const std::uint16_t port = f.mcp.http_port();
     REQUIRE(port != 0U);
     CHECK(f.mcp.is_http_running());
+
+    const std::string no_auth = http_exchange(port, post("/mcp", "{}", "Host: 127.0.0.1\r\n"));
+    CHECK(no_auth.starts_with("HTTP/1.1 401"));
+    CHECK(no_auth.find("WWW-Authenticate: Bearer") != std::string::npos);
+    CHECK(http_exchange(port, post("/mcp", "{}",
+              "Host: 127.0.0.1\r\nAuthorization: Bearer this-is-a-test-only-http-token-0001\r\n"))
+              .starts_with("HTTP/1.1 401"));
+    CHECK(http_exchange(port, post("/mcp", "{}", kHttpAuthorization)).starts_with("HTTP/1.1 403"));
+    CHECK(http_exchange(port, "POST /mcp HTTP/1.1\r\n" + kAuthenticatedHeaders +
+              "Content-Length: 2junk\r\n\r\n{}").starts_with("HTTP/1.1 400"));
 
     const std::string init = http_exchange(
         port, post("/mcp", R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})"));
@@ -271,8 +289,8 @@ TEST_CASE("MCP HTTP transport: Streamable HTTP POST /mcp, loopback checks", "[mc
               .starts_with("HTTP/1.1 403"));
     CHECK(http_exchange(port, post("/mcp", "{}", "Host: 127.0.0.1\r\nOrigin: https://evil.example\r\n"))
               .starts_with("HTTP/1.1 403"));
-    CHECK(http_exchange(port, "GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 405"));
-    CHECK(http_exchange(port, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 404"));
+    CHECK(http_exchange(port, "GET /mcp HTTP/1.1\r\n" + kAuthenticatedHeaders + "\r\n").starts_with("HTTP/1.1 405"));
+    CHECK(http_exchange(port, "GET /nope HTTP/1.1\r\n" + kAuthenticatedHeaders + "\r\n").starts_with("HTTP/1.1 404"));
     CHECK(http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 200"));
 
     f.mcp.stop_http_server();
@@ -282,8 +300,9 @@ TEST_CASE("MCP HTTP transport: Streamable HTTP POST /mcp, loopback checks", "[mc
 
 TEST_CASE("MCP HTTP transport: legacy SSE endpoint + /messages", "[mcp][http][m12]") {
     Fixture f;
-    REQUIRE(f.mcp.start_http_server(0));
+    REQUIRE(f.mcp.start_http_server(0, kTestHttpToken));
     const std::uint16_t port = f.mcp.http_port();
+    CHECK(http_exchange(port, "GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 401"));
 
     const int sse = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
@@ -291,7 +310,7 @@ TEST_CASE("MCP HTTP transport: legacy SSE endpoint + /messages", "[mcp][http][m1
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     REQUIRE(::connect(sse, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
-    const std::string get = "GET /sse HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
+    const std::string get = "GET /sse HTTP/1.1\r\n" + kAuthenticatedHeaders + "Accept: text/event-stream\r\n\r\n";
     (void)::send(sse, get.data(), get.size(), MSG_NOSIGNAL);
 
     std::string stream;
@@ -310,6 +329,7 @@ TEST_CASE("MCP HTTP transport: legacy SSE endpoint + /messages", "[mcp][http][m1
     REQUIRE(read_until("session_id="));
     const std::size_t at = stream.find("/messages?session_id=");
     const std::string endpoint = stream.substr(at, stream.find('\n', at) - at);
+    CHECK(http_exchange(port, post(endpoint, "{}", "Host: 127.0.0.1\r\n")).starts_with("HTTP/1.1 401"));
 
     const std::string ack = http_exchange(
         port, post(endpoint, R"({"jsonrpc":"2.0","id":42,"method":"tools/list"})"));

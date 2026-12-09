@@ -106,6 +106,21 @@ std::string sha256_hex(std::string_view data) {
     return s.finish();
 }
 
+std::string sha256_stream_hex(std::istream& stream, std::uint64_t bytes) {
+    Sha256 digest;
+    std::vector<char> chunk(static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 1U << 20U)));
+    while (bytes != 0) {
+        const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(bytes, chunk.size()));
+        stream.read(chunk.data(), static_cast<std::streamsize>(want));
+        if (!stream || static_cast<std::size_t>(stream.gcount()) != want) {
+            return {};
+        }
+        digest.update(reinterpret_cast<const unsigned char*>(chunk.data()), want);
+        bytes -= want;
+    }
+    return digest.finish();
+}
+
 std::string sha256_file_hex(const std::filesystem::path& path, const std::atomic<bool>* cancel) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {

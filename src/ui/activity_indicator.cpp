@@ -169,8 +169,17 @@ core::AfterFrameQueue& after_frame_queue() {
     return queue;
 }
 
+namespace {
+std::atomic<bool> g_ui_events_enabled{true};
+} // namespace
+
+void set_ui_events_enabled(bool enabled) noexcept {
+    g_ui_events_enabled.store(enabled, std::memory_order_release);
+}
+
 void wake_ui() {
-    if (SDL_WasInit(SDL_INIT_EVENTS) == 0) {
+    if (!g_ui_events_enabled.load(std::memory_order_acquire) ||
+        SDL_WasInit(SDL_INIT_EVENTS) == 0) {
         return;
     }
     SDL_Event wake{};

@@ -95,6 +95,11 @@ ctest --preset release
 
 Other packaging options (Flatpak, Windows plugins, yabridge) are described in [docs/PACKAGING.md](docs/PACKAGING.md).
 
+**Baciccia sounds are optional.** A fresh install includes the player and its catalogue metadata,
+not the sample libraries. From the source checkout, install the first CC0 library with
+`python3 tools/setup_baciccia.py install rubner-double-bass`. See the
+[Baciccia setup guide](docs/PLAYER.md#add-sounds-on-a-fresh-install) for installed and offline setups.
+
 ## Getting started
 
 The welcome song ("Scrapyard Orbit") loads on the first start: press **Space** to hear it. Then:

@@ -2257,6 +2257,14 @@ audio::player::PlayerService& McpServer::player_service() {
     return *player_service_;
 }
 
+core::SoundSetup& McpServer::sound_setup() {
+    if (sound_setup_ == nullptr) {
+        own_sound_setup_ = std::make_unique<core::SoundSetup>();
+        sound_setup_ = own_sound_setup_.get();
+    }
+    return *sound_setup_;
+}
+
 audio::AudioEditService& McpServer::audio_edit_service() {
     if (audio_edit_service_ == nullptr) {
         own_audio_edit_service_ = std::make_unique<audio::AudioEditService>(bus_);
@@ -2793,7 +2801,7 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
         if (is_player_tool(tool_name)) { // the preset player (mcp_player.cpp)
-            PlayerContext pc{bus_, player_service(), sound_folders_, player_editor_opener_};
+            PlayerContext pc{bus_, player_service(), sound_folders_, sound_setup(), player_editor_opener_};
             const PlayerToolResult reply = call_player_tool(tool_name, args, pc);
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
@@ -5234,6 +5242,7 @@ std::string McpServer::dispatch_socket_request(std::string request_json,
 void McpServer::run_stdio_loop(std::istream& in, std::ostream& out) {
     std::string line;
     while (std::getline(in, line)) {
+        (void)engine_.graveyard().drain_owner();
         if (line.empty()) {
             continue;
         }

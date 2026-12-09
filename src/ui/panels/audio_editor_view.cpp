@@ -257,6 +257,8 @@ void AudioEditorView::follow_job() {
     if (op.has_value() && core::is_audio_geometry_op(*op)) {
         clip_id_ = status.clip_id;
         fit_pending_ = true;
+    } else if (!zone_id_.has_value() && status.clip_id != clip_id_) {
+        return;
     }
     set_selection(status.selection);
 }
@@ -1269,9 +1271,11 @@ void AudioEditorView::draw_status(const Context& ctx) {
     bool changed = ImGui::SliderFloat("##clip_gain", &gain, -24.0F, 24.0F, "%+.1f dB");
     gain_rect_ = item_rect();
     const bool released = ImGui::IsItemDeactivated();
+    bool menu_changed = false;
     {
         const auto hooks = widgets::number_hooks("%+.1f dB");
-        changed |= widgets::value_context_menu("##clip_gain_menu", &gain, -24.0F, 24.0F, 0.0F, &hooks);
+        menu_changed = widgets::value_context_menu("##clip_gain_menu", &gain, -24.0F, 24.0F, 0.0F, &hooks);
+        changed |= menu_changed;
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
@@ -1285,14 +1289,15 @@ void AudioEditorView::draw_status(const Context& ctx) {
                 louder.zone.gain_db = gain;
                 constexpr std::uint64_t kZoneGainKey = 0x5A47000000000000ULL;
                 (void)bus_.set_sampler_zone(track_id_, std::move(louder),
-                                            kZoneGainKey | (static_cast<std::uint64_t>(track_id_) << 12U) | *zone_id_);
+                                            menu_changed ? 0ULL
+                                                         : (kZoneGainKey | (static_cast<std::uint64_t>(track_id_) << 12U) | *zone_id_));
             }
         }
     } else if (changed) {
         (void)bus_.set_clip_audio_params(track_id_, clip_id_, gain, ctx.clip.fade_in_beats,
-                                         ctx.clip.fade_out_beats, true);
+                                         ctx.clip.fade_out_beats, !menu_changed);
     }
-    if (released) {
+    if (released || menu_changed) {
         bus_.break_coalescing();
     }
     if (!message_.empty()) {

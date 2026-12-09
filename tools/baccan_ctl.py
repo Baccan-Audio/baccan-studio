@@ -828,9 +828,17 @@ def add_player_parser(sub: Any) -> None:
     q.add_argument("track", type=int)
     q.add_argument("name")
     s.add_parser("credits", help="Who made the loaded sounds, under which licence, and what they ask")
-    q = s.add_parser("open", help="Show the Baciccia window (running app): open TRACK [sound|map|about|CATEGORY]")
+    q = s.add_parser("open", help="Show the Baciccia window (running app): open TRACK [sound|map|about|downloads|CATEGORY]")
     q.add_argument("track", type=int)
-    q.add_argument("view", nargs="?", default="", help="sound, map, about, or a category such as Piano")
+    q.add_argument("view", nargs="?", default="", help="sound, map, about, downloads, or a category such as Piano")
+    s.add_parser("downloads", help="Verified sound libraries the app can download (nothing is downloaded)")
+    q = s.add_parser("install", help="Download and install one: install ID --yes [--archive ZIP]")
+    q.add_argument("library", help="Library id from 'player downloads'")
+    q.add_argument("--yes", action="store_true", help="Agree to the download, its size and its licence")
+    q.add_argument("--archive", default=None, help="A local ZIP of the same library instead of downloading it")
+    q.add_argument("--no-wait", action="store_true", help="Return at once instead of following the install")
+    s.add_parser("install-status", help="The sound library install that runs or ended last")
+    s.add_parser("install-cancel", help="Stop the sound library install that runs")
 
 
 def run_player(client: "McpClient", args: Any) -> int:
@@ -889,6 +897,40 @@ def run_player(client: "McpClient", args: Any) -> int:
         for refused in res["refused"]:
             print(f"Refused: {refused['path']}: {refused['reason']}")
         return 0
+
+    if cmd == "downloads":
+        res = client.call_tool("player_sound_downloads", {})
+        if args.json or not res.get("ok"):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        for lib in res["libraries"]:
+            print(f"{lib['id']}: {lib['name']} — {', '.join(lib['authors'])} — {lib['licence']} — "
+                  f"{lib['download_bytes'] / 1e6:.0f} MB download — {lib['state']}")
+        print(f"Installed in {res['packs_folder']}")
+        return 0
+
+    if cmd == "install":
+        payload = {"library_id": args.library, "consent": bool(args.yes)}
+        if args.archive:
+            payload["archive"] = path(args.archive)
+        res = client.call_tool("player_sound_install", payload)
+        while not args.no_wait and res.get("ok") and res.get("state") == "running":
+            time.sleep(0.5)
+            res = client.call_tool("player_sound_status", {})
+            if not args.json and res.get("state") == "running" and res.get("phase") == "download":
+                print(f"\r{res['bytes'] / 1e6:.0f} of {res['total_bytes'] / 1e6:.0f} MB", end="", file=sys.stderr)
+        if not args.no_wait:
+            print(file=sys.stderr)
+        print(json.dumps(res, indent=2 if args.json else None))
+        return 0 if res.get("ok") and res.get("state") in ("done", "running") else 1
+    if cmd == "install-status":
+        res = client.call_tool("player_sound_status", {})
+        print(json.dumps(res, indent=2 if args.json else None))
+        return 0 if res.get("ok") else 1
+    if cmd == "install-cancel":
+        res = client.call_tool("player_sound_cancel", {})
+        print(json.dumps(res, indent=2 if args.json else None))
+        return 0 if res.get("ok") else 1
 
     if cmd == "load":
         payload = {"track_id": args.track, "wait_ms": 1000}

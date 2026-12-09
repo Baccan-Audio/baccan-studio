@@ -1237,7 +1237,7 @@ bool AudioEngine::begin_recording(std::vector<CaptureTarget> targets, double sta
     capture_started_.store(false, std::memory_order_relaxed);
     capture_live_peak_.store(0.0F, std::memory_order_relaxed);
     capture_dropped_frames_.store(0, std::memory_order_relaxed);
-    capture_from_master_.store(source == CaptureSource::Master, std::memory_order_relaxed);
+    capture_from_master_.store(source == CaptureSource::Master, std::memory_order_release);
     capture_active_.store(true, std::memory_order_release);
 
     capture_thread_ = std::thread([this, used]() {
@@ -1311,7 +1311,7 @@ std::optional<AudioEngine::RecordedTake> AudioEngine::stop_recording_capture() {
 }
 
 void AudioEngine::capture_input_rt(const float* const* inputs, std::uint32_t num_inputs,
-                                   std::uint32_t nframes) noexcept {
+                                   std::uint32_t nframes, bool capture_inputs) noexcept {
     if (nframes == 0) {
         return;
     }
@@ -1326,7 +1326,7 @@ void AudioEngine::capture_input_rt(const float* const* inputs, std::uint32_t num
         const float prev = input_peaks_[c].load(std::memory_order_relaxed) * 0.85F;
         input_peaks_[c].store(std::max(peak, prev), std::memory_order_relaxed);
     }
-    if (!capture_from_master_.load(std::memory_order_relaxed)) {
+    if (capture_inputs) {
         capture_frames_rt(inputs, num_inputs, nframes);
     }
 }
@@ -1422,7 +1422,10 @@ void AudioEngine::process_block_inputs(float* out_l, float* out_r, std::uint32_t
     transport_.latch_clip_loop_rt();
     drain_commands_rt();
     keep_inside_clip_rt();
-    capture_input_rt(inputs, num_inputs, nframes);
+    const bool capturing = capture_active_.load(std::memory_order_acquire);
+    // Read both flags once so a block is captured from the inputs or the Master, never both.
+    const bool from_master = capturing && capture_from_master_.load(std::memory_order_acquire);
+    capture_input_rt(inputs, num_inputs, nframes, capturing && !from_master);
     graph_.set_focus_track_rt(transport_.solo_track_rt());
     graph_.schedule_timeline_rt(transport_, nframes);
     graph_.mix_monitor_inputs_rt(inputs, num_inputs, nframes);
@@ -1430,7 +1433,7 @@ void AudioEngine::process_block_inputs(float* out_l, float* out_r, std::uint32_t
     const core::TempoMap& block_map = graph_.rt_tempo_map();
     graph_.process_rt(out_l, out_r, nframes, transport_.sample_rate(),
                       block_map.bpm_at(transport_.beat_position(block_map)), graveyard_);
-    if (capture_from_master_.load(std::memory_order_relaxed) && out_l != nullptr && out_r != nullptr) {
+    if (from_master && out_l != nullptr && out_r != nullptr) {
         const std::array<const float*, 2> mix{out_l, out_r}; // resampling the Master
         capture_frames_rt(mix.data(), 2U, nframes);
     }

@@ -315,7 +315,7 @@ TEST_CASE("Pad samples: text projects reference files, and a missing one is kept
     CHECK(slot->name == "clap.wav");
     CHECK(slot->processing.remove_dc);
 
-    // Re-saving (as text or as a container) keeps the reference: the file may come back.
+    // A portable container preserves the pad and its label, not a missing external file path.
     const auto again = dir.path / "again.baccan";
     REQUIRE(core::save_project_file(*gone, again));
     const auto reloaded = core::load_project_file(again);
@@ -323,7 +323,8 @@ TEST_CASE("Pad samples: text projects reference files, and a missing one is kept
     const auto* kept = reloaded->find_track(drums)->instrument->find_sample(3);
     REQUIRE(kept != nullptr);
     CHECK(kept->missing());
-    CHECK(kept->audio_path == slot->audio_path);
+    CHECK(kept->name == slot->name);
+    CHECK(kept->audio_path.empty());
 }
 
 TEST_CASE("Pad samples: relative paths resolve against the project folder; junk is ignored",

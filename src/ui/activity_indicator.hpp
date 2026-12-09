@@ -42,6 +42,8 @@ void draw_spinner(float radius, ImU32 color = 0);
 
 /// Wakes an idle UI loop from any thread (an SDL user event).
 void wake_ui();
+/// Suppresses SDL event pushes from background threads before SDL_Quit().
+void set_ui_events_enabled(bool enabled) noexcept;
 
 /// The application's queues for slow work (set up by AppShell).
 core::BackgroundTasks& background_tasks();

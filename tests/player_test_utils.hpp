@@ -4,10 +4,14 @@
 
 #include "pad_sample_test_utils.hpp"
 
+#include "core/sha256.hpp"
+#include "core/zip_archive.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 
 namespace baccan::test {
@@ -72,6 +76,44 @@ inline std::filesystem::path write_grid_pack(const std::filesystem::path& dir,
     }
     write_text(dir / "pack.json", manifest.dump(2));
     return dir;
+}
+
+/// A small library laid out like an upstream archive (`<dir>/fixture.zip`) and its entry for a
+/// sound download manifest (`downloads.json`), id "fixture", folder "Fixture Library".
+struct SoundDownloadFixture {
+    std::filesystem::path zip;
+    nlohmann::json library;
+};
+
+inline SoundDownloadFixture write_sound_download_fixture(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    const fs::path wav = dir / "fixture-note.wav";
+    write_level(wav, 0.5F, 4800);
+    SoundDownloadFixture f;
+    f.zip = dir / "fixture.zip";
+    core::ZipWriter zip;
+    const std::string licence = "CC0";
+    const std::string program = "<region> sample=samples/note.wav\n";
+    if (!zip.open(f.zip) || !zip.add_data("upstream/LICENSE", licence, true) ||
+        !zip.add_data("upstream/test.sfz", program, true) || !zip.add_file("upstream/samples/note.wav", wav) ||
+        !zip.close()) {
+        throw std::runtime_error("could not write the fixture archive: " + zip.error());
+    }
+    f.library = nlohmann::json{{"id", "fixture"},
+                               {"folder", "Fixture Library"},
+                               {"source", "https://example.org/upstream"},
+                               {"version", "v1"},
+                               {"authors", {"Fixture Author"}},
+                               {"licence", "CC0-1.0"},
+                               {"licence_file", "LICENSE"},
+                               {"archive_url", "https://example.invalid/never-fetched.zip"},
+                               {"archive_root", "upstream"},
+                               {"sha256", core::sha256_file_hex(f.zip)},
+                               {"archive_bytes", fs::file_size(f.zip)},
+                               {"unpacked_bytes", licence.size() + program.size() + fs::file_size(wav)},
+                               {"members", 3},
+                               {"programs", {"test.sfz"}}};
+    return f;
 }
 
 } // namespace baccan::test

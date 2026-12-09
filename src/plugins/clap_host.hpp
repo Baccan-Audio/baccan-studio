@@ -55,8 +55,8 @@ public:
         return latency_.load(std::memory_order_acquire);
     }
     void refresh_latency() noexcept override;
-    /// M24: true when the plugin declares a second, non-main audio input port (the sidechain).
-    [[nodiscard]] bool supports_sidechain() const noexcept override { return sidechain_port_; }
+    /// The first mono or stereo auxiliary input of an effect can be used as a sidechain.
+    [[nodiscard]] bool supports_sidechain() const noexcept override { return sidechain_port_ != 0; }
     [[nodiscard]] std::size_t save_state_to_buffer(std::uint8_t* dst,
                                                    std::size_t capacity) const noexcept override;
     bool load_state_from_buffer(const std::uint8_t* src, std::size_t size) noexcept override;
@@ -89,6 +89,7 @@ private:
     ClapHost() noexcept;
 
     bool init_plugin(std::string_view binary_path, std::string_view plugin_id);
+    bool init_audio_ports();
     void cache_parameters() noexcept;
 
     // CLAP host callbacks
@@ -151,12 +152,18 @@ private:
     std::array<std::uint16_t, 128> held_notes_{};
     std::array<UnifiedEvent, kMaxBlockEvents> rt_events_{};
     std::uint32_t rt_event_count_ = 0;
-    bool sidechain_port_ = false;
-    std::uint32_t sidechain_channels_ = 2;
-    std::array<float, 4096> scratch_sc_l_{};
-    std::array<float, 4096> scratch_sc_r_{};
-    std::array<float, 4096> scratch_in_l_{};
-    std::array<float, 4096> scratch_in_r_{};
+    static constexpr std::uint32_t kMaxFrames = 4096;
+    static constexpr std::uint32_t kMaxAudioPorts = 32;
+    static constexpr std::uint32_t kMaxAudioChannels = 64; // total per direction
+    struct AudioPorts {
+        std::array<clap_audio_buffer_t, kMaxAudioPorts> buffers{};
+        std::array<float*, kMaxAudioChannels> channels{};
+        std::vector<float> scratch; // slices of kMaxFrames, allocated once before activation
+        std::uint32_t count = 0;
+    };
+    AudioPorts audio_inputs_;
+    AudioPorts audio_outputs_;
+    std::uint32_t sidechain_port_ = 0; // zero means none; port zero is the main input
 
     std::array<clap_id, 32> registered_timers_{};
     std::size_t registered_timer_count_ = 0;

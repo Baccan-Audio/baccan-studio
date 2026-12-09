@@ -68,6 +68,7 @@ public:
         for (int i = 0; i < kSfzMaxLevelsUp && limit_.has_relative_path(); ++i) {
             limit_ = limit_.parent_path();
         }
+        canonical_limit_ = fs::weakly_canonical(limit_, ec);
     }
 
     /// The file named `relative` to the program's folder; empty when there is none to be had.
@@ -82,9 +83,17 @@ public:
         if (end != limit_.end()) {
             return {};
         }
+        const auto contained = [this](const fs::path& candidate) {
+            std::error_code ec;
+            const fs::path real = fs::weakly_canonical(candidate, ec);
+            return !ec && !canonical_limit_.empty() &&
+                   std::mismatch(canonical_limit_.begin(), canonical_limit_.end(), real.begin(), real.end()).first ==
+                       canonical_limit_.end() &&
+                   fs::is_regular_file(real, ec);
+        };
         std::error_code ec;
         if (fs::is_regular_file(target, ec)) {
-            return target;
+            return contained(target) ? target : fs::path{};
         }
         fs::path found = limit_;
         for (auto part = at; part != target.end(); ++part) {
@@ -100,7 +109,7 @@ public:
             }
             found /= it->second;
         }
-        return fs::is_regular_file(found, ec) ? found : fs::path{};
+        return contained(found) ? found : fs::path{};
     }
 
 private:
@@ -118,6 +127,7 @@ private:
 
     fs::path folder_;
     fs::path limit_;
+    fs::path canonical_limit_;
     std::map<std::string, std::map<std::string, std::string>> listings_;
 };
 
@@ -364,13 +374,17 @@ private:
         }
         std::size_t at = 0;
         std::size_t next = 0;
+        std::size_t angle = text.find('<');
+        std::size_t close = text.find('>');
         while (at < text.size()) {
             if (std::isspace(static_cast<unsigned char>(text[at])) != 0) {
                 ++at;
                 continue;
             }
             if (text[at] == '<') {
-                const std::size_t close = text.find('>', at);
+                if (close < at) {
+                    close = text.find('>', at);
+                }
                 if (close != std::string::npos) {
                     header(lower(text.substr(at + 1, close - at - 1)), where);
                     at = close + 1;
@@ -383,7 +397,11 @@ private:
             if (next < names.size() && names[next].first == at) {
                 const std::size_t value_from = names[next].second + 1;
                 std::size_t value_to = next + 1 < names.size() ? names[next + 1].first : text.size();
-                const std::size_t angle = text.find('<', value_from);
+                // Reuse the next header boundary instead of rescanning the entire tail for
+                // every opcode (notably lines with thousands of opcodes and no further header).
+                if (angle < value_from) {
+                    angle = text.find('<', value_from);
+                }
                 value_to = std::min(value_to, angle);
                 opcode(lower(text.substr(at, names[next].second - at)),
                        std::string(trimmed(std::string_view(text).substr(value_from, value_to - value_from))), where);
@@ -453,11 +471,12 @@ private:
             const bool high = name.starts_with("set_hdcc");
             const auto cc = number(std::string_view(name).substr(high ? 8 : 6));
             const auto v = number(value);
-            if (cc && v) {
+            if (cc && *cc >= 0.0 && *cc <= 127.0 && v) {
                 controllers_[static_cast<int>(*cc)] = high ? *v * 127.0 : *v;
             }
         } else if (name == "note_offset" || name == "octave_offset") {
-            const int step = static_cast<int>(number(value).value_or(0.0));
+            // A larger magnitude would saturate the final offset anyway. Clamp before converting.
+            const int step = static_cast<int>(std::clamp(number(value).value_or(0.0), -255.0, 255.0));
             key_offset_ = std::clamp(key_offset_ + (name == "note_offset" ? step : 12 * step), -127, 127);
         } else if (name.starts_with("label_") || name.starts_with("hint_")) {
             issues_.add(SfzIssue::Kind::NoEffect, folded(name), where);
@@ -608,7 +627,7 @@ private:
             const bool fine = name.find("hdcc") != std::string::npos;
             const auto cc = number(std::string_view(name).substr(fine ? 6 : 4));
             const auto v = number(value.text);
-            if (!cc || !v) {
+            if (!cc || *cc < 0.0 || *cc > 127.0 || !v) {
                 continue;
             }
             used.insert(name);

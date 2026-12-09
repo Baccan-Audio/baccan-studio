@@ -213,6 +213,37 @@ TEST_CASE("Asset cache: work directory is per project, garbage collection keeps 
     CHECK(fs::exists(asset_cache_dir() / "new"));
 }
 
+TEST_CASE("Extracted audio shares a SHA-256 cache entry across archives with the same payload", "[m21][container]") {
+    const auto dir = fresh_dir("baccan_asset_key_test");
+    use_private_cache(dir / "cache");
+    const auto make_zip = [&](const fs::path& path, std::string_view text, std::string_view payload) {
+        ZipWriter zip;
+        REQUIRE(zip.open(path));
+        REQUIRE(zip.add_data("project.json", text, true));
+        REQUIRE(zip.add_data("audio/001-test.wav", payload, false));
+        REQUIRE(zip.close());
+    };
+    make_zip(dir / "a.baccan", "first", "fixture audio");
+    make_zip(dir / "b.baccan", "second", "fixture audio");
+    make_zip(dir / "c.baccan", "third", "second sample");
+    const auto extract = [](ZipReader& zip) {
+        const auto* entry = zip.find("audio/001-test.wav");
+        REQUIRE(entry != nullptr);
+        return extract_asset(zip, *entry);
+    };
+    ZipReader a, b, c;
+    REQUIRE(a.open(dir / "a.baccan"));
+    REQUIRE(b.open(dir / "b.baccan"));
+    REQUIRE(c.open(dir / "c.baccan"));
+    const auto cached = extract(a);
+    REQUIRE(fs::is_regular_file(cached));
+    CHECK(cached.parent_path().filename().string().size() == 64);
+    CHECK(extract(b) == cached);
+    const auto other = extract(c);
+    REQUIRE(fs::is_regular_file(other));
+    CHECK(other != cached);
+}
+
 TEST_CASE("Opening an old text project with relative audio and saving it embeds that audio", "[m21]") {
     const auto dir = fresh_dir("baccan_container_relative_test");
     use_private_cache(dir / "cache");
@@ -242,6 +273,46 @@ TEST_CASE("Opening an old text project with relative audio and saving it embeds 
     REQUIRE(t->clips.size() == 1);
     REQUIRE(t->clips[0].audio_buffer != nullptr);
     CHECK(t->clips[0].audio_buffer->frame_count() == buf->frame_count());
+}
+
+TEST_CASE("Received projects do not resolve external audio; private recovery retains it", "[m21][project-audio]") {
+    const auto dir = fresh_dir("baccan_project_audio_trust_test");
+    const auto project_dir = dir / "received";
+    fs::create_directories(project_dir);
+    const auto audio = tone(330.0);
+    const auto wav = dir / "local-take.wav";
+    REQUIRE(write_wav_file(wav, audio->samples_l.data(), audio->samples_r.data(),
+                           audio->frame_count(), audio->sample_rate));
+    const auto linked = project_dir / "linked.wav";
+    fs::create_symlink(wav, linked);
+    std::string error;
+    for (const auto& reference : {wav, fs::path("../local-take.wav"), fs::path("linked.wav")}) {
+        CommandBus bus{make_empty_project()};
+        const auto track = bus.create_track(TrackCategory::Audio, "Take");
+        REQUIRE(bus.create_audio_clip(track, "Take", 0.0, 2.0, reference.string(), audio) != 0);
+        const auto text_project = project_dir / "song.baccan.json";
+        REQUIRE(save_project_text_file(bus.model(), text_project, &error));
+        CHECK_FALSE(load_project_file(text_project, &error));
+        CHECK(error.find("External audio reference refused") != std::string::npos);
+
+        if (reference == wav) {
+            const auto container = project_dir / "song.baccan";
+            ZipWriter zip;
+            REQUIRE(zip.open(container));
+            REQUIRE(zip.add_data("project.json", project_to_json_string(bus.model()), true));
+            REQUIRE(zip.close());
+            CHECK_FALSE(load_project_file(container, &error));
+            CHECK(error.find("must embed its audio") != std::string::npos);
+
+            const auto config = dir / "config";
+            REQUIRE(write_autosave(config, 42, bus.model(), text_project, &error));
+            const auto snapshots = find_recoverable_autosaves(config, [](long) { return false; });
+            REQUIRE(snapshots.size() == 1);
+            const auto loaded = load_trusted_recovery_snapshot(snapshots[0].project_file, &error);
+            REQUIRE(loaded);
+            REQUIRE(loaded->find_track(track)->clips.front().audio_buffer != nullptr);
+        }
+    }
 }
 
 TEST_CASE("Container: a frozen track keeps its rendered audio across reopen and save", "[m21]") {

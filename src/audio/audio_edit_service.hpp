@@ -183,6 +183,7 @@ private:
     struct Finished {
         core::AudioEditJob job;
         core::AudioEditOutput output;
+        std::uint64_t generation = 0;
         bool sample = false; ///< a "Save as sample": `output.path` is the file, nothing to commit
     };
     std::optional<Finished> done_;

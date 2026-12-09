@@ -418,8 +418,9 @@ private:
     /// Pushes one block of `inputs` into the capture queue while a recording runs.
     void capture_frames_rt(const float* const* inputs, std::uint32_t num_inputs,
                            std::uint32_t nframes) noexcept;
+    /// Updates the input meters and, when `capture_inputs`, records this block of `inputs`.
     void capture_input_rt(const float* const* inputs, std::uint32_t num_inputs,
-                          std::uint32_t nframes) noexcept;
+                          std::uint32_t nframes, bool capture_inputs) noexcept;
     void process_count_in_rt(float* out_l, float* out_r, std::uint32_t nframes) noexcept;
 
     Transport transport_;

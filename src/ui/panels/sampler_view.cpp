@@ -240,6 +240,12 @@ void SamplerView::update() {
         drag_slice_.reset();
         map_drag_ = MapDrag::None;
         release_audition();
+        {
+            const std::scoped_lock lock(mailbox_->mutex);
+            mailbox_->files.clear();
+            mailbox_->track_id = 0;
+            mailbox_->ready = false;
+        }
         say({}, false);
     }
     watch_instrument();

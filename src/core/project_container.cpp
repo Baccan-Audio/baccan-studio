@@ -4,8 +4,6 @@
 #include "core/wav_io.hpp"
 #include "core/zip_archive.hpp"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -18,7 +16,6 @@
 namespace baccan::core {
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
 
 namespace {
 
@@ -94,7 +91,7 @@ bool save_project_container(const ProjectModel& project, const fs::path& file_pa
             std::snprintf(ptr, sizeof ptr, "%p", static_cast<const void*>(clp.audio_buffer.get()));
             key = std::string("b:") + ptr;
         } else {
-            return clp.audio_path; // nothing to embed (missing file): keep the reference
+            return {}; // missing audio must not serialize a new external reference in a container
         }
         if (const auto it = entry_by_key.find(key); it != entry_by_key.end()) {
             return it->second;
@@ -182,70 +179,29 @@ std::optional<ProjectModel> load_project_container(const fs::path& file_path,
     if (!zip.read(*manifest, text, 256ULL << 20)) {
         return fail(zip.error());
     }
-    json doc = json::parse(text, nullptr, false);
-    if (doc.is_discarded() || !doc.is_object()) {
-        return fail("Invalid JSON syntax");
-    }
-    // Extract the embedded audio (content-addressed cache) and point the clips at the files.
-    std::map<std::string, std::string> extracted;
-    std::string problem;
-    // Rewrites an embedded "audio/..." reference of a clip or a pad sample to the extracted file.
-    const auto extract_ref = [&](json& holder) {
-        if (!holder.is_object() || !holder.contains("audio_path") || !holder["audio_path"].is_string()) {
-            return;
+    // Resolve through the archive only, at the same point as the project's audio reads. Thus
+    // clips, frozen clips and every device slot share the same trust rule.
+    std::map<std::string, fs::path, std::less<>> extracted;
+    const ProjectAudioResolver resolve = [&](std::string_view name) -> fs::path {
+        if (!name.starts_with("audio/") || name.find('\0') != std::string_view::npos) {
+            throw ProjectAudioError("External audio reference refused; a .baccan container must embed its audio");
         }
-        const std::string name = holder["audio_path"].get<std::string>();
-        if (name.rfind("audio/", 0) != 0) {
-            return; // a plain path (missing source at save time): leave it as is
+        if (const auto it = extracted.find(name); it != extracted.end()) {
+            return it->second;
         }
-        auto it = extracted.find(name);
-        if (it == extracted.end()) {
-            const ZipReader::Entry* entry = zip.find(name);
-            fs::path out;
-            std::string why;
-            if (entry != nullptr) {
-                out = extract_asset(zip, *entry, &why);
-            }
-            if (out.empty() && problem.empty()) {
-                problem = entry == nullptr ? "Missing audio inside the project: " + name
-                          : why.empty()    ? zip.error()
-                                           : why;
-            }
-            it = extracted.emplace(name, out.string()).first;
+        const ZipReader::Entry* entry = zip.find(name);
+        if (entry == nullptr) {
+            throw ProjectAudioError("Missing audio inside the project");
         }
-        if (!it->second.empty()) {
-            holder["audio_path"] = it->second;
+        std::string why;
+        const fs::path path = extract_asset(zip, *entry, &why);
+        if (path.empty()) {
+            throw ProjectAudioError(why.empty() ? zip.error() : why);
         }
+        extracted.emplace(name, path);
+        return path;
     };
-    for (const char* key : {"tracks", "aux_tracks"}) {
-        if (!doc.contains(key) || !doc[key].is_array()) {
-            continue;
-        }
-        for (json& trk : doc[key]) {
-            if (!trk.is_object()) {
-                continue;
-            }
-            // A frozen track holds its rendered audio in "frozen_clips": it is embedded like any
-            // other and must come back, or the next save would drop it.
-            for (const char* clips_key : {"clips", "frozen_clips"}) {
-                if (trk.contains(clips_key) && trk[clips_key].is_array()) {
-                    for (json& clp : trk[clips_key]) {
-                        extract_ref(clp);
-                    }
-                }
-            }
-            if (trk.contains("instrument") && trk["instrument"].is_object() &&
-                trk["instrument"].contains("samples") && trk["instrument"]["samples"].is_array()) {
-                for (json& sample : trk["instrument"]["samples"]) {
-                    extract_ref(sample);
-                }
-            }
-        }
-    }
-    if (!problem.empty()) {
-        return fail(problem);
-    }
-    return project_from_json_string(doc.dump(), {}, error_out);
+    return project_from_json_string(text, {}, error_out, resolve);
 }
 
 } // namespace baccan::core

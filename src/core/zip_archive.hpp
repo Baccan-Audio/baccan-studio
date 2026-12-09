@@ -73,15 +73,20 @@ public:
     [[nodiscard]] const Entry* find(std::string_view name) const;
     /// Reads a whole entry (refuses entries larger than `max_size`).
     bool read(const Entry& entry, std::string& out, std::uint64_t max_size = (1ULL << 30));
+    /// SHA-256 of the stored representation and the fields that control its decoding.
+    /// Does not decompress; empty if the entry cannot be read.
+    [[nodiscard]] std::string asset_key(const Entry& entry);
     /// Extracts an entry to `dest` (written to a temporary name, then renamed).
     bool extract(const Entry& entry, const std::filesystem::path& dest);
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
 private:
+    bool seek_data(const Entry& entry);
     bool stream(const Entry& entry, const std::function<bool(const char*, std::size_t)>& sink);
     bool fail(std::string message);
 
-    std::filesystem::path path_;
+    std::ifstream in_;
+    std::uint64_t file_size_ = 0;
     std::vector<Entry> entries_;
     std::string error_;
 };

@@ -107,8 +107,9 @@ public:
     ///  - Streamable HTTP: `POST /mcp` with a JSON-RPC body → JSON response (202 for notifications)
     ///  - Legacy SSE: `GET /sse` event stream + `POST /messages?session_id=…`
     /// Requests whose Host/Origin is not loopback are rejected (DNS-rebinding protection).
-    /// `port` 0 binds an ephemeral port (see http_port()).
-    bool start_http_server(std::uint16_t port);
+    /// `port` 0 binds an ephemeral port (see http_port()). A non-empty bearer token of
+    /// 32–256 URL-safe characters is required; the HTTP listener never starts without it.
+    bool start_http_server(std::uint16_t port, std::string_view token);
     void stop_http_server();
     [[nodiscard]] bool is_http_running() const noexcept {
         return http_running_.load(std::memory_order_acquire);
@@ -163,6 +164,9 @@ public:
     void set_player_service(audio::player::PlayerService* service) { player_service_ = service; }
     void set_sound_folders(SoundFolders folders) { sound_folders_ = std::move(folders); }
     void set_player_editor_opener(PlayerEditorOpener open) { player_editor_opener_ = std::move(open); }
+    /// The verified sound library setup shared with the player window (default: one created on
+    /// first use, installing into `data_dir()/packs`).
+    void set_sound_setup(core::SoundSetup* setup) { sound_setup_ = setup; }
 
     /// `plugin_open_editor`: shows or hides the editor window of a first-party device that draws
     /// one (M26 analyzers). Set by the application; without it (stdio, tests) the tool reports
@@ -207,7 +211,7 @@ public:
 
 private:
     void service_thread_loop();
-    void http_thread_loop();
+    void http_thread_loop(std::string token);
     std::string dispatch_socket_request(std::string request_json,
                                         const std::atomic<bool>& transport_alive,
                                         bool over_http = false);
@@ -267,6 +271,9 @@ private:
     SoundFolders sound_folders_;
     PlayerEditorOpener player_editor_opener_;
     [[nodiscard]] audio::player::PlayerService& player_service();
+    std::unique_ptr<core::SoundSetup> own_sound_setup_;
+    core::SoundSetup* sound_setup_ = nullptr;
+    [[nodiscard]] core::SoundSetup& sound_setup();
     std::unique_ptr<audio::AudioEditService> own_audio_edit_service_;
     audio::AudioEditService* audio_edit_service_ = nullptr;
     AudioEditorOpener audio_editor_opener_;

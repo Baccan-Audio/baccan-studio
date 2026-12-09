@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -21,12 +22,18 @@ using AudioPathMapper = std::function<std::string(const ClipModel&)>;
 /// Serializes `ProjectModel` to a pretty-printed `.baccan` string (SPEC §12 PS-1..PS-4).
 std::string project_to_json_string(const ProjectModel& project, const AudioPathMapper& mapper = {});
 
-/// Deserializes `ProjectModel` from a `.baccan.json` string.
-/// If `base_dir` is provided, relative audio clip WAV paths are resolved against `base_dir` and
-/// preloaded into RAM (`AudioClipBuffer`).
+/// Authorizes and resolves a serialized audio reference before any read, or throws with a reason.
+using ProjectAudioResolver = std::function<std::filesystem::path(std::string_view)>;
+struct ProjectAudioError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+/// Deserializes trusted `ProjectModel` JSON. For received files use `load_project_file` instead:
+/// without a resolver, relative audio references are resolved against `base_dir` as before.
 std::optional<ProjectModel> project_from_json_string(std::string_view json_text,
                                                      const std::filesystem::path& base_dir = {},
-                                                     std::string* error_out = nullptr);
+                                                     std::string* error_out = nullptr,
+                                                     const ProjectAudioResolver& resolve_audio = {});
 
 /// Saves `project` atomically. A `.baccan` file becomes a self-contained **container** (ZIP with
 /// `project.json` and every audio source, D-014); any other name (`.baccan.json`, `.json`) gets
@@ -47,9 +54,14 @@ std::optional<ProjectModel> load_project_container(const std::filesystem::path& 
                                                    std::string* error_out = nullptr);
 
 /// Loads a project: the variant (container or text) is detected from the first bytes, so text
-/// `.baccan` files and legacy `.baccan.json` files keep opening. Referenced audio is decoded into
-/// RAM; container audio is first extracted to the asset cache.
+/// `.baccan` files and legacy `.baccan.json` files keep opening. Containers only resolve embedded
+/// media. Text projects can reference local audio inside their project folder.
 std::optional<ProjectModel> load_project_file(const std::filesystem::path& file_path,
                                               std::string* error_out = nullptr);
+
+/// For an autosave selected from the application's private recovery directory only. Unlike
+/// received text projects, autosaves can resolve the user's local recording and cache paths.
+std::optional<ProjectModel> load_trusted_recovery_snapshot(const std::filesystem::path& file_path,
+                                                           std::string* error_out = nullptr);
 
 } // namespace baccan::core
