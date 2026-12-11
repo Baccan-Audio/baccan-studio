@@ -38,6 +38,7 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 | [Import FL Studio Project (.flp)...](USER_GUIDE.md#7-importing-fl-studio-projects) |  | File menu | Brings the patterns, playlist, mixer and samples of an FL Studio project in as a new song. | `project_import_flp` |
 | [Export Audio...](USER_GUIDE.md#6-exporting-audio) | `Ctrl+E` | File menu | Renders the song to WAV, FLAC, Ogg, Opus, MP3 or AAC. | `export_mix` |
 | [Export Stems...](USER_GUIDE.md#34-loudness-freeze-render-in-place-and-stems) |  | File menu | Renders every track (or group) to its own audio file. | `export_stems` |
+| [Export Video...](USER_GUIDE.md#exporting-a-video-with-the-visualizer) |  | File menu | Renders the song as an MP4 video with the Baccan Visualizer's picture (bars, ring, waveform). | `export_video` |
 | [Import MIDI File...](USER_GUIDE.md#31-tracks-and-notes) |  | File menu | Adds the tracks and notes of a .mid file to the song. | `midi_import` |
 | [Export MIDI File...](USER_GUIDE.md#31-tracks-and-notes) |  | File menu | Writes the song's MIDI clips to a .mid file. | `midi_export` |
 | [Quit](USER_GUIDE.md#2-projects-new-open-save-recover) | `Ctrl+Q` | File menu | Closes Baccan Studio; asks first if there are unsaved changes. |  |
@@ -218,6 +219,7 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 | [Sidechain](USER_GUIDE.md#33-mixing) |  | Inspector: an effect's sidechain input | Lets an effect (a compressor) listen to another track. | `plugin_set_sidechain` |
 | [Loudness meter](USER_GUIDE.md#34-loudness-freeze-render-in-place-and-stems) |  | Loudness panel | Integrated, short-term and momentary loudness (LUFS) and true peak. | `loudness_reset` |
 | [Analyzers: Spectrum, Scope, Vectorscope, Meter](USER_GUIDE.md#35-analyzers-spectrum-scope-vectorscope-and-meter) |  | Inspector: add as an effect | Shows the sound of a track or the master. | `analyzer_read` |
+| [Baccan Visualizer](USER_GUIDE.md#exporting-a-video-with-the-visualizer) |  | Inspector: add as an effect | The classic music visualizer (bars, mirror, radial ring, waveform) with a live preview; File > Export Video renders it to an MP4. | `plugin_load` |
 
 ## AI assistant and activity
 
