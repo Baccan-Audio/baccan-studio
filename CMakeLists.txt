@@ -320,9 +320,10 @@ install(FILES packaging/${BACCAN_APP_ID}.mime.xml
 
 # Documentation (Help → User Guide looks in <prefix>/share/doc/baccan-studio) and the demo project.
 install(FILES README.md LICENSE CHANGELOG.md
-        docs/USER_GUIDE.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
+        docs/USER_GUIDE.md docs/COMMANDS.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
         docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md docs/VOICE_AND_EQ.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY docs/images DESTINATION ${CMAKE_INSTALL_DOCDIR}) # the user guide's pictures
 install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
 # The UI fonts are compiled into the binary; their licences ship with the documentation.
 install(FILES assets/fonts/README.md assets/fonts/Inter-LICENSE.txt assets/fonts/Lucide-LICENSE.txt

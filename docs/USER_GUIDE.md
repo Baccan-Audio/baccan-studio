@@ -1,9 +1,14 @@
 # Baccan Studio — user guide
 
 This guide gets you from a fresh install to a finished song. Technical details live in the
-linked documents.
+linked documents. Every command, with its shortcut and where it lives, is listed in the
+[command reference](COMMANDS.md); in the application, **Help → Search commands** (`Ctrl+Shift+P`)
+finds it for you.
+
+![Baccan Studio with the welcome song](images/main-window.png)
 
 - [Quick start](#quick-start)
+- [Finding a command: Help and search](#finding-a-command-help-and-search)
 - [1. First start](#1-first-start)
 - [2. Projects: new, open, save, recover](#2-projects-new-open-save-recover)
 - [3. Making music](#3-making-music)
@@ -23,6 +28,41 @@ linked documents.
 3. Change the sound in the **Inspector** (right), balance it in the **Mixer**.
 4. `Ctrl+S` saves everything into one `.baccan` file; **File → Export Audio…** (`Ctrl+E`) renders
    WAV, FLAC, MP3 and more.
+
+## Finding a command: Help and search
+
+You do not need to know where a command is, or its shortcut:
+
+1. Press `Ctrl+Shift+P`, or open **Help** in the menu bar and type in the search field at its top.
+2. Type what you want to do, in your own words: *save*, *split*, *export mp3*, *autotune*,
+   *where is the mixer*, or a shortcut such as *ctrl+b*.
+3. The list shows each command with its **shortcut** (on the right) and **where it lives** (under
+   its name: a menu, a button, or *right-click a clip*). Move with `Up` / `Down`; the bottom of the
+   window explains the selected command.
+4. Press `Enter` (or click it):
+   - a command that works from anywhere **runs**: *Save*, *Export Audio...*, *Toggle loop*;
+   - a command that lives in a panel (*Split clips at the playhead* in the Timeline, *Quantize* in the
+     Piano Roll) **brings that panel to the front** and the menu bar says the shortcut and where to
+     click. Panel shortcuts work while that panel has the keyboard focus: click inside it first.
+   - **Read in the guide** opens the section of this guide that explains it.
+
+![Help → Search commands, looking for "split"](images/help-search.png)
+
+The **Help** menu also has:
+
+| Item | What it does |
+|------|--------------|
+| **Search commands...** (`Ctrl+Shift+P`) | The window above |
+| **User Guide** (`F1`) | This guide |
+| **Command Reference** | Every command, its shortcut, where it lives and the AI tool that does the same ([COMMANDS.md](COMMANDS.md)) |
+| **Keyboard Shortcuts** | The shortcuts, grouped by where they work |
+| **About Baccan Studio** | Version and licence |
+
+Every panel can be found the same way: search *mixer*, *loudness* or *sampler* and press `Enter`
+to bring it to the front, even if you closed it. Commands added by extensions appear too.
+
+An AI assistant asks the same question with the `help_search_commands` tool, and the command line
+with `python3 tools/baccan_ctl.py commands export mp3`.
 
 ## 1. First start
 
@@ -51,6 +91,8 @@ panels that way again; the window keeps its size and the panels keep their propo
 first). Up to 50 layouts, names up to 64 characters (no `/` or `\`). **Reset to the default layout**
 in the same menu (or **View → Reset layout**) gives the arrangement for the window's size; your saved
 layouts stay.
+
+![The Transport](images/transport.png)
 
 | Panel | Use |
 |-------|-----|
@@ -127,6 +169,8 @@ Quitting while a project is being written waits for it to finish. Details: [ACTI
 
 ### 3.1 Tracks and notes
 
+![The Timeline with the welcome song](images/timeline.png)
+
 1. **Add a track:** the Timeline's **+** menu: *Instrument track* creates one with the built-in
    **Baccan Multi-Wave Synth**; *Audio track* an Audio track; *Aux return* a return track for shared
    effects; *Group track* a bus that sums other tracks.
@@ -148,10 +192,14 @@ Quitting while a project is being written waits for it to finish. Details: [ACTI
    bottom of the Inspector names the track that plays (the active instrument track) and has the octave
    arrows and **Panic** (stop every note). USB/MIDI keyboards are connected automatically
    (Settings → MIDI).
+![The Piano Roll](images/piano-roll.png)
+
 4. **Loop and sections:** `Ctrl+L` toggles the loop region; `Ctrl+M` drops a named marker at the
    playhead; `Ctrl+Left/Right` jump between markers.
 
 ### 3.2 Sounds and presets
+
+![The Inspector](images/inspector.png) ![The Browser](images/browser.png)
 
 The Inspector shows the track's instrument and four effect slots (click one to edit it, or **Add
 effect** for the first free slot), then the chosen device; the built-in effects include EQ,
@@ -292,6 +340,8 @@ python3 tools/baccan_ctl.py drums clear-pad 1 kick
 
 ### 3.3 Mixing
 
+![The Mixer](images/mixer.png)
+
 - **Strips:** faders, pan and mute/solo per track. Every Source track has exactly one strip in the
   Mixer, in the same order as the Timeline.
 - **Sends:** the sends on a Source track feed the Aux tracks (pre- or post-fader).
@@ -310,6 +360,8 @@ python3 tools/baccan_ctl.py drums clear-pad 1 kick
 Everything is undoable with `Ctrl+Z`.
 
 ### 3.4 Loudness, freeze, render in place and stems
+
+![The Loudness panel](images/loudness.png)
 
 - **Loudness:** the *Loudness* panel (under the Browser) shows momentary, short-term and integrated
   LUFS, loudness range, true peak, a history graph with the -23 LUFS EBU target and a spectrum of
@@ -631,6 +683,8 @@ From the terminal: `baccan_ctl.py audio list` (the numbers T and C), `baccan_ctl
 
 ### 3.11 Baccan Sampler
 
+![Baccan Sampler](images/sampler.png)
+
 **Baccan Sampler** plays your own recordings. Load it like any instrument (Inspector or Browser ▸ Plugins), then press **Open Sampler**; or right-click an audio clip on the Timeline and choose **Send to Sampler**. The Sampler window opens over the Timeline (it can be floated or detached like the other editors).
 
 #### Get a sound in
@@ -663,6 +717,8 @@ pads. For anything else, under **About**, name the author, source and licence of
 The `.baccan` project holds a copy of every sample the sampler uses. Technical details: [SAMPLER.md](SAMPLER.md).
 
 ### 3.12 Baciccia, the instrument player
+
+![Baciccia](images/player.png)
 
 **Baciccia** (a Genoese nickname) plays ready-made instruments. Add it to an instrument track and press **Open Baciccia** in the Inspector (or open the window from the View menu): choose a category on the left (Piano, Drums, Strings...), then an instrument, and play. One click loads it; *Search sounds* finds it by name.
 
@@ -843,10 +899,14 @@ terminal tool stops and says so; `--headless` works in a separate, temporary ses
 
 ## 9. Keyboard shortcuts
 
-**Help → Keyboard Shortcuts** lists them in the application.
+**Help → Keyboard Shortcuts** lists them in the application, grouped by where they work; the
+[command reference](COMMANDS.md) has every command with its shortcut. The ones you use most:
+
+![Help → Keyboard Shortcuts](images/keyboard-shortcuts.png)
 
 | Shortcut | Action |
 |----------|--------|
+| `Ctrl+Shift+P` | **Search commands**: find anything, see its shortcut, run it |
 | `Ctrl+N` / `Ctrl+O` | New / Open |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+E` | Export audio |

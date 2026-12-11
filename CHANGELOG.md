@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **Help → Search commands** (`Ctrl+Shift+P`, or type in the Help menu): find any command by name, by
+  what it does or by shortcut, see where it lives and its shortcut, and run it; commands that live
+  in a panel bring that panel forward and say where to click. Every panel and extension action can
+  be found too.
+- **Help → Command Reference** and [docs/COMMANDS.md](docs/COMMANDS.md), generated from the new
+  command catalogue; **Help → Keyboard Shortcuts** now lists every shortcut, by where it works.
+- The user guide has pictures of the interface (`docs/images/`, retaken by
+  `tools/take_screenshots.py`) and a section on finding commands.
+- MCP tool `help_search_commands` and `baccan_ctl.py commands`: the same search for an AI assistant
+  and the command line.
+
 ### Changed
 
 - The website calls 0.1.0 an early release, as the README does, instead of alpha.
