@@ -80,16 +80,21 @@ TEST_CASE("Command catalogue: every entry is complete and has its own id", "[com
 TEST_CASE("Command catalogue: no two commands share a shortcut where they work", "[commands]") {
     std::map<std::string, std::string> global;
     std::map<std::string, std::string> per_panel;
+    // Look up without inserting: operator[] inside INFO would add an empty entry first.
+    const auto owner = [](const std::map<std::string, std::string>& m, const std::string& k) {
+        const auto it = m.find(k);
+        return it == m.end() ? std::string{} : it->second;
+    };
     for (const core::CommandInfo& c : core::builtin_commands()) {
         if (c.scope == core::ShortcutScope::Global) {
             for (const std::string& k : chords(c.shortcut)) {
-                INFO(k << ": " << c.id << " and " << global[k]);
+                INFO(k << ": " << c.id << " and " << owner(global, k));
                 CHECK(global.emplace(k, c.id).second);
             }
         } else if (c.scope == core::ShortcutScope::Panel) {
             for (const std::string& k : chords(c.shortcut)) {
                 const std::string key = c.panel + " " + k;
-                INFO(key << ": " << c.id << " and " << per_panel[key]);
+                INFO(key << ": " << c.id << " and " << owner(per_panel, key));
                 CHECK(per_panel.emplace(key, c.id).second);
             }
         }
