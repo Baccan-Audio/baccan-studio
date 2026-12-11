@@ -53,9 +53,8 @@ GUIDE_SHOTS = [
     ("piano-roll", {"BACCAN_PIANO_ROLL": f"{LEAD_TRACK}:{LEAD_THEME_CLIP}"}, (276, 76, 1264, 600)),
     ("mixer", {}, (276, 604, 1264, 972)),
     ("inspector", {"BACCAN_INSPECT": f"{LEAD_TRACK}:-1"}, (1268, 76, 1600, 972)),
-    ("loudness", {"BACCAN_SHOW_PANEL": "loudness"}, None),
-    ("sampler", {"BACCAN_SHOW_PANEL": "sampler"}, None),
-    ("player", {"BACCAN_SHOW_PANEL": "player"}, None),
+    ("loudness", {"BACCAN_SHOW_PANEL": "loudness"}, (276, 604, 1264, 972)),
+    # Sampler and Baciccia: the demo song has no track of theirs yet, so they would show empty windows.
 ]
 
 

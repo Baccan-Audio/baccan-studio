@@ -237,6 +237,7 @@ std::string commands_markdown(const std::vector<CommandInfo>& commands) {
         }
         md += "\n";
     }
+    md.pop_back(); // one newline at the end of the file
     return md;
 }
 

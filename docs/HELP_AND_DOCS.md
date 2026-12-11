@@ -49,8 +49,8 @@ b.add("timeline.split",                         // id: stable, dotted
 1. **A new user action** adds its catalogue entry in the same change (as it adds its MCP tool,
    AGENTS.md rule 8). If it has a global shortcut, bind it in `bind_commands()` and do **not** add a
    separate `ImGui::Shortcut` call: the catalogue dispatches it.
-2. **A new panel** needs nothing: every panel added to the `PanelHost` becomes a *Show <title>*
-   command (category *Panels*). Add catalogue entries for the panel's own buttons and shortcuts with
+2. **A new panel** needs nothing: every panel added to the `PanelHost` becomes a *Show* command
+   named after it (category *Panels*). Add catalogue entries for the panel's own buttons and shortcuts with
    `panel` set to its id, and a picture of it to `GUIDE_SHOTS` in
    [tools/take_screenshots.py](../tools/take_screenshots.py).
 3. **Commands registered while the application runs** (a feature that only exists on some systems, a

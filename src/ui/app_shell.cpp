@@ -1585,8 +1585,11 @@ void AppShell::Impl::draw_shortcuts_popup() {
                 }
                 category = e.info.category;
                 ImGui::SeparatorText(category.c_str());
-                table_open = ImGui::BeginTable(("##sc_" + category).c_str(), 2,
-                                               ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit);
+                table_open = ImGui::BeginTable(("##sc_" + category).c_str(), 2, ImGuiTableFlags_BordersInnerH);
+                if (table_open) { // the same key column in every section
+                    ImGui::TableSetupColumn("keys", ImGuiTableColumnFlags_WidthFixed, fs * 15.0F);
+                    ImGui::TableSetupColumn("what", ImGuiTableColumnFlags_WidthStretch);
+                }
             }
             if (!table_open) {
                 continue;

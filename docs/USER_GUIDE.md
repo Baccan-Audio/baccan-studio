@@ -683,8 +683,6 @@ From the terminal: `baccan_ctl.py audio list` (the numbers T and C), `baccan_ctl
 
 ### 3.11 Baccan Sampler
 
-![Baccan Sampler](images/sampler.png)
-
 **Baccan Sampler** plays your own recordings. Load it like any instrument (Inspector or Browser ▸ Plugins), then press **Open Sampler**; or right-click an audio clip on the Timeline and choose **Send to Sampler**. The Sampler window opens over the Timeline (it can be floated or detached like the other editors).
 
 #### Get a sound in
@@ -717,8 +715,6 @@ pads. For anything else, under **About**, name the author, source and licence of
 The `.baccan` project holds a copy of every sample the sampler uses. Technical details: [SAMPLER.md](SAMPLER.md).
 
 ### 3.12 Baciccia, the instrument player
-
-![Baciccia](images/player.png)
 
 **Baciccia** (a Genoese nickname) plays ready-made instruments. Add it to an instrument track and press **Open Baciccia** in the Inspector (or open the window from the View menu): choose a category on the left (Piano, Drums, Strings...), then an instrument, and play. One click loads it; *Search sounds* finds it by name.
 

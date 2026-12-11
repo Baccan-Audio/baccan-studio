@@ -213,4 +213,3 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 |---------|----------|-------|--------------|----------|
 | [Control Baccan with an AI assistant](USER_GUIDE.md#8-controlling-baccan-with-an-ai-assistant-mcp-and-the-cli) |  | Edit → Settings → MCP | Lets an AI assistant or tools/baccan_ctl.py do everything you can. |  |
 | [Background work](USER_GUIDE.md#what-baccan-is-doing-the-activity-indicator) |  | Menu bar: activity indicator | Shows (and cancels) what Baccan is doing in the background. | `activity_cancel` |
-
