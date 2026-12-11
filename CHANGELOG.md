@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **Baccan Effector** (`baccan.effector`): a creative multi-effect with ten algorithms (phaser,
+  flanger, 8-bit bitcrusher, ring modulator, tremolo / auto-pan, wavefolder, frequency shifter,
+  vowel filter, stutter, resonator) on one set of knobs, 18 factory presets, in the application and
+  in the `baccan-fx.clap` bundle. Tests: `tests/audio/test_effector_dsp.cpp`.
+
 ### Changed
 
 - The website calls 0.1.0 an early release, as the README does, instead of alpha.

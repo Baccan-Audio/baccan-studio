@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import baccan_ctl as ctl  # noqa: E402
 
 PLUGINS = ["baccan.synth", "baccan.drums", "baccan.sampler", "baccan.player", "baccan.delay", "baccan.reverb",
-           "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
+           "baccan.chorus", "baccan.effector", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
            "baccan.scope", "baccan.vectorscope", "baccan.meter"]
 RATE = 48000
 
@@ -154,6 +154,7 @@ def compose(studio: Studio, folder: Path) -> Path:
     effect(tracks["Drums"], "baccan.limiter", 0)
     effect(tracks["Room"], "baccan.reverb", 0)
     effect(tracks["Echo"], "baccan.delay", 0)
+    effect(tracks["Echo"], "baccan.effector", 1)
     for slot, analyzer in enumerate(["baccan.spectrum", "baccan.scope", "baccan.vectorscope", "baccan.meter"]):
         effect(0, analyzer, slot)
     do("plugin_set_sidechain", track_id=tracks["Lead"], slot_index=2, key_track_id=tracks["Drums"])

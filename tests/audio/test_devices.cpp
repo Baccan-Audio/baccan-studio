@@ -196,7 +196,7 @@ TEST_CASE("Baccan Multi-Wave Synth 27 parameters, 7-voice stereo Unison, Osc2/Su
 
 TEST_CASE("Baccan FX Suite (Chorus, 3-Band EQ & Drive, Bus Compressor, Reverb Pro, Delay Pro) presets and 0 RT allocations",
           "[audio][devices][fx][m5_5]") {
-    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter"}) {
+    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.effector", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter"}) {
         auto fx = create_builtin_device(fx_id, false);
         REQUIRE(fx != nullptr);
         CHECK(fx->kind() == DeviceKind::AudioEffect);
