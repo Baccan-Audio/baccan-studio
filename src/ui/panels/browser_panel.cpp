@@ -32,7 +32,7 @@ std::string fit_label(const std::string& label) {
     return kit::elide(shown, room) + "###" + label;
 }
 
-constexpr std::array<std::string_view, 15> kFirstPartyPresetPlugins{
+constexpr std::array<std::string_view, 16> kFirstPartyPresetPlugins{
     "baccan.synth",
     "baccan.drums",
     "baccan.sampler",
@@ -40,6 +40,7 @@ constexpr std::array<std::string_view, 15> kFirstPartyPresetPlugins{
     "baccan.reverb",
     "baccan.delay",
     "baccan.chorus",
+    "baccan.effector",
     "baccan.eq3",
     "baccan.voice",
     "baccan.compressor",

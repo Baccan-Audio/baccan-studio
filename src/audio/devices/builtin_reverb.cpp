@@ -12,6 +12,7 @@
 #define BACCAN_HAS_SAMPLER_DSP 1
 #endif
 #include "baccan_fx/analyzers.hpp"
+#include "baccan_fx/effector.hpp"
 #include "baccan_fx/fx_suite_dsp.hpp"
 #include "baccan_fx/limiter.hpp"
 #include "baccan_fx/voice.hpp"
@@ -282,6 +283,9 @@ std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, b
     }
     if (device_id == "baccan.chorus") {
         return std::make_unique<fx::BaccanChorus>(is_on_aux);
+    }
+    if (device_id == "baccan.effector") {
+        return std::make_unique<fx::BaccanEffector>(is_on_aux);
     }
     if (device_id == "baccan.eq3") {
         return std::make_unique<fx::BaccanEq3>();

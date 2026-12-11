@@ -122,7 +122,7 @@ TEST_CASE("parse_param_text inverts a formatter (units, ranges, enums, switches)
 TEST_CASE("Every built-in parameter round-trips: format -> type -> same display", "[m23][paramtext]") {
     auto& scanner = baccan::plugins::PluginScanner::global();
     for (const char* id : {"builtin.basic_synth", "builtin.reverb", "builtin.delay", "baccan.synth",
-                           "baccan.reverb", "baccan.chorus", "baccan.delay", "baccan.eq3",
+                           "baccan.reverb", "baccan.chorus", "baccan.effector", "baccan.delay", "baccan.eq3",
                            "baccan.compressor", "baccan.limiter", "baccan.drums", "baccan.voice"}) {
         auto dev = scanner.create_device(id, false);
         if (dev == nullptr) {
