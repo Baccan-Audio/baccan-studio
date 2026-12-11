@@ -1144,3 +1144,29 @@ TEST_CASE("MCP: layouts are listed, renamed and deleted; saving and loading need
                                 [](const std::string&, std::string&) { return true; });
     CHECK(says(s.refused("settings_set", {{"path", "window.width"}, {"value", 800}}), "baccan://window"));
 }
+
+TEST_CASE("MCP: the project's video is set, moved and removed with reasons for every refusal", "[mcp][audit][video]") {
+    Studio s;
+    CHECK(says(s.refused("video_clear", json::object()), "no video"));
+    CHECK(says(s.refused("video_import_sound", json::object()), "no video"));
+    CHECK(says(s.refused("video_set", {{"start_beat", 4}}), "give path"));
+    CHECK(says(s.refused("video_set", {{"path", "/nonexistent/scene.mp4"}}), "cannot play"));
+    CHECK(says(s.refused("video_set", {{"path", ""}}), "video file"));
+
+    // A video already in the project (as a loaded project has it) is placed without reopening it.
+    REQUIRE(s.bus.set_video(core::VideoModel{"/films/scene.mp4", 0.0, 0.0, 1.0F}));
+    CHECK(says(s.refused("video_set", json::object()), "give what to change"));
+    CHECK(says(s.refused("video_set", {{"start_beat", -1}}), "0 or more"));
+    CHECK(says(s.refused("video_set", {{"opacity", 2}}), "0 to 1"));
+    CHECK(s.ok("video_set", {{"start_beat", 8}, {"offset_seconds", 1.5}}).at("changed") == true);
+    CHECK(s.ok("video_set", {{"path", "/films/scene.mp4"}, {"start_beat", 8}}).at("changed") == false);
+    const json summary = json::parse(s.request("resources/read", {{"uri", "baccan://project/summary"}})
+                                         ["result"]["contents"][0]["text"].get<std::string>());
+    CHECK(summary.at("video").at("start_beat") == 8.0);
+    CHECK(summary.at("video").at("offset_seconds") == 1.5);
+    CHECK(says(s.refused("video_import_sound", json::object()), "no sound"));
+    s.ok("video_clear", json::object());
+    CHECK_FALSE(s.bus.model().video.has_value());
+    s.ok("command_undo", json::object());
+    CHECK(s.bus.model().video.has_value());
+}

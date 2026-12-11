@@ -18,6 +18,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `tools/take_screenshots.py`) and a section on finding commands.
 - MCP tool `help_search_commands` and `baccan_ctl.py commands`: the same search for an AI assistant
   and the command line.
+- **Video panel** for scoring to picture (View → Video, [docs/VIDEO.md](docs/VIDEO.md)): plays a
+  video file (MP4/H.264; MOV, MKV, WebM too) in sync with the Timeline playhead. Set where it starts
+  on the Timeline and how far into the file playback starts, dim it, and import its sound onto a new
+  audio track lined up with the picture. Saved in the project; MCP `video_set`, `video_clear`,
+  `video_import_sound`, CLI `video`. Building it needs `libswscale` (optional: without it the panel
+  says video is not supported).
 
 ### Changed
 

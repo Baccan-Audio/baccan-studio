@@ -1798,6 +1798,15 @@ def main() -> int:
     p_markers.add_argument("args", nargs="*",
                            help="add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID")
 
+    p_video = sub.add_parser(
+        "video", help="The project's video for scoring to picture: show | set | clear | import-sound")
+    p_video.add_argument("action", nargs="?", default="show",
+                         choices=["show", "set", "clear", "import-sound"])
+    p_video.add_argument("--path", help="set: the video file (MP4/H.264, MOV, MKV, WebM)")
+    p_video.add_argument("--start-beat", type=float, help="set: Timeline beat where the video starts")
+    p_video.add_argument("--offset", type=float, help="set: seconds into the file where playback starts")
+    p_video.add_argument("--opacity", type=float, help="set: 0..1")
+
     p_clip = sub.add_parser(
         "clip",
         help="Edit clips: split | merge | merge-all | duplicate | paste | rename | trim | params | "
@@ -2373,6 +2382,29 @@ def main() -> int:
                 print("Usage: markers add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID",
                       file=sys.stderr)
                 return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "video":
+            if args.action == "show":
+                video = client.read_resource("baccan://project/summary").get("video")
+                print(json.dumps(video, indent=2) if video else "No video")
+                return 0
+            if args.action == "set":
+                payload = {}
+                if args.path is not None:
+                    payload["path"] = os.path.abspath(args.path)
+                if args.start_beat is not None:
+                    payload["start_beat"] = args.start_beat
+                if args.offset is not None:
+                    payload["offset_seconds"] = args.offset
+                if args.opacity is not None:
+                    payload["opacity"] = args.opacity
+                res = client.call_tool("video_set", payload)
+            elif args.action == "clear":
+                res = client.call_tool("video_clear", {})
+            else:
+                res = client.call_tool("video_import_sound", {})
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
 

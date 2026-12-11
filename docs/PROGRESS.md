@@ -10,6 +10,7 @@
 ## Current state (keep at the top, overwrite as you go)
 
 - **0.2 in progress (branch `release/0.2`):** Help → Search commands and the command catalogue ([HELP_AND_DOCS.md](HELP_AND_DOCS.md)): `core/command_catalog.*` (125 built-in entries) + `core/command_registry.cpp`, `ui/command_palette.*`, MCP `help_search_commands`, CLI `commands`, generated [COMMANDS.md](COMMANDS.md), guide pictures in `docs/images/` (`take_screenshots.py --only guide`). Global shortcuts are now dispatched from the catalogue. Gotcha: offscreen screenshots need the release build (the debug build asserts on monitor work bounds offscreen).
+- **0.2 Video panel (branch `release/0.2`, unreleased):** scoring to picture, see [VIDEO.md](VIDEO.md). Written in the cloud without a full build there (ImGui download blocked); build and tests to be run on the maintainer's machine. Not tried by hand yet.
 
 - **0.1.0 (2026-12-09):** the first public release, following [PUBLICATION_PLAN.md](PUBLICATION_PLAN.md): versions renumbered to 0.1.0 in Studio and the three plugins, history rebuilt as one commit per group of milestones in new repositories, tag `v0.1.0`. Still not verified by hand: listening on real hardware, third-party CLAP/VST3/yabridge plugins, the interface by mouse (including *Get sounds*) and the AppImage on a clean system.
 

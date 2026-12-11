@@ -725,6 +725,23 @@ The `.baccan` project holds a copy of every sample the sampler uses. Technical d
 
 Large instruments use a lot of memory (a full drum kit here: 2 GB). Details and limits: [PLAYER.md](PLAYER.md).
 
+### 3.13 Scoring to picture (Video)
+
+The **Video** panel (**View → Video**, or search *video*) plays a video file in sync with the
+Timeline, so you can write music against picture. One video per project; it is saved with the
+project as a reference to the file.
+
+1. **Open video...** (or the folder button in the panel's toolbar): MP4 with H.264 works everywhere;
+   MOV, MKV and WebM too.
+2. **Timeline start** is the beat where the video's first frame plays (drag, double-click to type, or
+   **At playhead**). A blue *Video* tag marks it in the Timeline's marker row.
+3. **Start in file** skips the head of the file; **Use current frame** makes the frame on screen the
+   one at the Timeline start.
+4. **Opacity** dims the picture. **Import sound** puts the file's sound on a new audio track, lined
+   up with the picture. The **×** button removes the video from the project.
+
+Every change is one undo step. Technical details: [VIDEO.md](VIDEO.md).
+
 ### Editing clips and tracks
 
 Select clips with a click, `Ctrl`/`Shift`+click or a box (`Ctrl`/`Shift`+drag); right-click a clip

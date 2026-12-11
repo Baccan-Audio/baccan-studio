@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -236,6 +237,26 @@ def compose(studio: Studio, folder: Path) -> Path:
        param_id=studio.parameters(instances["baccan.synth"])[0]["id"],
        points=[{"beat": 0, "value": 0.4}, {"beat": 8, "value": 0.6}])
     do("marker_add", beat=0, name="Start")
+
+    # ---- scoring to picture (0.2) -------------------------------------------------------------
+    assert "no video" in studio.refused("video_clear")
+    assert "no video" in studio.refused("video_import_sound")
+    assert "give path" in studio.refused("video_set", start_beat=4)
+    assert "cannot play" in studio.refused("video_set", path=str(folder / "missing.mp4"))
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:  # a two-second clip with picture and sound, made on the spot
+        clip = folder / "picture.mp4"
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-pix_fmt",
+                        "yuv420p", "-c:a", "aac", "-shortest", str(clip)], check=True)
+        do("video_set", path=str(clip), start_beat=4, offset_seconds=0.5)
+        assert studio.read("baccan://project/summary")["video"]["start_beat"] == 4
+        assert do("video_set", opacity=0.5)["changed"]
+        sound = do("video_import_sound")
+        assert sound["clip_id"] > 0
+        do("command_undo")
+        do("command_undo")
+        do("video_clear")
     do("transport_set_loop", enabled=True, start_beat=0, end_beat=8)
 
     # ---- listen without speakers, then keep it ------------------------------------------------

@@ -20,6 +20,7 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 - [Piano Roll](#piano-roll)
 - [Pitch Editor](#pitch-editor)
 - [Audio Editor](#audio-editor)
+- [Video](#video)
 - [Sounds and plugins](#sounds-and-plugins)
 - [Mixing](#mixing)
 - [AI assistant and activity](#ai-assistant-and-activity)
@@ -180,6 +181,17 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 | [Delete the selection](USER_GUIDE.md#310-editing-audio-audio-editor) | `Delete` / `Backspace` *(in the panel)* | Audio Editor | Removes the selected audio. | `audio_clip_edit` |
 | [Level: gain, normalise, fades, reverse](USER_GUIDE.md#310-editing-audio-audio-editor) |  | Audio Editor: Level menu | Changes the level of the selection. | `audio_clip_edit` |
 | [Move the cursor](USER_GUIDE.md#look-and-select) | `Left` / `Right` / `Home` / `End (Shift: extend)` *(in the panel)* | Audio Editor | Moves the cursor; with Shift it grows the selection. |  |
+
+## Video
+
+| Command | Shortcut | Where | What it does | MCP tool |
+|---------|----------|-------|--------------|----------|
+| [Open video...](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Open video... or the folder button | Plays a video file in sync with the Timeline, to write music against picture. | `video_set` |
+| [Video start on the Timeline](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Timeline start / At playhead | Sets the beat where the video's first frame plays. | `video_set` |
+| [Start in file](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Start in file / Use current frame | Skips the head of the video file. | `video_set` |
+| [Video opacity](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Opacity | Dims the picture (0 hides it). | `video_set` |
+| [Import sound from the video](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Import sound | Puts the video's sound on a new audio track, lined up with the picture. | `video_import_sound` |
+| [Remove the video](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: x button in the toolbar | Removes the video from the project. | `video_clear` |
 
 ## Sounds and plugins
 

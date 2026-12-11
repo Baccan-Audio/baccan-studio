@@ -31,6 +31,7 @@ constexpr const char* kGuideTune = "39-editing-pitch-baccan-tune";
 constexpr const char* kGuideAudioEditor = "310-editing-audio-audio-editor";
 constexpr const char* kGuideSampler = "311-baccan-sampler";
 constexpr const char* kGuidePlayer = "312-baciccia-the-instrument-player";
+constexpr const char* kGuideVideo = "313-scoring-to-picture-video";
 constexpr const char* kGuideClips = "editing-clips-and-tracks";
 constexpr const char* kGuidePlayMidi = "playing-and-recording-midi";
 constexpr const char* kGuidePlugins = "4-plugins-clap-vst3-windows-plugins";
@@ -365,6 +366,23 @@ std::vector<CommandInfo> make_catalog() {
     b.add("audio.move_cursor", "Move the cursor", "Audio Editor", "Left / Right / Home / End (Shift: extend)",
           kPanel, "audio_editor", "Moves the cursor; with Shift it grows the selection.",
           "cursor move select", "look-and-select", "");
+
+    b.category = "Video";
+    b.add("video.open", "Open video...", "Video panel: Open video... or the folder button", "", kNone, "video",
+          "Plays a video file in sync with the Timeline, to write music against picture.",
+          "video film movie picture scoring mp4 mov sync", kGuideVideo, "video_set");
+    b.add("video.start", "Video start on the Timeline", "Video panel: Timeline start / At playhead", "", kNone,
+          "video", "Sets the beat where the video's first frame plays.", "video start align sync offset",
+          kGuideVideo, "video_set");
+    b.add("video.offset", "Start in file", "Video panel: Start in file / Use current frame", "", kNone, "video",
+          "Skips the head of the video file.", "video trim offset head frame", kGuideVideo, "video_set");
+    b.add("video.opacity", "Video opacity", "Video panel: Opacity", "", kNone, "video",
+          "Dims the picture (0 hides it).", "video dim opacity fade", kGuideVideo, "video_set");
+    b.add("video.import_sound", "Import sound from the video", "Video panel: Import sound", "", kNone, "video",
+          "Puts the video's sound on a new audio track, lined up with the picture.",
+          "video audio sound import track dialogue", kGuideVideo, "video_import_sound");
+    b.add("video.remove", "Remove the video", "Video panel: x button in the toolbar", "", kNone, "video",
+          "Removes the video from the project.", "video remove delete clear", kGuideVideo, "video_clear");
 
     b.category = "Sounds and plugins";
     b.add("sounds.browser_search", "Find a sound, plugin or preset", "Browser: search field and filter chips", "",

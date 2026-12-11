@@ -59,6 +59,7 @@ song.baccan                  (ZIP, zip64-capable, readable with unzip / Python z
 - Audio tracks (M17, optional): `input` = `{first_channel (0-based engine input), stereo, monitor}`; `armed`.
 - Drum pad samples (M29, optional): a `baccan.drums` instrument may hold `samples` = a list of `{slot (0..15), name, audio_path, remove_dc?, trim_silence?, normalize?, fade?}`, at most one per slot. `audio_path` follows the rules of audio clips (embedded entry in a container, where it is stored once even if clips use it too). The flags are clean-up applied when the file is loaded; the stored audio is the original. A file that cannot be read keeps its entry. Older versions ignore the member and drop it when they save.
 - `markers` (M14, optional): Timeline section markers sorted by `beat`; `color` is `0xRRGGBBAA` as an integer. Files without markers load unchanged.
+- `video` (0.2, optional, written only when set): `path` (relative = project folder), `start_beat`, `offset_seconds`, `opacity` (0..1) — see [VIDEO.md](VIDEO.md). A missing or empty `path` drops it; out-of-range numbers are clamped.
 - UI layout is **not** stored in the project but per user in `~/.config/baccan-studio/` (`SPEC PS-5`).
 
 ## Schema (`format_version: 1`)

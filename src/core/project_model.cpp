@@ -184,7 +184,7 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
         !doubles_close(transport.bpm, other.transport.bpm) ||
         transport.time_sig_num != other.transport.time_sig_num ||
         transport.time_sig_den != other.transport.time_sig_den ||
-        midi_mappings != other.midi_mappings ||
+        midi_mappings != other.midi_mappings || video != other.video ||
         transport.tempo_points != other.transport.tempo_points ||
         transport.signature_points != other.transport.signature_points ||
         transport.loop_enabled != other.transport.loop_enabled ||
