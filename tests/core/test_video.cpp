@@ -153,6 +153,10 @@ TEST_CASE("Video: decodes an H.264 MP4 and imports its sound", "[video][ffmpeg]"
     REQUIRE(decoder->frame_at(1.0, frame, 160, 160));
     CHECK(frame.seconds == Catch::Approx(1.0).margin(0.001));
     CHECK_FALSE(decoder->frame_at(10.0, frame, 160, 160)); // past the end
+    const std::atomic<bool> cancelled{true};
+    CHECK_FALSE(decoder->frame_at(0.2, frame, 160, 160, &cancelled)); // a newer time is wanted
+    REQUIRE(decoder->frame_at(0.2, frame, 160, 160));
+    CHECK(frame.seconds == Catch::Approx(0.2).margin(0.001));
 
     CommandBus bus(make_first_playable_demo_project());
     REQUIRE(bus.set_video(VideoModel{file.string(), 4.0, 1.0, 1.0F}));

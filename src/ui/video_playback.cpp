@@ -38,6 +38,11 @@ void VideoPlayback::request(double seconds, int max_width, int max_height) {
         if (wanted_ == seconds && max_w_ == max_width && max_h_ == max_height) {
             return;
         }
+        // A jump (back, or well ahead) makes the frame being decoded pointless; small steps forward
+        // (playback) never do, or a slow seek would restart on every UI frame and never finish.
+        if (seconds < wanted_ - 1e-3 || seconds > wanted_ + 2.0 || (seconds < 0.0) != (wanted_ < 0.0)) {
+            newer_.store(true, std::memory_order_relaxed);
+        }
         wanted_ = seconds;
         max_w_ = max_width;
         max_h_ = max_height;
@@ -102,6 +107,7 @@ void VideoPlayback::run() {
             continue;
         }
         request_pending_ = false;
+        newer_.store(false, std::memory_order_relaxed);
         if (decoder == nullptr) {
             continue;
         }
@@ -111,11 +117,11 @@ void VideoPlayback::run() {
         lock.unlock();
         bool ok = false;
         if (wanted >= 0.0) {
-            ok = decoder->frame_at(wanted, scratch, max_w, max_h);
+            ok = decoder->frame_at(wanted, scratch, max_w, max_h, &newer_);
         }
         lock.lock();
-        if (open_pending_) {
-            continue;
+        if (open_pending_ || (!ok && request_pending_)) {
+            continue; // cancelled or superseded: decode the newer time instead
         }
         if (ok) {
             std::swap(ready_, scratch);

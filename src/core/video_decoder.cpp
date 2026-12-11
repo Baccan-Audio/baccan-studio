@@ -119,12 +119,13 @@ public:
 
     [[nodiscard]] const VideoInfo& info() const noexcept override { return info_; }
 
-    bool frame_at(double seconds, VideoFrame& out, int max_width, int max_height) override {
+    bool frame_at(double seconds, VideoFrame& out, int max_width, int max_height,
+                  const std::atomic<bool>* cancel) override {
+        const double frame_len = info_.frame_rate > 0.0 ? 1.0 / info_.frame_rate : 0.04;
         if (!std::isfinite(seconds) || seconds < 0.0 ||
-            (info_.duration_seconds > 0.0 && seconds > info_.duration_seconds + 0.5)) {
+            (info_.duration_seconds > 0.0 && seconds >= info_.duration_seconds + frame_len)) {
             return false;
         }
-        const double frame_len = info_.frame_rate > 0.0 ? 1.0 / info_.frame_rate : 0.04;
         // Already showing it?
         int fit_w = 0;
         int fit_h = 0;
@@ -141,6 +142,9 @@ public:
         // Decode forward until the next frame would be after `seconds`.
         bool any = have_current_ && current_ <= seconds;
         while (true) {
+            if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+                return false; // a newer time is wanted: leave the rest to that request
+            }
             if (!have_pending_ && !decode_next()) {
                 break; // end of file: keep the last frame we have
             }

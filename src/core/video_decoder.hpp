@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -50,8 +51,10 @@ public:
     /// scaled to fit within `max_width` x `max_height` with its aspect ratio kept. Seeks when the
     /// time is behind the last decoded frame or far ahead of it, decodes forward otherwise, so
     /// playback costs one frame per frame. Returns false past the end or on a decoding error;
-    /// `out` keeps what it had then.
-    virtual bool frame_at(double seconds, VideoFrame& out, int max_width, int max_height) = 0;
+    /// `out` keeps what it had then. When `cancel` is given and becomes true while decoding (a newer
+    /// time is wanted), it stops early and returns false.
+    virtual bool frame_at(double seconds, VideoFrame& out, int max_width, int max_height,
+                          const std::atomic<bool>* cancel = nullptr) = 0;
 
 protected:
     VideoDecoder() = default;

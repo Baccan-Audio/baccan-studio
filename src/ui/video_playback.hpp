@@ -2,6 +2,7 @@
 
 #include "core/video_decoder.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <mutex>
@@ -48,6 +49,7 @@ private:
     int max_w_ = 1280;
     int max_h_ = 720;
     bool request_pending_ = false;
+    std::atomic<bool> newer_{false}; ///< set by request(): the worker drops what it is decoding
     bool stop_ = false;
     State state_ = State::Empty;
     std::string error_;

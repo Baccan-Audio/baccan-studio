@@ -192,7 +192,7 @@ void VideoView::draw() {
     const double start = map.seconds_at(video->start_beat);
     const double file_time = core::video_time_at(playhead, start, video->offset_seconds);
 
-    const float placement_h = ImGui::GetFrameHeightWithSpacing() * 5.0F + ImGui::GetTextLineHeightWithSpacing();
+    const float placement_h = ImGui::GetFrameHeightWithSpacing() * 6.0F + ImGui::GetTextLineHeightWithSpacing() * 2.0F;
     ImVec2 avail = ImGui::GetContentRegionAvail();
     avail.y = std::max(avail.y - placement_h, 60.0F * kit::scale());
     const float dpi = ImGui::GetWindowDpiScale() > 0.0F ? ImGui::GetWindowDpiScale() : 1.0F;
