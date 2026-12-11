@@ -59,6 +59,8 @@ add_library(baccan_core STATIC
     src/core/video_project.cpp
     src/core/window_state.cpp
     src/core/layout_store.cpp
+    src/core/command_catalog.cpp
+    src/core/command_registry.cpp
     src/core/project_model.cpp
     src/core/command_bus.cpp
     src/core/command_bus_edit.cpp
@@ -183,6 +185,7 @@ add_library(baccan_audio STATIC
     src/ai/mcp_listen.cpp
     src/ai/mcp_app.cpp
     src/ai/mcp_layouts.cpp
+    src/ai/mcp_help.cpp
     src/ai/mcp_activity.cpp
     src/ai/mcp_drums.cpp
     src/ai/mcp_sampler.cpp
@@ -216,6 +219,7 @@ add_library(baccan_ui STATIC
     src/ui/layout_rules.cpp
     src/ui/panels/routing_controls.cpp
     src/ui/panel_host.cpp
+    src/ui/command_palette.cpp
     src/ui/instrument_windows.cpp
     src/ui/widgets.cpp
     src/ui/param_widgets.cpp
@@ -324,9 +328,10 @@ install(FILES packaging/${BACCAN_APP_ID}.mime.xml
 
 # Documentation (Help → User Guide looks in <prefix>/share/doc/baccan-studio) and the demo project.
 install(FILES README.md LICENSE CHANGELOG.md
-        docs/USER_GUIDE.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
+        docs/USER_GUIDE.md docs/COMMANDS.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
         docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md docs/VOICE_AND_EQ.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY docs/images DESTINATION ${CMAKE_INSTALL_DOCDIR}) # the user guide's pictures
 install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
 # The UI fonts are compiled into the binary; their licences ship with the documentation.
 install(FILES assets/fonts/README.md assets/fonts/Inter-LICENSE.txt assets/fonts/Lucide-LICENSE.txt

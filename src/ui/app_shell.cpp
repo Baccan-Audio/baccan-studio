@@ -15,6 +15,7 @@
 #include "core/sound_setup.hpp"
 #include "core/project_model.hpp"
 #include "core/asset_cache.hpp"
+#include "core/command_catalog.hpp"
 #include "core/frame_profiler.hpp"
 #include "core/layout_store.hpp"
 #include "core/user_presets.hpp"
@@ -27,6 +28,7 @@
 #include "plugins/plugin_event_loop.hpp"
 #include "plugins/plugin_scanner.hpp"
 #include "ui/panel_host.hpp"
+#include "ui/command_palette.hpp"
 #include "ui/panels/browser_panel.hpp"
 #include "ui/panels/device_panel.hpp"
 #include "ui/panels/mixer_view.hpp"
@@ -323,6 +325,16 @@ struct AppShell::Impl {
     bool reset_layout_requested = false;
     bool show_about = false;
     bool show_shortcuts = false;
+    /// Every command, bound to what it runs (Help → Search commands, menus, global shortcuts).
+    core::CommandRegistry commands;
+    CommandPalette palette;
+    /// Gives the catalogue's commands what they run (once, after the panels exist).
+    void bind_commands();
+    /// Panels and extension actions as commands (they can change while the application runs).
+    void refresh_dynamic_commands();
+    [[nodiscard]] PaletteHost palette_host();
+    /// Opens a document of docs/ (installed, source tree, or online) at an anchor.
+    void open_doc(const char* file, const std::string& anchor);
 #ifndef NDEBUG
     bool show_imgui_demo = false;
 #endif
@@ -1429,31 +1441,20 @@ void AppShell::Impl::draw_main_menu() {
     if (!ImGui::BeginMainMenuBar()) {
         return;
     }
-    workflow->draw_file_menu([this] { open_flp_dialog(); });
+    workflow->draw_file_menu(commands);
     if (ImGui::BeginMenu("Edit")) {
-        char undo_lbl[128] = "Undo";
+        std::string undo_lbl = "Undo";
         if (command_bus.can_undo()) {
-            std::snprintf(undo_lbl, sizeof(undo_lbl), "Undo %.*s",
-                          static_cast<int>(command_bus.undo_description().size()),
-                          command_bus.undo_description().data());
+            undo_lbl += " " + std::string(command_bus.undo_description());
         }
-        if (ImGui::MenuItem(undo_lbl, "Ctrl+Z", false, command_bus.can_undo())) {
-            command_bus.undo();
-        }
-
-        char redo_lbl[128] = "Redo";
+        (void)command_menu_item(commands, "edit.undo", undo_lbl.c_str());
+        std::string redo_lbl = "Redo";
         if (command_bus.can_redo()) {
-            std::snprintf(redo_lbl, sizeof(redo_lbl), "Redo %.*s",
-                          static_cast<int>(command_bus.redo_description().size()),
-                          command_bus.redo_description().data());
+            redo_lbl += " " + std::string(command_bus.redo_description());
         }
-        if (ImGui::MenuItem(redo_lbl, "Ctrl+Y", false, command_bus.can_redo())) {
-            command_bus.redo();
-        }
+        (void)command_menu_item(commands, "edit.redo", redo_lbl.c_str());
         ImGui::Separator();
-        if (ImGui::MenuItem("Settings...", "Ctrl+,") && settings_window != nullptr) {
-            settings_window->open();
-        }
+        (void)command_menu_item(commands, "edit.settings");
         ImGui::EndMenu();
     }
     const bool view_open = ImGui::BeginMenu("View");
@@ -1471,9 +1472,7 @@ void AppShell::Impl::draw_main_menu() {
                 ImGui::EndMenu();
             }
         }
-        if (ImGui::MenuItem("Reset layout")) {
-            reset_layout_requested = true;
-        }
+        (void)command_menu_item(commands, "view.reset_layout");
         if (ImGui::MenuItem("VSync", nullptr, &settings.vsync)) {
             apply_interface_settings();
             maybe_save_settings(true);
@@ -1493,16 +1492,17 @@ void AppShell::Impl::draw_main_menu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
-        if (ImGui::MenuItem("User Guide", "F1")) {
-            open_user_guide();
+        if (ImGui::IsWindowAppearing()) {
+            refresh_dynamic_commands();
         }
-        if (ImGui::MenuItem("Keyboard Shortcuts")) {
-            show_shortcuts = true;
-        }
+        // Type here to find any command; the results run it, or show where it lives.
+        (void)palette.draw_menu_search(commands, palette_host());
+        (void)command_menu_item(commands, "help.search");
+        (void)command_menu_item(commands, "help.user_guide");
+        (void)command_menu_item(commands, "help.command_reference");
+        (void)command_menu_item(commands, "help.shortcuts");
         ImGui::Separator();
-        if (ImGui::MenuItem("About Baccan Studio")) {
-            show_about = true;
-        }
+        (void)command_menu_item(commands, "help.about");
         ImGui::EndMenu();
     }
 
@@ -1528,30 +1528,36 @@ void AppShell::Impl::draw_main_menu() {
 }
 
 void AppShell::Impl::open_user_guide() {
+    open_doc("USER_GUIDE.md", {});
+}
+
+void AppShell::Impl::open_doc(const char* file, const std::string& anchor) {
     // Packaged builds ship the docs next to the binary; development builds fall back to the
     // source tree, then to the online copy.
     std::vector<std::filesystem::path> candidates;
     if (const char* env = std::getenv("BACCAN_DOCS_DIR"); env != nullptr && *env != '\0') {
-        candidates.emplace_back(std::filesystem::path(env) / "USER_GUIDE.md");
+        candidates.emplace_back(std::filesystem::path(env) / file);
     }
     if (const char* base = SDL_GetBasePath(); base != nullptr) {
         const std::filesystem::path b(base);
-        candidates.push_back(b / "../share/doc/baccan-studio/USER_GUIDE.md");
-        candidates.push_back(b / "docs/USER_GUIDE.md");
-        candidates.push_back(b / "../../docs/USER_GUIDE.md");
-        candidates.push_back(b / "../../../docs/USER_GUIDE.md");
+        candidates.push_back(b / "../share/doc/baccan-studio" / file);
+        candidates.push_back(b / "docs" / file);
+        candidates.push_back(b / "../../docs" / file);
+        candidates.push_back(b / "../../../docs" / file);
     }
+    const std::string fragment = anchor.empty() ? std::string() : "#" + anchor;
     for (const auto& c : candidates) {
         std::error_code ec;
         if (std::filesystem::exists(c, ec)) {
-            const std::string url = "file://" + std::filesystem::weakly_canonical(c, ec).string();
+            const std::string url = "file://" + std::filesystem::weakly_canonical(c, ec).string() + fragment;
             if (SDL_OpenURL(url.c_str())) {
                 return;
             }
         }
     }
-    if (!SDL_OpenURL("https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/USER_GUIDE.md")) {
-        status_banner = std::string("Cannot open the user guide: ") + SDL_GetError();
+    const std::string online = std::string("https://github.com/Baccan-Audio/baccan-studio/blob/main/docs/") + file + fragment;
+    if (!SDL_OpenURL(online.c_str())) {
+        status_banner = std::string("Cannot open ") + file + ": " + SDL_GetError();
     }
 }
 
@@ -1565,48 +1571,46 @@ void AppShell::Impl::draw_shortcuts_popup() {
     if (!ImGui::BeginPopupModal("Keyboard Shortcuts", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
-    struct Row {
-        const char* keys;
-        const char* what;
-    };
-    static constexpr Row kGlobal[] = {
-        {"Ctrl+N / Ctrl+O", "New / Open project"},
-        {"Ctrl+S / Ctrl+Shift+S", "Save / Save As"},
-        {"Ctrl+E", "Export audio (WAV, FLAC, Ogg, Opus, MP3, AAC)"},
-        {"Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z)", "Undo / Redo"},
-        {"Ctrl+L", "Toggle loop"},
-        {"Ctrl+C / X / V / D", "Timeline: copy / cut / paste / duplicate clips"},
-        {"Ctrl+B", "Timeline: split clips at the playhead"},
-        {"Ctrl+U", "Piano Roll: quantize notes to the grid"},
-        {"Ctrl+M", "Add marker at the playhead"},
-        {"Ctrl+Left / Ctrl+Right", "Jump to previous / next marker"},
-        {"Ctrl+,", "Settings"},
-        {"F1", "User guide"},
-        {"Ctrl+Q", "Quit"},
-    };
-    static constexpr Row kEditing[] = {
-        {"Space", "Play / pause"},
-        {"Delete / Backspace", "Delete the selected clips or notes"},
-        {"Z S X D C V G B H N J M", "Play notes (lower row, as a piano)"},
-        {"Q 2 W 3 E R 5 T 6 Y 7 U I", "Play notes (upper row, one octave higher)"},
-        {"[  or  -  /  ]  or  =", "Octave down / up"},
-    };
-    const auto table = [](const char* id, const Row* rows, std::size_t n) {
-        if (ImGui::BeginTable(id, 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit)) {
-            for (std::size_t i = 0; i < n; ++i) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent), "%s", rows[i].keys);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(rows[i].what);
+    // Read from the command catalogue, so it always matches what the keys do (docs/COMMANDS.md).
+    ImGui::TextDisabled("Help > Search commands (Ctrl+Shift+P) finds every command, with or without a shortcut.");
+    const float fs = ImGui::GetFontSize();
+    if (ImGui::BeginChild("##sc_list", ImVec2(fs * 44.0F, fs * 30.0F))) {
+        std::string category;
+        bool table_open = false;
+        for (const core::CommandRegistry::Entry& e : commands.entries()) {
+            if (e.info.shortcut.empty()) {
+                continue;
             }
+            if (e.info.category != category) {
+                if (table_open) {
+                    ImGui::EndTable();
+                }
+                category = e.info.category;
+                ImGui::SeparatorText(category.c_str());
+                table_open = ImGui::BeginTable(("##sc_" + category).c_str(), 2, ImGuiTableFlags_BordersInnerH);
+                if (table_open) { // the same key column in every section
+                    ImGui::TableSetupColumn("keys", ImGuiTableColumnFlags_WidthFixed, fs * 15.0F);
+                    ImGui::TableSetupColumn("what", ImGuiTableColumnFlags_WidthStretch);
+                }
+            }
+            if (!table_open) {
+                continue;
+            }
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(tokens().accent), "%s", e.info.shortcut.c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(e.info.title.c_str());
+            if (e.info.scope == core::ShortcutScope::Panel) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%s)", e.info.where.substr(0, e.info.where.find(':')).c_str());
+            }
+        }
+        if (table_open) {
             ImGui::EndTable();
         }
-    };
-    ImGui::SeparatorText("Application");
-    table("##sc_global", kGlobal, std::size(kGlobal));
-    ImGui::SeparatorText("Editing and playing");
-    table("##sc_edit", kEditing, std::size(kEditing));
+    }
+    ImGui::EndChild();
     ImGui::Spacing();
     if (ImGui::Button("Close", ImVec2(ImGui::GetFontSize() * 6.0F, 0.0F))) {
         ImGui::CloseCurrentPopup();
@@ -1726,12 +1730,7 @@ bool AppShell::Impl::needs_redraw(bool external_request) {
 }
 
 void AppShell::Impl::draw_frame() {
-    if (ImGui::Shortcut(ImGuiKey_F1, ImGuiInputFlags_RouteGlobal)) {
-        open_user_guide();
-    }
-    if (!workflow->is_opening()) { // no shortcut may edit the project about to be replaced
-        handle_shortcuts();
-    }
+    handle_shortcuts();
 
     {
         BACCAN_TIMED("menu and dialogs");
@@ -1800,6 +1799,15 @@ void AppShell::Impl::draw_frame() {
         if (const auto size = core::parse_window_size(env_or_empty("BACCAN_RESIZE_WINDOW")); size && window != nullptr) {
             SDL_SetWindowSize(window, size->first, size->second);
         }
+        // Screenshots for the user guide (tools/docs_screenshots.sh): BACCAN_COMMAND_SEARCH=<words>
+        // opens Help → Search commands with them typed; BACCAN_SHORTCUTS=1 opens Keyboard Shortcuts.
+        if (const char* q = std::getenv("BACCAN_COMMAND_SEARCH"); q != nullptr) {
+            refresh_dynamic_commands();
+            palette.open(q);
+        }
+        if (env_or_empty("BACCAN_SHORTCUTS") == "1") {
+            show_shortcuts = true;
+        }
         if (env_or_empty("BACCAN_PLAY") == "1" && !audio_engine.transport().is_playing()) {
             audio_engine.submit_command(audio::EngineCommand::make_play(true));
         }
@@ -1831,6 +1839,7 @@ void AppShell::Impl::draw_frame() {
     }
 
     draw_about_popup();
+    palette.draw(commands, palette_host());
     if (settings_window != nullptr) {
         BACCAN_TIMED("settings window");
         settings_window->draw();
@@ -1885,49 +1894,112 @@ void AppShell::Impl::drive_layouts_preview() {
 }
 
 void AppShell::Impl::handle_shortcuts() {
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Q, ImGuiInputFlags_RouteGlobal)) {
-        workflow->request_quit();
+    // Every global shortcut is in the command catalogue (src/core/command_catalog.cpp); panels
+    // handle their own while they have the focus. While a project opens only Help works: no
+    // shortcut may edit the project about to be replaced.
+    if (palette.is_open()) {
+        return; // typing in the search field
     }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal)) {
-        command_bus.undo();
+    const bool opening = workflow->is_opening();
+    (void)dispatch_global_shortcuts(commands, [opening](const core::CommandInfo& c) {
+        return !opening || c.id.starts_with("help.");
+    });
+}
+
+PaletteHost AppShell::Impl::palette_host() {
+    PaletteHost host;
+    host.show_panel = [this](const std::string& id) { panels.show(id); };
+    host.open_guide = [this](const std::string& anchor) { open_doc("USER_GUIDE.md", anchor); };
+    host.notify = [this](const std::string& message) { status_banner = message; };
+    return host;
+}
+
+void AppShell::Impl::refresh_dynamic_commands() {
+    commands.remove_owner("panel");
+    for (const auto& [id, title] : panels.list()) {
+        core::CommandInfo info;
+        info.id = "panel." + id;
+        info.title = "Show " + title;
+        info.category = "Panels";
+        info.where = "View menu > " + title + " > Visible";
+        info.panel = id;
+        info.description = "Shows the " + title + " panel and brings it to the front.";
+        info.keywords = "panel window view open show " + title;
+        info.guide = "1-first-start";
+        info.owner = "panel";
+        const std::string panel_id = id;
+        commands.add(std::move(info), [this, panel_id] { panels.show(panel_id); });
     }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Y, ImGuiInputFlags_RouteGlobal) ||
-        ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal)) {
-        command_bus.redo();
+    commands.remove_owner("extension");
+    for (const auto& act : extension_manager.actions()) {
+        core::CommandInfo info;
+        info.id = "extension." + act.id;
+        info.title = act.label;
+        info.category = "Extensions";
+        info.where = "Extensions menu";
+        info.description = "An action added by an extension.";
+        info.keywords = "extension plugin action";
+        info.mcp_tool = "extension_action_run";
+        info.owner = "extension";
+        const std::string action_id = act.id;
+        commands.add(std::move(info), [this, action_id] { (void)extension_manager.trigger_action(action_id); });
     }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) {
-        workflow->save_as();
-    } else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) {
-        workflow->save();
-    }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_N, ImGuiInputFlags_RouteGlobal)) {
-        workflow->request_new();
-    }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_O, ImGuiInputFlags_RouteGlobal)) {
-        workflow->request_open_dialog();
-    }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_E, ImGuiInputFlags_RouteGlobal)) {
-        workflow->request_export();
-    }
-    // Loop & markers (M14)
-    if (timeline != nullptr) {
-        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_L, ImGuiInputFlags_RouteGlobal)) {
-            timeline->toggle_loop();
+}
+
+void AppShell::Impl::bind_commands() {
+    commands.bind("file.new", [this] { workflow->request_new(); });
+    commands.bind("file.open", [this] { workflow->request_open_dialog(); });
+    commands.bind("file.save", [this] { workflow->save(); });
+    commands.bind("file.save_as", [this] { workflow->save_as(); });
+    commands.bind("file.import_flp", [this] { open_flp_dialog(); });
+    commands.bind("file.export_audio", [this] { workflow->request_export(); });
+    commands.bind("file.export_stems", [this] { workflow->request_export_stems(); });
+    commands.bind("file.import_midi", [this] { workflow->request_import_midi(); });
+    commands.bind("file.export_midi", [this] { workflow->request_export_midi(); });
+    commands.bind("file.quit", [this] { workflow->request_quit(); });
+
+    commands.bind("edit.undo", [this] { command_bus.undo(); }, [this] { return command_bus.can_undo(); });
+    commands.bind("edit.redo", [this] { command_bus.redo(); }, [this] { return command_bus.can_redo(); });
+    commands.bind("edit.settings", [this] { settings_window->open(); }, [this] { return settings_window != nullptr; });
+
+    commands.bind("view.reset_layout", [this] { reset_layout_requested = true; });
+    commands.bind("view.save_layout", [this] { layouts->open_save_dialog(); }, [this] { return layouts != nullptr; });
+    commands.bind("view.manage_layouts", [this] { layouts->open_manage_dialog(); },
+                  [this] { return layouts != nullptr; });
+    commands.bind("view.vsync", [this] {
+        settings.vsync = !settings.vsync;
+        apply_interface_settings();
+        maybe_save_settings(true);
+    });
+
+    commands.bind("help.search", [this] {
+        refresh_dynamic_commands();
+        palette.open();
+    });
+    commands.bind("help.user_guide", [this] { open_user_guide(); });
+    commands.bind("help.command_reference", [this] { open_doc("COMMANDS.md", {}); });
+    commands.bind("help.shortcuts", [this] { show_shortcuts = true; });
+    commands.bind("help.about", [this] { show_about = true; });
+
+    commands.bind("transport.play", [this] {
+        if (audio_editor != nullptr && audio_editor->playing()) {
+            audio_editor->stop();
+        } else if (transport_bar != nullptr) {
+            transport_bar->toggle_play_or_stop_recording();
+        } else {
+            audio_engine.submit_command(audio::EngineCommand::make_play(!audio_engine.transport().is_playing()));
         }
-        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_M, ImGuiInputFlags_RouteGlobal)) {
-            timeline->add_marker_at_playhead();
-        }
-        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_LeftArrow, ImGuiInputFlags_RouteGlobal)) {
-            timeline->jump_to_marker(-1);
-        }
-        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_RightArrow, ImGuiInputFlags_RouteGlobal)) {
-            timeline->jump_to_marker(+1);
-        }
-    }
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Comma, ImGuiInputFlags_RouteGlobal) &&
-        settings_window != nullptr) {
-        settings_window->open();
-    }
+    });
+    commands.bind("transport.stop", [this] { transport_bar->stop_and_commit(); },
+                  [this] { return transport_bar != nullptr; });
+    commands.bind("transport.record", [this] { transport_bar->toggle_record(); },
+                  [this] { return transport_bar != nullptr; });
+    const auto has_timeline = [this] { return timeline != nullptr; };
+    commands.bind("transport.loop", [this] { timeline->toggle_loop(); }, has_timeline);
+    commands.bind("transport.add_marker", [this] { timeline->add_marker_at_playhead(); }, has_timeline);
+    commands.bind("transport.previous_marker", [this] { timeline->jump_to_marker(-1); }, has_timeline);
+    commands.bind("transport.next_marker", [this] { timeline->jump_to_marker(+1); }, has_timeline);
+    refresh_dynamic_commands();
 }
 
 void AppShell::Impl::render() {
@@ -2412,6 +2484,8 @@ int AppShell::run() {
     }
 
     s.layouts = std::make_unique<Layouts>(s.config_dir / "layouts", s.settings, s.panels);
+    s.bind_commands(); // Help → Search commands, the menus and the global shortcuts (command_catalog.cpp)
+    s.mcp_server.set_command_source([&s]() { return s.commands.infos(); }); // help_search_commands
     s.layouts->set_reset_handler([&s]() { s.reset_layout_requested = true; });
     s.layouts->set_notifier([&s](const std::string& message) { s.status_banner = message; });
     s.layouts->set_window_size_provider([&s]() {

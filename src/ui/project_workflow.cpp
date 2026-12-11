@@ -1,5 +1,7 @@
 #include "ui/project_workflow.hpp"
 
+#include "ui/command_palette.hpp"
+
 #include "baccan/version.hpp"
 #include "core/job_registry.hpp"
 #include "core/project_io.hpp"
@@ -925,13 +927,11 @@ void ProjectWorkflow::refresh_recovery() {
 
 // ---- UI ---------------------------------------------------------------------------------------
 
-void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp) {
+void ProjectWorkflow::draw_file_menu(const core::CommandRegistry& commands) {
     if (!ImGui::BeginMenu("File")) {
         return;
     }
-    if (ImGui::MenuItem("New", "Ctrl+N")) {
-        request_new();
-    }
+    (void)command_menu_item(commands, "file.new");
     if (ImGui::BeginMenu("Demo Songs")) {
         for (const core::DemoSong& demo : core::demo_catalog()) {
             if (ImGui::MenuItem(demo.title)) {
@@ -943,9 +943,7 @@ void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp)
         }
         ImGui::EndMenu();
     }
-    if (ImGui::MenuItem("Open...", "Ctrl+O")) {
-        request_open_dialog();
-    }
+    (void)command_menu_item(commands, "file.open");
     if (ImGui::BeginMenu("Open Recent", !d_.settings.recent_projects.empty())) {
         std::string chosen;
         for (const std::string& recent : d_.settings.recent_projects) {
@@ -965,32 +963,16 @@ void ProjectWorkflow::draw_file_menu(const std::function<void()>& on_import_flp)
         }
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Save", "Ctrl+S")) {
-        save();
-    }
-    if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S")) {
-        save_as();
-    }
+    (void)command_menu_item(commands, "file.save");
+    (void)command_menu_item(commands, "file.save_as");
     ImGui::Separator();
-    if (ImGui::MenuItem("Import FL Studio Project (.flp)...")) {
-        on_import_flp();
-    }
-    if (ImGui::MenuItem("Export Audio...", "Ctrl+E")) {
-        request_export();
-    }
-    if (ImGui::MenuItem("Export Stems...")) {
-        request_export_stems();
-    }
-    if (ImGui::MenuItem("Import MIDI File...")) {
-        request_import_midi();
-    }
-    if (ImGui::MenuItem("Export MIDI File...")) {
-        request_export_midi();
-    }
+    (void)command_menu_item(commands, "file.import_flp");
+    (void)command_menu_item(commands, "file.export_audio");
+    (void)command_menu_item(commands, "file.export_stems");
+    (void)command_menu_item(commands, "file.import_midi");
+    (void)command_menu_item(commands, "file.export_midi");
     ImGui::Separator();
-    if (ImGui::MenuItem("Quit", "Ctrl+Q")) {
-        request_quit();
-    }
+    (void)command_menu_item(commands, "file.quit");
     ImGui::EndMenu();
 }
 

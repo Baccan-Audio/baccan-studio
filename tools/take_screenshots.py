@@ -8,8 +8,9 @@ JACK pointed at names that do not exist, ALSA at a null device), in private conf
 folders, so nothing plays and nothing of the user's own settings is read or written. Each shot is
 `--frames=N --screenshot=FILE` with the scripted-run variables of docs/UI_DESIGN.md.
 
-Writes media/screenshots/*.png (README) and site/assets/*.webp plus site/assets/og.jpg (website).
-Needs Pillow.
+Writes media/screenshots/*.png (README), site/assets/*.webp plus site/assets/og.jpg (website) and
+docs/images/*.png (the user guide; `--only guide` takes these alone). Run it before every release
+(docs/HELP_AND_DOCS.md) so the pictures show the interface as it is. Needs Pillow.
 """
 
 from __future__ import annotations
@@ -38,6 +39,22 @@ SHOTS = [
     ("piano-roll", {"BACCAN_PIANO_ROLL": f"{LEAD_TRACK}:{LEAD_THEME_CLIP}"}, (276, 76, 1264, 600)),
     ("mixer", {}, (276, 604, 1264, 972)),
     ("inspector", {"BACCAN_INSPECT": f"{LEAD_TRACK}:-1"}, (1268, 454, 1600, 900)),
+]
+
+# The user guide's pictures (docs/images/<name>.png). Crop boxes on the 1600 x 972 window; None = all.
+# A new panel or feature adds its picture here and links it from docs/USER_GUIDE.md.
+GUIDE_SHOTS = [
+    ("main-window", {"BACCAN_INSPECT": f"{LEAD_TRACK}:-1"}, None),
+    ("help-search", {"BACCAN_COMMAND_SEARCH": "split"}, (380, 0, 1220, 700)),
+    ("keyboard-shortcuts", {"BACCAN_SHORTCUTS": "1"}, (330, 40, 1270, 940)),
+    ("transport", {}, (0, 20, 1600, 80)),
+    ("browser", {}, (0, 76, 276, 972)),
+    ("timeline", {}, (276, 76, 1264, 600)),
+    ("piano-roll", {"BACCAN_PIANO_ROLL": f"{LEAD_TRACK}:{LEAD_THEME_CLIP}"}, (276, 76, 1264, 600)),
+    ("mixer", {}, (276, 604, 1264, 972)),
+    ("inspector", {"BACCAN_INSPECT": f"{LEAD_TRACK}:-1"}, (1268, 76, 1600, 972)),
+    ("loudness", {"BACCAN_SHOW_PANEL": "loudness"}, (276, 604, 1264, 972)),
+    # Sampler and Baciccia: the demo song has no track of theirs yet, so they would show empty windows.
 ]
 
 
@@ -94,24 +111,36 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--binary", type=Path, default=REPO / "build" / "release" / "baccan-studio")
     ap.add_argument("--keep", type=Path, help="keep the raw BMPs and configs in this folder")
+    ap.add_argument("--only", choices=["all", "readme", "guide"], default="all",
+                    help="readme: README and website; guide: docs/images for the user guide")
     args = ap.parse_args()
     work = args.keep or Path(tempfile.mkdtemp(prefix="baccan-shots-"))
     work.mkdir(parents=True, exist_ok=True)
     silent_alsa_config(work / "alsa.conf")
-    media = REPO / "media" / "screenshots"
-    site = REPO / "site" / "assets"
-    main_image = None
-    for name, extra, box in SHOTS:
-        image = shoot(args.binary, work, name, extra)
-        if box is not None:
-            image = image.crop(box)
-        if name == "main":
-            main_image = image
-        image.save(media / f"{name}.png", optimize=True)
-        image.save(site / f"{name}.webp", quality=88, method=6)
-        print(f"{name}: {image.width} x {image.height}")
-    assert main_image is not None
-    og_card(main_image, site / "og.jpg")
+    if args.only in ("all", "readme"):
+        media = REPO / "media" / "screenshots"
+        site = REPO / "site" / "assets"
+        main_image = None
+        for name, extra, box in SHOTS:
+            image = shoot(args.binary, work, name, extra)
+            if box is not None:
+                image = image.crop(box)
+            if name == "main":
+                main_image = image
+            image.save(media / f"{name}.png", optimize=True)
+            image.save(site / f"{name}.webp", quality=88, method=6)
+            print(f"{name}: {image.width} x {image.height}")
+        assert main_image is not None
+        og_card(main_image, site / "og.jpg")
+    if args.only in ("all", "guide"):
+        images = REPO / "docs" / "images"
+        images.mkdir(exist_ok=True)
+        for name, extra, box in GUIDE_SHOTS:
+            image = shoot(args.binary, work, f"guide-{name}", extra)
+            if box is not None:
+                image = image.crop(box)
+            image.save(images / f"{name}.png", optimize=True)
+            print(f"docs/images/{name}.png: {image.width} x {image.height}")
     if args.keep is None:
         shutil.rmtree(work, ignore_errors=True)
     return 0

@@ -2267,6 +2267,7 @@ json build_tools_list() {
     append_listen_tools(result["tools"]);
     append_app_tools(result["tools"]);
     append_layout_tools(result["tools"]);
+    append_help_tools(result["tools"]); // mcp_help.cpp
     append_activity_tools(result["tools"]); // mcp_activity.cpp
     append_audio_edit_tools(result["tools"]);
     return result;
@@ -2756,6 +2757,12 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
                 bus_.revision() != before) {
                 saved_file_.clear(); // recovered work is not saved anywhere yet
             }
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
+        if (is_help_tool(tool_name)) { // Help → Search commands (mcp_help.cpp)
+            const HelpReply reply =
+                call_help_tool(tool_name, args, command_source_ ? command_source_() : core::builtin_commands());
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
 

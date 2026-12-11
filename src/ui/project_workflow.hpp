@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/command_catalog.hpp"
+
 #include "audio/audio_engine.hpp"
 #include "audio/track_render.hpp"
 #include "core/app_settings.hpp"
@@ -118,7 +120,8 @@ public:
     /// `busy` = playing/recording (skip the autosave).
     void poll(bool busy);
     /// Draws the whole File menu (`on_import_flp` is invoked by "Import FL Studio Project…").
-    void draw_file_menu(const std::function<void()>& on_import_flp);
+    /// The File menu; its plain items come from the command catalogue (bound by the AppShell).
+    void draw_file_menu(const core::CommandRegistry& commands);
     void draw_modals();
     /// Waits for the file being written, applies what finished and removes this instance's
     /// autosave (clean shutdown).
