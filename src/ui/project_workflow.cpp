@@ -5,6 +5,7 @@
 #include "baccan/version.hpp"
 #include "core/job_registry.hpp"
 #include "core/project_io.hpp"
+#include "core/video_encoder.hpp"
 #include "ui/activity_indicator.hpp"
 
 #include <imgui.h>
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -578,6 +580,10 @@ void ProjectWorkflow::request_export_stems() {
     open_stems_popup_ = true;
 }
 
+void ProjectWorkflow::request_export_video() {
+    open_video_popup_ = true;
+}
+
 void ProjectWorkflow::request_import_midi() {
     const std::string start = dialog_start_dir(false);
     SDL_ShowOpenFileDialog(&ProjectWorkflow::on_midi_import_chosen, this, d_.window, &midi_filter_, 1,
@@ -656,6 +662,181 @@ void ProjectWorkflow::do_export_stems(const std::filesystem::path& directory) {
                    }
                    return std::pair{true, "Exported " + std::to_string(files.size()) + " stems to " + directory.string()};
                });
+}
+
+namespace {
+struct VideoSize {
+    int width;
+    int height;
+    const char* label;
+};
+constexpr std::array<VideoSize, 5> kVideoSizes{{
+    {1280, 720, "1280 x 720 (HD)"},
+    {1920, 1080, "1920 x 1080 (Full HD)"},
+    {3840, 2160, "3840 x 2160 (4K)"},
+    {1080, 1080, "1080 x 1080 (square)"},
+    {1080, 1920, "1080 x 1920 (vertical)"},
+}};
+constexpr std::array<int, 3> kVideoFps{24, 30, 60};
+} // namespace
+
+void SDLCALL ProjectWorkflow::on_video_chosen(void* userdata, const char* const* files, int) {
+    auto* self = static_cast<ProjectWorkflow*>(userdata);
+    if (files != nullptr && files[0] != nullptr) {
+        const std::scoped_lock lock(self->dialog_mutex_);
+        self->dialog_video_ = std::filesystem::path(files[0]);
+    }
+}
+
+void ProjectWorkflow::do_export_video(const std::filesystem::path& file) {
+    std::filesystem::path target = file;
+    std::string ext = target.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext != ".mp4") {
+        target += ".mp4";
+    }
+    d_.settings.last_export_dir = target.parent_path().string();
+    d_.settings_dirty = true;
+
+    const core::ProjectModel& model = d_.bus.model();
+    audio::VideoExportOptions options;
+    const VideoSize& size = kVideoSizes[static_cast<std::size_t>(std::clamp(video_size_, 0, 4))];
+    options.width = size.width;
+    options.height = size.height;
+    options.fps = kVideoFps[static_cast<std::size_t>(std::clamp(video_fps_, 0, 2))];
+    const auto& tr = model.transport;
+    if (video_loop_ && tr.loop_enabled && tr.loop_end_beats > tr.loop_start_beats) {
+        options.start_beat = tr.loop_start_beats;
+        options.end_beat = tr.loop_end_beats;
+    } else {
+        double last = 4.0;
+        for (const core::TrackModel& t : model.tracks) {
+            for (const core::ClipModel& c : t.clips) {
+                last = std::max(last, c.start_beat + c.length_beats);
+            }
+        }
+        options.start_beat = 0.0;
+        options.end_beat = last + 2.0; // the reverb / release tail, as Export Audio
+    }
+
+    // Like run_render(), with progress and Cancel in the activity indicator: a video takes a while.
+    auto project = std::make_shared<const core::ProjectModel>(model);
+    const bool off_ui = audio::renders_off_main_thread(*project);
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto progress = std::make_shared<std::atomic<float>>(0.0F);
+    auto work = [target, options, cancel, progress](const core::ProjectModel& p) {
+        const audio::VideoExportResult r = audio::export_visualizer_video(p, target, options, [cancel, progress](float f) {
+            progress->store(f, std::memory_order_relaxed);
+            return !cancel->load(std::memory_order_relaxed);
+        });
+        if (r.ok) {
+            return std::pair{true, "Exported video: " + target.filename().string() +
+                                       (r.used_visualizer ? std::string{} : std::string(" (default look: add a Baccan Visualizer to choose one)"))};
+        }
+        return std::pair{false, "Video export failed: " + r.error};
+    };
+    if (d_.background == nullptr || (!off_ui && d_.after_frame == nullptr)) {
+        d_.status = work(*project).second;
+        return;
+    }
+    auto job = std::make_shared<core::JobRegistry::Job>(core::JobRegistry::global().start(
+        "export_video", "Exporting video", target.filename().string(), [cancel]() { cancel->store(true); }));
+    job->set_on_ui_thread(!off_ui);
+    job->set_progress_source([progress]() { return progress->load(std::memory_order_relaxed); });
+    auto task = [this, project, job, work = std::move(work), off_ui, cancel]() {
+        const auto [ok, text] = work(*project);
+        if (ok) {
+            job->finish(text);
+        } else if (cancel->load()) {
+            job->cancelled("Video export cancelled");
+        } else {
+            job->fail(text);
+        }
+        const std::string shown = !ok && cancel->load() ? std::string("Video export cancelled") : text;
+        if (off_ui) {
+            post_done([this, shown]() { d_.status = shown; });
+            wake_ui();
+        } else {
+            d_.status = shown;
+        }
+    };
+    if (off_ui) {
+        d_.background->run(std::move(task));
+    } else {
+        d_.after_frame->post(std::move(task));
+    }
+}
+
+void ProjectWorkflow::draw_video_modal() {
+    if (open_video_popup_) {
+        ImGui::OpenPopup("Export video");
+        open_video_popup_ = false;
+    }
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
+    if (!ImGui::BeginPopupModal("Export video", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    const float fs = ImGui::GetFontSize();
+    if (!core::video_export_available()) {
+        ImGui::TextWrapped("This build cannot write videos: it needs FFmpeg with an H.264 or MPEG-4 encoder.");
+        if (ImGui::Button("Close", ImVec2(fs * 8.0F, 0.0F))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+    const audio::VisualizerSource source = audio::find_visualizer(d_.bus.model());
+    ImGui::PushTextWrapPos(fs * 30.0F);
+    if (source.found) {
+        const core::TrackModel* t = source.track_id != 0 ? d_.bus.model().find_track(source.track_id) : nullptr;
+        ImGui::TextWrapped("The picture of the Baccan Visualizer on %s, with the Master mix as the sound.",
+                           t != nullptr ? ("track \"" + t->name + "\"").c_str() : "the Master");
+    } else {
+        ImGui::TextWrapped("There is no Baccan Visualizer in the project: the video uses its default look on "
+                           "the Master. Insert one (Browser > Effects) to choose the style and colours.");
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+
+    const auto& tr = d_.bus.model().transport;
+    const bool loop_ok = tr.loop_enabled && tr.loop_end_beats > tr.loop_start_beats;
+    if (!loop_ok) {
+        video_loop_ = false;
+    }
+    int range = video_loop_ ? 1 : 0;
+    ImGui::TextUnformatted("Range");
+    ImGui::RadioButton("Whole project (plus reverb tail)##video", &range, 0);
+    ImGui::BeginDisabled(!loop_ok);
+    ImGui::RadioButton("Loop region##video", &range, 1);
+    ImGui::EndDisabled();
+    video_loop_ = range == 1;
+
+    std::array<const char*, kVideoSizes.size()> names{};
+    for (std::size_t i = 0; i < kVideoSizes.size(); ++i) {
+        names[i] = kVideoSizes[i].label;
+    }
+    ImGui::SetNextItemWidth(fs * 14.0F);
+    ImGui::Combo("Size", &video_size_, names.data(), static_cast<int>(names.size()));
+    static constexpr std::array<const char*, 3> kFpsNames{"24 fps", "30 fps", "60 fps"};
+    ImGui::SetNextItemWidth(fs * 14.0F);
+    ImGui::Combo("Frame rate", &video_fps_, kFpsNames.data(), static_cast<int>(kFpsNames.size()));
+    ImGui::TextDisabled("MP4: %s video, AAC sound", core::video_encoder_name() == "mpeg4" ? "MPEG-4" : "H.264");
+
+    ImGui::Spacing();
+    if (ImGui::Button("Export...", ImVec2(fs * 8.0F, 0.0F))) {
+        ImGui::CloseCurrentPopup();
+        const std::string start = dialog_start_dir(true);
+        const std::string suggested =
+            (start.empty() ? std::string{} : start + "/") + core::project_display_name(path_) + ".mp4";
+        SDL_ShowSaveFileDialog(&ProjectWorkflow::on_video_chosen, this, d_.window, &video_filter_, 1,
+                               suggested.c_str());
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(fs * 8.0F, 0.0F))) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void ProjectWorkflow::run_render(const char* kind, std::string label, std::string detail,
@@ -782,12 +963,14 @@ void ProjectWorkflow::poll(bool busy) {
     std::optional<std::filesystem::path> save_file;
     std::optional<std::filesystem::path> export_file;
     std::optional<std::filesystem::path> stems_dir;
+    std::optional<std::filesystem::path> video_file;
     std::optional<std::filesystem::path> midi_in;
     std::optional<std::filesystem::path> midi_out;
     bool save_cancelled = false;
     {
         const std::scoped_lock lock(dialog_mutex_);
         stems_dir.swap(dialog_stems_);
+        video_file.swap(dialog_video_);
         midi_in.swap(dialog_midi_import_);
         midi_out.swap(dialog_midi_export_);
         open_file.swap(dialog_open_);
@@ -819,6 +1002,9 @@ void ProjectWorkflow::poll(bool busy) {
     }
     if (stems_dir.has_value()) {
         do_export_stems(*stems_dir);
+    }
+    if (video_file.has_value()) {
+        do_export_video(*video_file);
     }
     if (midi_in.has_value()) {
         do_import_midi(*midi_in);
@@ -969,6 +1155,7 @@ void ProjectWorkflow::draw_file_menu(const core::CommandRegistry& commands) {
     (void)command_menu_item(commands, "file.import_flp");
     (void)command_menu_item(commands, "file.export_audio");
     (void)command_menu_item(commands, "file.export_stems");
+    (void)command_menu_item(commands, "file.export_video");
     (void)command_menu_item(commands, "file.import_midi");
     (void)command_menu_item(commands, "file.export_midi");
     ImGui::Separator();
@@ -1003,6 +1190,7 @@ void ProjectWorkflow::draw_modals() {
     draw_unsaved_modal();
     draw_export_modal();
     draw_stems_modal();
+    draw_video_modal();
     draw_recovery_modal();
 }
 

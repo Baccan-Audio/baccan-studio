@@ -24,6 +24,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   audio track lined up with the picture. Saved in the project; MCP `video_set`, `video_clear`,
   `video_import_sound`, CLI `video`. Building it needs `libswscale` (optional: without it the panel
   says video is not supported).
+- **Baccan Visualizer** (`baccan.visualizer`), the classic music visualizer as an effect that leaves
+  the sound untouched: Bars, Mirror, Radial and Wave styles, six palettes, four backgrounds (one a
+  star field), a beat pulse that follows the kick, glow, and a 16:9 live preview in its editor.
+- **File → Export Video…**: the song as an MP4 (H.264 + AAC) with the visualizer's picture, rendered
+  offline frame by frame (720p, 1080p, 4K, square or vertical; 24 / 30 / 60 fps), with progress and
+  Cancel in the activity indicator. MCP tool and CLI: `export_video`. Needs FFmpeg with libswscale, like the Video panel.
 
 ### Changed
 

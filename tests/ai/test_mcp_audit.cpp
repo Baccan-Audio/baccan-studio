@@ -12,6 +12,7 @@
 #include "core/job_registry.hpp"
 #include "core/layout_store.hpp"
 #include "core/project_session.hpp"
+#include "core/video_encoder.hpp"
 #include "core/wav_io.hpp"
 
 #include "../player_test_utils.hpp"
@@ -343,6 +344,41 @@ TEST_CASE("MCP: switches list their choices and parameters take the text they sh
         s.ok("plugin_set_param", {{"instance_id", instance}, {"param_name", "pan"}, {"normalized_value", v}});
     }
     CHECK(s.bus.undo_count() == undo + 1);
+}
+
+TEST_CASE("MCP: export_video writes the song with the visualizer's picture as an MP4", "[mcp][audit][visualizer]") {
+    if (!baccan::core::video_export_available()) {
+        SKIP("this FFmpeg cannot write videos");
+    }
+    const baccan::test::TempDir dir{"mcp-video"};
+    Studio s;
+    s.ok("clip_set_length", {{"track_id", s.keys}, {"clip_id", s.clip}, {"length_beats", 2}});
+    const std::string file = (dir.path / "song.mp4").string();
+    // Without a visualizer: the default look on the Master.
+    const json plain = s.ok("export_video", {{"path", file}, {"width", 320}, {"height", 180}, {"fps", 15},
+                                             {"tail_beats", 0}});
+    CHECK(std::filesystem::file_size(file) > 1000);
+    CHECK(plain.at("picture_follows_track_id") == 0);
+    CHECK(says(plain.at("look").get<std::string>(), "default"));
+    CHECK(plain.at("frames").get<int>() >= 10);
+    // With one on the keys track: its look, its signal.
+    const json loaded = s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "insert_fx"}, {"slot_index", 0},
+                                             {"plugin_id", "baccan.visualizer"}});
+    s.ok("plugin_load_preset", {{"track_id", s.keys}, {"slot_index", 0}, {"preset_name", "Ocean Ring"}});
+    const json styled = s.ok("export_video", {{"path", file}, {"width", 320}, {"height", 180}, {"fps", 15},
+                                              {"start_beat", 0}, {"end_beat", 1}});
+    CHECK(styled.at("picture_follows_track_id") == s.keys);
+    CHECK(says(styled.at("look").get<std::string>(), "Visualizer"));
+    // Every refusal says why.
+    CHECK(says(s.refused("export_video", json::object()), "path"));
+    CHECK(says(s.refused("export_video", {{"path", "song.mp4"}}), "absolute"));
+    CHECK(says(s.refused("export_video", {{"path", (dir.path / "a.mov").string()}}), ".mp4"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"width", 321}}), "even"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"fps", 500}}), "fps"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"range", "loop"}}), "loop"));
+    CHECK(says(s.refused("export_video", {{"path", (dir.path / "no" / "x.mp4").string()}}), "does not exist"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"instance_id", 99999}}), "not a Baccan Visualizer"));
+    (void)loaded;
 }
 
 TEST_CASE("MCP: a mix is measured, written to a file and its waveform read", "[mcp][audit]") {

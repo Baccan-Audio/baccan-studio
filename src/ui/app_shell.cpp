@@ -1954,6 +1954,7 @@ void AppShell::Impl::bind_commands() {
     commands.bind("file.import_flp", [this] { open_flp_dialog(); });
     commands.bind("file.export_audio", [this] { workflow->request_export(); });
     commands.bind("file.export_stems", [this] { workflow->request_export_stems(); });
+    commands.bind("file.export_video", [this] { workflow->request_export_video(); });
     commands.bind("file.import_midi", [this] { workflow->request_import_midi(); });
     commands.bind("file.export_midi", [this] { workflow->request_export_midi(); });
     commands.bind("file.quit", [this] { workflow->request_quit(); });

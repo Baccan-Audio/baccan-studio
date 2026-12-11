@@ -98,6 +98,7 @@ add_library(baccan_core STATIC
     src/core/background_tasks.cpp
     src/core/asset_cache.cpp
     src/core/audio_codecs.cpp
+    src/core/video_encoder.cpp
     src/core/base64.cpp
     src/core/audio_stretch.cpp
     src/core/clip_tempo.cpp
@@ -161,6 +162,7 @@ add_library(baccan_audio STATIC
     src/plugins/sandbox_host.cpp
     src/audio/recording_session.cpp
     src/audio/track_render.cpp
+    src/audio/visualizer_export.cpp
     src/audio/tune_service.cpp
     src/audio/tune_render.cpp
     src/audio/audio_edit_service.cpp

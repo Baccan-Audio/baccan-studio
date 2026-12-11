@@ -38,6 +38,7 @@ constexpr const char* kGuidePlugins = "4-plugins-clap-vst3-windows-plugins";
 constexpr const char* kGuidePresets = "preset-library-and-installed-instruments";
 constexpr const char* kGuideRecording = "5-recording";
 constexpr const char* kGuideExport = "6-exporting-audio";
+constexpr const char* kGuideVideoExport = "exporting-a-video-with-the-visualizer";
 constexpr const char* kGuideFlp = "7-importing-fl-studio-projects";
 constexpr const char* kGuideMcp = "8-controlling-baccan-with-an-ai-assistant-mcp-and-the-cli";
 constexpr const char* kGuideShortcuts = "9-keyboard-shortcuts";
@@ -96,6 +97,9 @@ std::vector<CommandInfo> make_catalog() {
     b.add("file.export_stems", "Export Stems...", "File menu", "", kNone, "",
           "Renders every track (or group) to its own audio file.", "stems tracks separate export multitrack",
           kGuideFreeze, "export_stems");
+    b.add("file.export_video", "Export Video...", "File menu", "", kNone, "",
+          "Renders the song as an MP4 video with the Baccan Visualizer's picture (bars, ring, waveform).",
+          "video mp4 visualizer youtube render music video spectrum animation", kGuideVideoExport, "export_video");
     b.add("file.import_midi", "Import MIDI File...", "File menu", "", kNone, "",
           "Adds the tracks and notes of a .mid file to the song.", "midi import mid smf", kGuideTracks,
           "midi_import");
@@ -433,6 +437,10 @@ std::vector<CommandInfo> make_catalog() {
     b.add("mix.analyzers", "Analyzers: Spectrum, Scope, Vectorscope, Meter", "Inspector: add as an effect", "",
           kNone, "device", "Shows the sound of a track or the master.", "spectrum analyzer scope oscilloscope vectorscope",
           kGuideAnalyzers, "analyzer_read");
+    b.add("mix.visualizer", "Baccan Visualizer", "Inspector: add as an effect", "", kNone, "device",
+          "The classic music visualizer (bars, mirror, radial ring, waveform) with a live preview; File > "
+          "Export Video renders it to an MP4.",
+          "visualizer music video bars spectrum ring waveform youtube", kGuideVideoExport, "plugin_load");
 
     b.category = "AI assistant and activity";
     b.add("ai.mcp", "Control Baccan with an AI assistant", "Edit → Settings → MCP", "", kNone, "",
