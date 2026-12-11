@@ -72,6 +72,7 @@ add_executable(baccan_tests
     core/test_app_settings.cpp
     core/test_window_state.cpp
     core/test_layout_store.cpp
+    core/test_command_catalog.cpp
     core/test_demo_projects.cpp
     core/test_sample_library.cpp
     core/test_pad_samples.cpp
@@ -245,4 +246,5 @@ target_sources(baccan_ui_tests PRIVATE ui/test_kit_ui.cpp) # docs/UI_DESIGN.md
 target_sources(baccan_ui_tests PRIVATE ui/test_readouts_ui.cpp)
 target_sources(baccan_ui_tests PRIVATE ui/test_main_window_ui.cpp) # stage 2: layout classes, panel chrome
 target_sources(baccan_ui_tests PRIVATE ui/test_layouts_ui.cpp) # named layouts (docs/UI_WINDOWING.md)
+target_sources(baccan_ui_tests PRIVATE ui/test_command_palette_ui.cpp) # Help → Search commands
 catch_discover_tests(baccan_ui_tests PROPERTIES LABELS "ui")

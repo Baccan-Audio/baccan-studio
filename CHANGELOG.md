@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- **Help → Search commands** (`Ctrl+Shift+P`, or type in the Help menu): find any command by name, by
+  what it does or by shortcut, see where it lives and its shortcut, and run it; commands that live
+  in a panel bring that panel forward and say where to click. Every panel and extension action can
+  be found too.
+- **Help → Command Reference** and [docs/COMMANDS.md](docs/COMMANDS.md), generated from the new
+  command catalogue; **Help → Keyboard Shortcuts** now lists every shortcut, by where it works.
+- The user guide has pictures of the interface (`docs/images/`, retaken by
+  `tools/take_screenshots.py`) and a section on finding commands.
+- MCP tool `help_search_commands` and `baccan_ctl.py commands`: the same search for an AI assistant
+  and the command line.
 - **Video panel** for scoring to picture (View → Video, [docs/VIDEO.md](docs/VIDEO.md)): plays a
   video file (MP4/H.264; MOV, MKV, WebM too) in sync with the Timeline playhead. Set where it starts
   on the Timeline and how far into the file playback starts, dim it, and import its sound onto a new

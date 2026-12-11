@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace baccan::ui {
@@ -46,6 +47,9 @@ public:
     /// their own windows and where. A panel the layout does not name keeps its state. Call between
     /// frames, after the layout's dock tree was loaded.
     void apply_states(const std::map<std::string, core::PanelState>& states);
+
+    /// Every panel as (id, title), in the order they were added (Help → Search commands).
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> list() const;
 
     /// Window name used by ImGui for a panel: "<title>###<id>".
     [[nodiscard]] static std::string window_name(const Panel& panel);
