@@ -8,6 +8,7 @@
 #include "core/app_settings.hpp"
 #include "core/audio_codecs.hpp"
 #include "core/command_bus.hpp"
+#include "core/command_catalog.hpp"
 #include "core/job_registry.hpp"
 #include "core/layout_store.hpp"
 #include "core/project_session.hpp"
@@ -24,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -1005,6 +1007,39 @@ TEST_CASE("MCP: a slow tool answers later without holding the UI thread", "[mcp]
     }
     s.mcp.stop();
     core::JobRegistry::global().clear();
+}
+
+TEST_CASE("MCP: Help > Search commands finds a command and the tool that does the same", "[mcp][audit][help]") {
+    Studio s;
+    const json found = s.ok("help_search_commands", {{"query", "export mp3"}});
+    REQUIRE(found.at("count").get<int>() >= 1);
+    const json first = found.at("commands").at(0);
+    CHECK(first.at("id") == "file.export_audio");
+    CHECK(first.at("shortcut") == "Ctrl+E");
+    CHECK(first.at("shortcut_works") == "global");
+    CHECK(first.at("mcp_tool") == "export_mix");
+    CHECK(says(first.at("guide").get<std::string>(), "USER_GUIDE.md#"));
+    const json panel = s.ok("help_search_commands", {{"query", "quantize"}, {"category", "Piano Roll"}});
+    REQUIRE(panel.at("count").get<int>() >= 1);
+    CHECK(panel.at("commands").at(0).at("shortcut_works") == "panel");
+    CHECK(s.ok("help_search_commands", json::object()).at("count").get<std::size_t>() ==
+          core::builtin_commands().size());
+    CHECK(s.ok("help_search_commands", {{"query", "zzzzzz"}}).at("count") == 0);
+    CHECK(says(s.refused("help_search_commands", {{"category", "Nowhere"}}), "Timeline"));
+    CHECK(says(s.refused("help_search_commands", {{"limit", 0}}), "1 to 200"));
+    CHECK(says(s.refused("help_search_commands", {{"query", 3}}), "text"));
+
+    // Every tool the catalogue names exists, so the reference never points at nothing.
+    std::set<std::string> offered;
+    for (const json& t : s.tools()) {
+        offered.insert(t.at("name").get<std::string>());
+    }
+    for (const core::CommandInfo& c : core::builtin_commands()) {
+        if (!c.mcp_tool.empty()) {
+            INFO(c.id << " names " << c.mcp_tool);
+            CHECK(offered.contains(c.mcp_tool));
+        }
+    }
 }
 
 TEST_CASE("MCP: layouts are listed, renamed and deleted; saving and loading need the window", "[mcp][audit][layouts]") {

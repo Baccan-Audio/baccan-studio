@@ -57,6 +57,8 @@ add_library(baccan_core STATIC
     src/core/video_driver.cpp
     src/core/window_state.cpp
     src/core/layout_store.cpp
+    src/core/command_catalog.cpp
+    src/core/command_registry.cpp
     src/core/project_model.cpp
     src/core/command_bus.cpp
     src/core/command_bus_edit.cpp
@@ -177,6 +179,7 @@ add_library(baccan_audio STATIC
     src/ai/mcp_listen.cpp
     src/ai/mcp_app.cpp
     src/ai/mcp_layouts.cpp
+    src/ai/mcp_help.cpp
     src/ai/mcp_activity.cpp
     src/ai/mcp_drums.cpp
     src/ai/mcp_sampler.cpp
@@ -210,6 +213,7 @@ add_library(baccan_ui STATIC
     src/ui/layout_rules.cpp
     src/ui/panels/routing_controls.cpp
     src/ui/panel_host.cpp
+    src/ui/command_palette.cpp
     src/ui/instrument_windows.cpp
     src/ui/widgets.cpp
     src/ui/param_widgets.cpp

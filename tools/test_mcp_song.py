@@ -328,6 +328,20 @@ def write_layout(config: Path, name: str) -> None:
     (folder / "broken.json").write_text("{")
 
 
+def help_search(studio: Studio) -> None:
+    """Help > Search commands for an assistant: a command is found by what it does, with where it lives,
+    its shortcut and the tool that does the same; a wrong category or limit is refused with the reason."""
+    found = studio.do("help_search_commands", query="export mp3")
+    assert found["commands"][0]["id"] == "file.export_audio", found
+    assert found["commands"][0]["shortcut"] == "Ctrl+E" and found["commands"][0]["mcp_tool"] == "export_mix", found
+    split = studio.do("help_search_commands", query="split", category="Timeline")
+    assert all(c["category"] == "Timeline" for c in split["commands"]) and split["count"] >= 1, split
+    everything = studio.do("help_search_commands")
+    assert everything["count"] == everything["total_matches"] > 100, everything["count"]
+    assert "Piano Roll" in studio.refused("help_search_commands", category="Nowhere")
+    assert "1 to 200" in studio.refused("help_search_commands", query="save", limit=0)
+
+
 def layouts(studio: Studio, config: Path) -> None:
     """Named layouts in a session without a window: listed, renamed and deleted; saving, loading and
     the reset need the window, and say so."""
@@ -418,6 +432,8 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("play-scope", "clip", track, str(replies[4]["result"]["clip_id"]))
     command("play-scope", "clip", track, "987654321", fails=True)
     command("play-scope", "song")
+    command("commands", "split", "clips")
+    command("commands", "--category", "Nowhere", fails=True)
     command("readings", "--track", track, "--slot", "0")
     command("readings", "--track", track, "--slot", "0", "--reset")
     command("readings", "--track", track, "--slot", "3", fails=True)
@@ -484,6 +500,7 @@ def main() -> int:
             song = compose(studio, folder)
             presets_and_instruments(studio, folder)
             layouts(studio, config)
+            help_search(studio)
             offered = set(ctl.list_tools(client))
         finally:
             client.close()

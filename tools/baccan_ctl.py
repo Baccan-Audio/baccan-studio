@@ -1136,6 +1136,39 @@ def run_layout(client: "McpClient", args: Any) -> int:
     return 0 if res.get("ok") else 1
 
 
+def add_commands_parser(sub: Any) -> None:
+    p = sub.add_parser("commands", help="Find a command of the application: where it is, its shortcut, the tool "
+                                        "that does the same (Help > Search commands)")
+    p.add_argument("query", nargs="*", help="Words to look for (none: every command)")
+    p.add_argument("--category", help="Only this category (File, Timeline, Piano Roll...)")
+    p.add_argument("--limit", type=int, help="Most results (1-200)")
+    p.add_argument("--json", action="store_true", help="Print the reply as JSON")
+
+
+def run_commands(client: "McpClient", args: Any) -> int:
+    request: dict[str, Any] = {"query": " ".join(args.query)}
+    if args.category:
+        request["category"] = args.category
+    if args.limit is not None:
+        request["limit"] = args.limit
+    res = client.call_tool("help_search_commands", request)
+    if args.json or "error" in res:
+        print(json.dumps(res, indent=2))
+        return 1 if "error" in res else 0
+    for c in res["commands"]:
+        keys = f"  [{c['shortcut']}]" if c.get("shortcut") else ""
+        print(f"{c['title']}{keys}")
+        print(f"    where: {c['where']}")
+        print(f"    {c['description']}")
+        if c.get("mcp_tool"):
+            print(f"    tool: {c['mcp_tool']}")
+    if not res["commands"]:
+        print(res.get("hint", "Nothing matches"))
+    elif res["total_matches"] > res["count"]:
+        print(f"... {res['total_matches'] - res['count']} more (--limit)")
+    return 0
+
+
 def add_instrument_parser(sub: Any) -> None:
     p = sub.add_parser("instrument", help="Installed instruments of third-party plugins (instrument definitions)")
     p.add_argument("--json", action="store_true", help="Print the raw reply")
@@ -1936,6 +1969,7 @@ def main() -> int:
     add_player_parser(sub)
     add_preset_parser(sub)
     add_layout_parser(sub)
+    add_commands_parser(sub)
     add_instrument_parser(sub)
 
     sub.add_parser("undo", help="Undo the last CommandBus action")
@@ -2570,6 +2604,9 @@ def main() -> int:
 
         if args.cmd == "layout":
             return run_layout(client, args)
+
+        if args.cmd == "commands":
+            return run_commands(client, args)
 
         if args.cmd == "instrument":
             return run_instrument(client, args)

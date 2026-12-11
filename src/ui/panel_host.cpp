@@ -419,6 +419,15 @@ void PanelHost::draw_panel_menu_items(Entry& entry) {
     }
 }
 
+std::vector<std::pair<std::string, std::string>> PanelHost::list() const {
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(entries_.size());
+    for (const Entry& entry : entries_) {
+        out.emplace_back(entry.panel->id(), entry.panel->title());
+    }
+    return out;
+}
+
 void PanelHost::draw_view_menu_items() {
     for (Entry& entry : entries_) {
         core::PanelState& state = *entry.state;
