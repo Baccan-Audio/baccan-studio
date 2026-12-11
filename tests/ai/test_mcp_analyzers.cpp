@@ -55,7 +55,7 @@ TEST_CASE("MCP: the analyzers are in the catalog and controllable by name", "[m2
     const std::uint32_t track = bus.model().tracks.front().track_id;
 
     const json catalog = read(mcp, "baccan://plugins/catalog");
-    for (const char* id : {"baccan.spectrum", "baccan.scope", "baccan.vectorscope", "baccan.meter"}) {
+    for (const char* id : {"baccan.spectrum", "baccan.scope", "baccan.vectorscope", "baccan.meter", "baccan.visualizer"}) {
         INFO(id);
         int found = 0;
         for (const auto& p : catalog["plugins"]) {

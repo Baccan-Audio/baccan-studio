@@ -307,6 +307,9 @@ std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, b
     if (device_id == "baccan.meter") {
         return std::make_unique<fx::BaccanMeter>();
     }
+    if (device_id == "baccan.visualizer") {
+        return std::make_unique<fx::BaccanVisualizer>();
+    }
 #ifdef BACCAN_HAS_SAMPLER_DSP
     if (device_id == "baccan.sampler") {
         return std::make_unique<sampler::BaccanSampler>();

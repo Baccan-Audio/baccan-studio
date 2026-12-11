@@ -2,6 +2,7 @@
 
 #include "audio/audio_engine.hpp"
 #include "audio/track_render.hpp"
+#include "audio/visualizer_export.hpp"
 #include "core/app_settings.hpp"
 #include "core/background_tasks.hpp"
 #include "core/command_bus.hpp"
@@ -105,6 +106,8 @@ public:
     void refresh_recovery();
     void request_export();
     void request_export_stems();
+    /// File > Export Video: the options popup, then the save dialog (0.2, Baccan Visualizer).
+    void request_export_video();
     void request_import_midi();
     void request_export_midi();
 
@@ -195,6 +198,9 @@ private:
     void draw_opening_modal();
     void draw_export_modal();
     void draw_stems_modal();
+    void draw_video_modal();
+    void do_export_video(const std::filesystem::path& file);
+    static void SDLCALL on_video_chosen(void* userdata, const char* const* files, int filter);
     void do_export_stems(const std::filesystem::path& directory);
     static void SDLCALL on_stems_chosen(void* userdata, const char* const* files, int filter);
     static void SDLCALL on_midi_import_chosen(void* userdata, const char* const* files, int filter);
@@ -219,6 +225,12 @@ private:
     bool open_unsaved_popup_ = false;
     bool open_export_popup_ = false;
     bool open_stems_popup_ = false;
+    bool open_video_popup_ = false;
+    int video_size_ = 1;     ///< index into the video sizes of the popup (1920 x 1080)
+    int video_fps_ = 1;      ///< index into 24 / 30 / 60
+    bool video_loop_ = false; ///< the loop region instead of the whole song
+    std::optional<std::filesystem::path> dialog_video_;
+    SDL_DialogFileFilter video_filter_{"MP4 video", "mp4"};
     audio::StemOptions stem_options_;
     std::optional<std::filesystem::path> dialog_stems_;
     std::optional<std::filesystem::path> dialog_midi_import_;

@@ -128,6 +128,7 @@ add_executable(baccan_tests
     audio/test_midi_controllers_m22.cpp
     audio/test_aftertouch_m26.cpp
     audio/test_analyzers_m26.cpp
+    audio/test_visualizer.cpp
     audio/test_analyzer_meters_m26.cpp
     ai/test_mcp_analyzers.cpp
     ai/test_mcp_voice_eq.cpp

@@ -80,11 +80,12 @@ find_package(OpenGL REQUIRED)
 find_package(ZLIB REQUIRED) # project container (ZIP) deflate / inflate / CRC
 find_package(PkgConfig REQUIRED)
 
-# M21: FFmpeg (decode almost any audio file, encode FLAC / Ogg / Opus / MP3 / AAC). On by default;
+# M21: FFmpeg (decode almost any audio file, encode FLAC / Ogg / Opus / MP3 / AAC; 0.2: MP4 video
+# export with libswscale). On by default;
 # -DBACCAN_WITH_FFMPEG=OFF builds with only the built-in WAV / MP3 / FLAC / Ogg decoders.
 option(BACCAN_WITH_FFMPEG "Link FFmpeg for wide audio input and extra export formats" ON)
 if(BACCAN_WITH_FFMPEG)
-    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample libswscale)
     # Third-party headers: never subject to our -Werror.
     set_target_properties(PkgConfig::FFMPEG PROPERTIES
         INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIRS}")

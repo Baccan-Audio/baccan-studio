@@ -791,6 +791,26 @@ AIFF, WavPack, APE, AC-3 and the audio track of video files (MP4, MKV, WebM, …
 them from the Browser into the Timeline like any sample. The format is recognised from the file
 contents, so a misnamed file still opens.
 
+### Exporting a video with the visualizer
+
+**File → Export Video…** writes the song as an **MP4** (H.264 picture, AAC sound) with a music
+visualizer as the picture, ready for YouTube or social media.
+
+1. Load **Baccan Visualizer** in an effect slot: on the **Master** it follows the whole mix, on a
+   track it follows that track (the video's sound is always the Master mix).
+2. *Open editor* shows the live preview while the song plays. Choose the *Style* (Bars, Mirror,
+   Radial, Wave), the *Palette*, the *Background* (Black, Gradient, Pulse, Stars), the number of
+   *Bands*, *Sensitivity*, *Smoothing*, *Glow* and *Beat Pulse* (how much the picture jumps with the
+   kick), or start from a preset.
+3. **File → Export Video…**: choose the range (whole project or loop region), the size (1280 x 720,
+   1920 x 1080, 4K, square 1080 x 1080 or vertical 1080 x 1920) and the frame rate (24, 30 or 60),
+   then the file name.
+
+The video is rendered offline, so every frame matches the music exactly whatever your computer's
+speed. The activity indicator shows the progress and can cancel it. Without a visualizer in the
+project, the video uses the default look on the Master. From an AI assistant or the CLI:
+`python3 tools/baccan_ctl.py do export_video --path /home/me/song.mp4`.
+
 ### Sample libraries
 
 **Settings → Library** (or **Libraries...** in the Browser's *Samples* tab):

@@ -563,6 +563,7 @@ void PluginScanner::populate_builtins_locked() {
     add_builtin("baccan.scope", "Baccan Scope", false, true);
     add_builtin("baccan.vectorscope", "Baccan Vectorscope", false, true);
     add_builtin("baccan.meter", "Baccan Meter", false, true);
+    add_builtin("baccan.visualizer", "Baccan Visualizer", false, true);
 }
 
 std::vector<PluginDescriptor> PluginScanner::scan_binary_out_of_process(

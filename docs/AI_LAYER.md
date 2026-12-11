@@ -47,7 +47,7 @@ flowchart TB
 | `mixer_set_strip`, `send_set_routing`, `track_group`, `plugin_set_sidechain`, `automation_set_lane`, `automation_clear_all` | Mix |
 | `audio_analyze` | Offline render of a track or the Master: peak, true peak, RMS, LUFS, overs, correlation, third-octave spectrum (what Meter, Spectrum and Vectorscope show) |
 | `audio_waveform` | Peaks of a clip or sampler zone and the nearest zero crossing |
-| `export_mix`, `export_stems`, `midi_export` | Files |
+| `export_mix`, `export_stems`, `export_video`, `midi_export` | Files |
 | `sampler_spread_keys`, `sampler_move_slice` (sliced samplers only), `drums_update_pad`, `player_cancel`, `transport_audition` | The remaining editor actions |
 | `midi_edit_controller_point` | Add, move or delete one point of a controller curve |
 | `audio_preview`, `transport_panic` | Play a file or a clip for the person to hear; release stuck notes and stop previews |

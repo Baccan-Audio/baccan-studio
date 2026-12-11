@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **Baccan Visualizer** (`baccan.visualizer`), the classic music visualizer as an effect that leaves
+  the sound untouched: Bars, Mirror, Radial and Wave styles, six palettes, four backgrounds (one a
+  star field), a beat pulse that follows the kick, glow, and a 16:9 live preview in its editor.
+- **File → Export Video…**: the song as an MP4 (H.264 + AAC) with the visualizer's picture, rendered
+  offline frame by frame (720p, 1080p, 4K, square or vertical; 24 / 30 / 60 fps), with progress and
+  Cancel in the activity indicator. MCP tool and CLI: `export_video`. Needs FFmpeg's libswscale.
+
 ### Changed
 
 - The website calls 0.1.0 an early release, as the README does, instead of alpha.
