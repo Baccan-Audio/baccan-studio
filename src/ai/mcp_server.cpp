@@ -27,6 +27,8 @@
 #include "core/sample_library.hpp"
 #include "core/project_session.hpp"
 #include "core/wav_io.hpp"
+#include "core/video_decoder.hpp"
+#include "core/video_project.hpp"
 #include "plugins/plugin_scanner.hpp"
 
 #include <nlohmann/json.hpp>
@@ -914,6 +916,12 @@ json build_resource_project_summary(
              }
              return arr;
          }()},
+        {"video", project.video.has_value()
+                      ? json{{"path", project.video->path},
+                             {"start_beat", project.video->start_beat},
+                             {"offset_seconds", project.video->offset_seconds},
+                             {"opacity", project.video->opacity}}
+                      : json(nullptr)},
         {"playing", tp.is_playing()},
         {"metronome_enabled", tp.metronome_enabled()},
         {"position_samples", tp.sample_position()},
@@ -1928,6 +1936,39 @@ json build_tools_list() {
                     {"required", json::array({"marker_id"})},
                     {"properties", {{"marker_id", {{"type", "integer"}}}}},
                 }},
+            },
+            {
+                {"name", "video_set"},
+                {"description",
+                 "Sets the project's video, shown in the Video panel in sync with the Timeline for scoring to "
+                 "picture (undoable). Give `path` to load a file (MP4/H.264 best; MOV, MKV, WebM too); "
+                 "`start_beat` is where its first shown frame sits on the Timeline, `offset_seconds` how far "
+                 "into the file playback starts, `opacity` 0..1. Omitted fields keep their value (a new "
+                 "video starts at beat 0). The project summary shows the current video."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}, {"description", "video file; relative = project folder"}}},
+                        {"start_beat", {{"type", "number"}, {"minimum", 0},
+                                        {"description", "Timeline beat where the video starts"}}},
+                        {"offset_seconds", {{"type", "number"}, {"minimum", 0},
+                                            {"description", "seconds into the file where playback starts"}}},
+                        {"opacity", {{"type", "number"}, {"minimum", 0}, {"maximum", 1},
+                                     {"description", "0 hides the picture, 1 shows it fully"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "video_clear"},
+                {"description", "Removes the project's video (undoable)."},
+                {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
+            },
+            {
+                {"name", "video_import_sound"},
+                {"description",
+                 "Puts the sound of the project's video on a new audio track, lined up with the picture "
+                 "(clip at the video's start_beat, skipping offset_seconds of the file)."},
+                {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
             },
             {
                 {"name", "settings_set"},
@@ -3078,6 +3119,72 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
         if (tool_name == "marker_delete") {
             const bool ok = bus_.delete_marker(args.value("marker_id", 0U));
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "video_set") {
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const auto& current = bus_.model().video;
+            if (!current.has_value() && !args.contains("path")) {
+                return refuse("the project has no video yet: give path");
+            }
+            if (!args.contains("path") && !args.contains("start_beat") && !args.contains("offset_seconds") &&
+                !args.contains("opacity")) {
+                return refuse("give what to change: path, start_beat, offset_seconds or opacity");
+            }
+            core::VideoModel v = current.value_or(core::VideoModel{});
+            for (const char* key : {"start_beat", "offset_seconds", "opacity"}) {
+                if (args.contains(key) && (!args[key].is_number() || args[key].get<double>() < 0.0 ||
+                                           !std::isfinite(args[key].get<double>()))) {
+                    return refuse(std::string(key) + " must be a number of 0 or more");
+                }
+            }
+            if (args.contains("opacity") && args["opacity"].get<double>() > 1.0) {
+                return refuse("opacity goes from 0 to 1");
+            }
+            if (args.contains("path")) {
+                if (!args["path"].is_string() || args["path"].get<std::string>().empty()) {
+                    return refuse("path must name a video file");
+                }
+                const std::string path = args["path"].get<std::string>();
+                if (!current.has_value() || current->path != path) {
+                    std::string why;
+                    if (core::VideoDecoder::open(core::resolve_video_path(bus_.model(), path), &why) == nullptr) {
+                        return refuse("cannot play that file: " + why);
+                    }
+                    v.offset_seconds = 0.0;
+                }
+                v.path = path;
+            }
+            v.start_beat = args.value("start_beat", v.start_beat);
+            v.offset_seconds = args.value("offset_seconds", v.offset_seconds);
+            v.opacity = static_cast<float>(args.value("opacity", static_cast<double>(v.opacity)));
+            if (current.has_value() && *current == v) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", false}}, false)).dump();
+            }
+            if (!bus_.set_video(v)) {
+                return refuse("the video could not be set");
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", true}}, false)).dump();
+        }
+
+        if (tool_name == "video_clear") {
+            if (!bus_.clear_video()) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", false}, {"error", "the project has no video"}}, true)).dump();
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}}, false)).dump();
+        }
+
+        if (tool_name == "video_import_sound") {
+            std::string why;
+            const auto made = core::import_video_sound(bus_, &why);
+            if (made.clip_id == 0U) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            }
+            return make_jsonrpc_result(id, make_tool_response(
+                {{"ok", true}, {"track_id", made.track_id}, {"clip_id", made.clip_id}}, false)).dump();
         }
 
         if (tool_name == "settings_set") {

@@ -12,6 +12,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   flanger, 8-bit bitcrusher, ring modulator, tremolo / auto-pan, wavefolder, frequency shifter,
   vowel filter, stutter, resonator) on one set of knobs, 18 factory presets, in the application and
   in the `baccan-fx.clap` bundle. Tests: `tests/audio/test_effector_dsp.cpp`.
+- **Video panel** for scoring to picture (View → Video, [docs/VIDEO.md](docs/VIDEO.md)): plays a
+  video file (MP4/H.264; MOV, MKV, WebM too) in sync with the Timeline playhead. Set where it starts
+  on the Timeline and how far into the file playback starts, dim it, and import its sound onto a new
+  audio track lined up with the picture. Saved in the project; MCP `video_set`, `video_clear`,
+  `video_import_sound`, CLI `video`. Building it needs `libswscale` (optional: without it the panel
+  says video is not supported).
 
 ### Changed
 

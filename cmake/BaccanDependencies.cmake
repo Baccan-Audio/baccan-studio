@@ -88,6 +88,15 @@ if(BACCAN_WITH_FFMPEG)
     # Third-party headers: never subject to our -Werror.
     set_target_properties(PkgConfig::FFMPEG PROPERTIES
         INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIRS}")
+    # 0.2: the Video panel scales decoded frames with libswscale. Optional: without it the panel
+    # says the build has no video support.
+    pkg_check_modules(SWSCALE IMPORTED_TARGET libswscale)
+    if(SWSCALE_FOUND)
+        set_target_properties(PkgConfig::SWSCALE PROPERTIES
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${SWSCALE_INCLUDE_DIRS}")
+    else()
+        message(STATUS "libswscale not found: building without video playback")
+    endif()
 endif()
 pkg_check_modules(JACK REQUIRED IMPORTED_TARGET jack)
 pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa) # M18 direct ALSA backend

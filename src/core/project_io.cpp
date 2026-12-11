@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -822,6 +823,13 @@ std::string project_to_json_string(const ProjectModel& project, const AudioPathM
              {"inserts", std::move(master_inserts)},
          }},
     };
+    // 0.2: like the M25 keys below, written only when there is a video.
+    if (project.video.has_value()) {
+        root["video"] = {{"path", project.video->path},
+                         {"start_beat", project.video->start_beat},
+                         {"offset_seconds", project.video->offset_seconds},
+                         {"opacity", project.video->opacity}};
+    }
     // M25: the keys exist only when there is something to say, so ordinary projects stay readable
     // (and byte-compatible) for older builds.
     if (!project.midi_mappings.empty()) {
@@ -932,6 +940,24 @@ std::optional<ProjectModel> parse_project(std::string_view json_text,
             proj.markers.push_back(std::move(m));
         }
         std::ranges::stable_sort(proj.markers, {}, &MarkerModel::beat);
+    }
+
+    if (root.contains("video") && root["video"].is_object()) {
+        const json& vj = root["video"];
+        const auto path_it = vj.find("path");
+        if (path_it != vj.end() && path_it->is_string() && !path_it->get<std::string>().empty()) {
+            VideoModel v;
+            v.path = path_it->get<std::string>();
+            const auto number = [&vj](const char* key, double fallback) {
+                const auto it = vj.find(key);
+                return it != vj.end() && it->is_number() && std::isfinite(it->get<double>()) ? it->get<double>()
+                                                                                           : fallback;
+            };
+            v.start_beat = std::max(0.0, number("start_beat", 0.0));
+            v.offset_seconds = std::max(0.0, number("offset_seconds", 0.0));
+            v.opacity = static_cast<float>(std::clamp(number("opacity", 1.0), 0.0, 1.0));
+            proj.video = std::move(v);
+        }
     }
 
     if (root.contains("midi_mappings") && root["midi_mappings"].is_array()) {
