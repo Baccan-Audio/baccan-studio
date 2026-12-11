@@ -1238,6 +1238,37 @@ bool CommandBus::delete_marker(std::uint32_t marker_id) {
     });
 }
 
+bool CommandBus::set_video(VideoModel video, bool coalesce) {
+    if (video.path.empty()) {
+        return false;
+    }
+    video.start_beat = std::isfinite(video.start_beat) ? std::max(0.0, video.start_beat) : 0.0;
+    video.offset_seconds = std::isfinite(video.offset_seconds) ? std::max(0.0, video.offset_seconds) : 0.0;
+    video.opacity = std::isfinite(video.opacity) ? std::clamp(video.opacity, 0.0F, 1.0F) : 1.0F;
+    const std::uint64_t key = coalesce ? make_coalesce_key(31, 1) : 0;
+    const bool replacing = model().video.has_value() && model().video->path != video.path;
+    return execute(
+        model().video.has_value() && !replacing ? "Edit Video" : "Load Video",
+        [&](ProjectModel& proj) {
+            if (proj.video == video) {
+                return false;
+            }
+            proj.video = video;
+            return true;
+        },
+        key);
+}
+
+bool CommandBus::clear_video() {
+    return execute("Remove Video", [](ProjectModel& proj) {
+        if (!proj.video.has_value()) {
+            return false;
+        }
+        proj.video.reset();
+        return true;
+    });
+}
+
 std::uint32_t CommandBus::create_midi_clip(std::uint32_t track_id, std::string name,
                                            double start_beat, double length_beats,
                                            std::vector<MidiNote> initial_notes,

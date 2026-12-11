@@ -852,3 +852,12 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 3. New items discovered during development: add them to the right milestone or to the Backlog.
 4. Bump the "Last updated" date and the status table at the top.
 5. When a milestone closes: a [CHANGELOG](CHANGELOG.md) entry under *Unreleased*.
+
+## Video panel — scoring to picture (0.2, unreleased)
+
+- [x] `ProjectModel::video` (path, Timeline start, offset into the file, opacity) through the CommandBus, saved in the project
+- [x] FFmpeg + libswscale decoder on a worker thread; forward decoding, keyframe seeks; ImGui managed texture (OpenGL and Vulkan)
+- [x] Video panel: open, place (drag / at playhead / use current frame), opacity, import the sound as an aligned audio clip; *Video* tag on the Timeline
+- [x] MCP `video_set` / `video_clear` / `video_import_sound`, CLI `video`, tests (`tests/core/test_video.cpp`, MCP audit, MCP song)
+- [ ] Checked by hand with real footage, OpenGL and Vulkan
+- [ ] Embed or collect the video when saving a container; drag and drop of video files onto the window
