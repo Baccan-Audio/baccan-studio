@@ -2482,6 +2482,21 @@ void TimelineView::handle_ruler(ImDrawList* dl, const RulerGeometry& g, bool hov
     // ---- Markers ----------------------------------------------------------------------------
     std::uint32_t hovered_marker = 0;
     const float label_pad = 4.0F * g.scale;
+    // 0.2: where the project's video starts (moved in the Video panel), drawn under the markers.
+    if (proj.video.has_value()) {
+        const float x = beat_to_x(proj.video->start_beat, g.lane_x0);
+        const char* tag = "Video";
+        const float tw = ImGui::CalcTextSize(tag).x;
+        if (x + tw + 2.0F * label_pad >= g.lane_x0 && x <= g.end_x) {
+            const ImU32 col = IM_COL32(70, 110, 190, 200);
+            dl->AddRectFilled(ImVec2(x, g.marker_y0 + 2.0F), ImVec2(x + tw + 2.0F * label_pad, g.loop_y0 - 2.0F),
+                              col, 3.0F);
+            dl->AddText(ImVec2(x + label_pad,
+                               g.marker_y0 + 2.0F + (g.loop_y0 - g.marker_y0 - 4.0F - ImGui::GetTextLineHeight()) * 0.5F),
+                        IM_COL32(255, 255, 255, 235), tag);
+            dl->AddLine(ImVec2(x, g.marker_y0), ImVec2(x, g.bottom + 10000.0F), IM_COL32(70, 110, 190, 90), 1.0F);
+        }
+    }
     for (const core::MarkerModel& m : proj.markers) {
         const float x = beat_to_x(m.beat, g.lane_x0);
         const float tw = ImGui::CalcTextSize(m.name.c_str()).x;

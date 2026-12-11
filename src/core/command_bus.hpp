@@ -276,6 +276,12 @@ public:
                        std::uint32_t color_rgba, bool coalesce = false);
     bool delete_marker(std::uint32_t marker_id);
 
+    /// 0.2: sets the project's video (path, Timeline start, offset into the file, opacity).
+    /// Refused when the path is empty or nothing changes. `coalesce` merges a drag into one step.
+    bool set_video(VideoModel video, bool coalesce = false);
+    /// Removes the project's video; false if there is none.
+    bool clear_video();
+
     std::uint32_t create_midi_clip(std::uint32_t track_id, std::string name, double start_beat,
                                    double length_beats, std::vector<MidiNote> initial_notes = {},
                                    std::vector<ControllerLane> initial_controllers = {});
