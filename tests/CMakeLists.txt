@@ -90,6 +90,7 @@ add_executable(baccan_tests
     ai/test_mcp_player.cpp
     ai/test_mcp_drums.cpp
     core/test_video_driver.cpp
+    core/test_video.cpp
     core/test_project_session.cpp
     core/test_audio_codecs.cpp
     core/test_project_container.cpp

@@ -1,5 +1,6 @@
 // 0.2: writes MP4 videos (H.264 picture, AAC sound) with FFmpeg, for File > Export Video (the
-// Baccan Visualizer). Without FFmpeg, or without an H.264 / MPEG-4 encoder, nothing is written.
+// Baccan Visualizer). Without FFmpeg and libswscale, or without an H.264 / MPEG-4 encoder,
+// nothing is written.
 #pragma once
 
 #include <cstddef>

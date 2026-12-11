@@ -80,15 +80,23 @@ find_package(OpenGL REQUIRED)
 find_package(ZLIB REQUIRED) # project container (ZIP) deflate / inflate / CRC
 find_package(PkgConfig REQUIRED)
 
-# M21: FFmpeg (decode almost any audio file, encode FLAC / Ogg / Opus / MP3 / AAC; 0.2: MP4 video
-# export with libswscale). On by default;
+# M21: FFmpeg (decode almost any audio file, encode FLAC / Ogg / Opus / MP3 / AAC). On by default;
 # -DBACCAN_WITH_FFMPEG=OFF builds with only the built-in WAV / MP3 / FLAC / Ogg decoders.
 option(BACCAN_WITH_FFMPEG "Link FFmpeg for wide audio input and extra export formats" ON)
 if(BACCAN_WITH_FFMPEG)
-    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample libswscale)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
     # Third-party headers: never subject to our -Werror.
     set_target_properties(PkgConfig::FFMPEG PROPERTIES
         INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIRS}")
+    # 0.2: the Video panel scales decoded frames and File > Export Video converts its frames with
+    # libswscale. Optional: without it both say the build has no video support.
+    pkg_check_modules(SWSCALE IMPORTED_TARGET libswscale)
+    if(SWSCALE_FOUND)
+        set_target_properties(PkgConfig::SWSCALE PROPERTIES
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${SWSCALE_INCLUDE_DIRS}")
+    else()
+        message(STATUS "libswscale not found: building without video playback")
+    endif()
 endif()
 pkg_check_modules(JACK REQUIRED IMPORTED_TARGET jack)
 pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa) # M18 direct ALSA backend

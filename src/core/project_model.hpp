@@ -545,6 +545,19 @@ struct MarkerModel {
     bool operator==(const MarkerModel&) const = default;
 };
 
+/// 0.2: a video file shown in the Video panel in sync with the Timeline, for scoring to picture.
+/// The frame on screen at Timeline beat `b` (b >= start_beat) is the one at
+/// `offset_seconds + seconds(start_beat .. b)` in the file, so the picture keeps real time across
+/// tempo changes. Before `start_beat`, or past the end of the file, the panel shows black.
+struct VideoModel {
+    std::string path;            ///< the video file (absolute, or relative to the project folder)
+    double start_beat = 0.0;     ///< where the video's first shown frame sits on the Timeline
+    double offset_seconds = 0.0; ///< how far into the file playback starts (trims the head)
+    float opacity = 1.0F;        ///< 0..1, dims the picture (0 hides it)
+
+    bool operator==(const VideoModel&) const = default;
+};
+
 /// M25 MIDI learn: a hardware controller (CC number, optional channel) bound to a parameter. The
 /// target uses the same identity as an automation lane (`kind`, `track_id`, `slot_index`,
 /// `param_id`); `track_id` 0 is the Master (fader, pan, inserts). Values are absolute (CC 0..127 ->
@@ -576,6 +589,7 @@ struct ProjectModel {
     MasterModel master;
     std::vector<MarkerModel> markers; ///< Sorted by beat (M14)
     std::vector<MidiMappingModel> midi_mappings; ///< M25 MIDI learn
+    std::optional<VideoModel> video; ///< 0.2: the picture to score to (none by default)
 
     /// Folder the project was loaded from: relative `audio_path`s resolve against it when a
     /// container is saved (M21). Not serialized and ignored by `operator==`.

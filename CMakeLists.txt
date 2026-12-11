@@ -55,6 +55,8 @@ add_library(baccan_core STATIC
     src/core/sample_processing.cpp
     src/core/paths.cpp
     src/core/video_driver.cpp
+    src/core/video_decoder.cpp
+    src/core/video_project.cpp
     src/core/window_state.cpp
     src/core/layout_store.cpp
     src/core/project_model.cpp
@@ -121,6 +123,10 @@ set_source_files_properties(src/core/sound_setup.cpp PROPERTIES COMPILE_DEFINITI
 if(BACCAN_WITH_FFMPEG)
     target_link_libraries(baccan_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(baccan_core PUBLIC BACCAN_HAVE_FFMPEG=1)
+    if(SWSCALE_FOUND)
+        target_link_libraries(baccan_core PRIVATE PkgConfig::SWSCALE)
+        target_compile_definitions(baccan_core PRIVATE BACCAN_HAVE_SWSCALE=1)
+    endif()
 endif()
 
 # --------------------------------------------------------------------------------------------
@@ -220,6 +226,8 @@ add_library(baccan_ui STATIC
     src/ui/panels/timeline_tempo.cpp
     src/ui/panels/mixer_view.cpp
     src/ui/panels/loudness_panel.cpp
+    src/ui/panels/video_view.cpp
+    src/ui/video_playback.cpp
     src/ui/panels/device_panel.cpp
     src/ui/panels/drum_pad_view.cpp
     src/ui/panels/piano_roll_view.cpp

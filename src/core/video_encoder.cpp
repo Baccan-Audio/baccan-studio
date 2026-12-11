@@ -5,7 +5,7 @@
 #include <system_error>
 #include <vector>
 
-#ifdef BACCAN_HAVE_FFMPEG
+#if defined(BACCAN_HAVE_FFMPEG) && defined(BACCAN_HAVE_SWSCALE)
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -20,13 +20,13 @@ extern "C" {
 
 namespace baccan::core {
 
-#ifndef BACCAN_HAVE_FFMPEG
+#if !defined(BACCAN_HAVE_FFMPEG) || !defined(BACCAN_HAVE_SWSCALE)
 
 bool video_export_available() noexcept { return false; }
 std::string video_encoder_name() { return {}; }
 bool write_mp4(const std::filesystem::path&, const VideoEncodeOptions&, std::size_t, const VideoFrameSource&,
                const float*, const float*, std::size_t, std::uint32_t, std::string& error) {
-    error = "this build has no FFmpeg, which video export needs";
+    error = "this build has no FFmpeg with libswscale, which video export needs";
     return false;
 }
 
