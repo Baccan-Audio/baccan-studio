@@ -343,6 +343,9 @@ std::vector<CommandInfo> make_catalog() {
     b.add("tune.harmony", "Harmony voices", "Pitch Editor: Harmony button", "", kNone, "pitch_editor",
           "Creates backing voices from the lead, following the key.", "harmony backing voices choir thirds",
           "harmony-voices", "tune_create_harmony");
+    b.add("tune.vocoder", "Send notes to vocoder", "Pitch Editor: Vocoder button", "", kNone, "pitch_editor",
+          "A Baccan Vocoder sings the corrected notes with this voice.",
+          "vocoder robot voice talkbox synth carrier notes midi", "sending-the-notes-to-a-vocoder", "tune_send_to_vocoder");
 
     b.category = "Audio Editor";
     b.add("audio.play", "Play / stop the clip", "Audio Editor", "Enter", kPanel, "audio_editor",

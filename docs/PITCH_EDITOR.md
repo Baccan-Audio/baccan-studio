@@ -201,6 +201,7 @@ curve is still loading.
 | `tune_open_editor` | `open T C [ID...]` | show the editor with notes selected |
 | `tune_suggest_harmony` | `harmony-suggest T C` | key, chords and voice presets for [harmony voices](#stage-5-harmony-tools) |
 | `tune_create_harmony` | `harmony T C --preset P \| --voice I[:DB[:PAN[:F]]] ... [--wait]` | create the harmony tracks |
+| `tune_send_to_vocoder` | `vocoder T C [--octave N] [--keep-voice]` | the corrected notes to a [Baccan Vocoder](#sending-notes-to-a-vocoder) |
 
 Every change is one `CommandBus` step. `T C` are the track and clip ids.
 
@@ -488,6 +489,31 @@ always contain the harmony.
   one processed voice rather than several singers. Octaves and large intervals sound synthetic (see
   the renderer's limits); a little formant shift helps.
 - Chords are read from MIDI only (not from audio), per bar or half bar.
+
+## Sending notes to a vocoder
+
+0.2. *Vocoder...* in the editor (MCP `tune_send_to_vocoder`, CLI `tune vocoder T C`) hands the
+corrected melody to a **Baccan Vocoder** (`baccan.vocoder`, baccan-fx), so the clip can be heard as a
+vocoder part without playing it on a keyboard. Code: `src/ai/tune_vocoder.*` (shared by the window
+and MCP) and `CommandBus::vocoder_notes_track`.
+
+- **Notes.** Each note of the edit that the clip plays becomes a MIDI note: the pitch heard
+  (`target_midi` plus the varispeed transposition, plus the chosen octave) rounded to the nearest
+  semitone, from the note's start to its end on the Timeline (beats through the clip's time map, so
+  tempo-following clips work), velocity from the note's level (64..127). Muted notes and notes outside
+  the clip's window are left out; a note is trimmed to end before the next note of the same pitch.
+- **Track.** An Instrument track with no instrument, named "*voice* (vocoder)", right after the voice
+  track, with the vocoder in insert slot 1 keyed (sidechain) from the voice track and a MIDI clip
+  "*clip* (notes)" covering the audio clip. The engine passes a track's notes to an effect whose
+  `accepts_notes()` is true, so the vocoder's synth plays the clip. *Mute this voice* mutes the voice
+  track: a muted track's pre-fader signal still feeds its sidechain keys.
+- **Again.** Sending from the same clip again looks for an Instrument track with a vocoder keyed from
+  the voice and a MIDI clip of that name, and replaces the clip's notes (and position) instead of
+  adding a track. One undo step either way.
+- **What it does not do.** The link is a snapshot: edits made afterwards reach the vocoder when the
+  notes are sent again. Pitch inside a note (vibrato, drift, glides) is not sent: the vocoder holds the
+  note, the classic hard-tuned vocoder sound. The voice the vocoder hears is the track's sound, so it
+  is the pitch-corrected voice once rendered (for the vocoder only its spectrum matters).
 
 ## Hard tune, styles and the drag preview
 

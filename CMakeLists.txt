@@ -198,6 +198,7 @@ add_library(baccan_audio STATIC
     src/ai/mcp_http.cpp
     src/ai/mcp_tune.cpp
     src/ai/tune_harmony.cpp
+    src/ai/tune_vocoder.cpp
     src/ai/ai_dsp_worker_pool.cpp
     src/extensions/extension_manager.cpp
 )

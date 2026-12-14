@@ -1,5 +1,7 @@
 #include "ui/panels/pitch_editor_view.hpp"
 
+#include "ai/tune_vocoder.hpp"
+
 #include "ui/theme.hpp"
 #include "ui/widgets.hpp"
 
@@ -2338,6 +2340,48 @@ void PitchEditorView::draw_controls(Context& ctx) {
         harmony_rect_ = ImVec4(a.x, a.y, b.x, b.y);
         ImGui::SetItemTooltip("Make extra voices (third, fifth, octave...) from this melody,\n"
                               "each on its own new track: \"Create harmony track\".");
+    }
+    {
+        // 0.2: the corrected notes drive a Baccan Vocoder that speaks with this voice. Only adds
+        // or updates a track, so a frozen source is fine.
+        flow(button_width("Vocoder..."), gap);
+        if (ImGui::Button("Vocoder...")) {
+            vocoder_message_.clear();
+            ImGui::OpenPopup("##pitch_vocoder");
+        }
+        ImGui::SetItemTooltip("Send the notes as you corrected them to a Baccan Vocoder:\n"
+                              "its synth sings this melody with this voice, no MIDI keyboard needed.");
+        if (ImGui::BeginPopup("##pitch_vocoder")) {
+            ImGui::TextUnformatted("Send notes to vocoder");
+            ImGui::TextDisabled("A track with a Baccan Vocoder plays these notes; this voice shapes them.\n"
+                                "Send again after more edits: the same track is updated.");
+            ImGui::Separator();
+            ImGui::Checkbox("Mute this voice (hear only the vocoder)", &vocoder_mute_voice_);
+            ImGui::SetNextItemWidth(160.0F * scale);
+            ImGui::SliderInt("Octave", &vocoder_octave_, -2, 2, "%+d");
+            ImGui::BeginDisabled(ctx.edit == nullptr);
+            if (ImGui::Button("Send notes to vocoder")) {
+                ai::VocoderRequest request;
+                request.mute_voice = vocoder_mute_voice_;
+                request.octave = vocoder_octave_;
+                const ai::VocoderResult sent = ai::send_to_vocoder(bus_, track_id_, clip_id_, ctx.seed, request);
+                if (sent.ok()) {
+                    const core::TrackModel* made = bus_.model().find_track(sent.track_id);
+                    vocoder_message_ = std::to_string(sent.notes) + " notes " + (sent.created ? "sent to the new track \"" : "updated on \"") +
+                                       (made != nullptr ? made->name : std::string("vocoder")) + "\".";
+                } else {
+                    vocoder_message_ = sent.error;
+                }
+            }
+            ImGui::EndDisabled();
+            if (ctx.edit == nullptr) {
+                ImGui::TextDisabled("Analyse the clip first.");
+            }
+            if (!vocoder_message_.empty()) {
+                ImGui::TextWrapped("%s", vocoder_message_.c_str());
+            }
+            ImGui::EndPopup();
+        }
     }
     {
         flow(button_width("Fit") + button_width("Follow") + button_width("Inspector") + 6.0F * scale, gap);

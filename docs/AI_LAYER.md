@@ -279,6 +279,7 @@ nothing changed. See [ACTIVITY.md](ACTIVITY.md).
 | `tune_open_editor` | tool | Show the editor window on a clip with notes selected (needs the app window) |
 | `tune_suggest_harmony` | tool | Read only: suggested key (project MIDI, else the clip's scale, else the melody) and the other candidates, the chords under the clip, voice presets and interval names |
 | `tune_create_harmony` | tool | Harmony voices from an analysed clip: one new audio track per voice, **one undo step**; `preset` or `voices`, `key` / `scale`, `follow_chords`, `timing_ms`, `pitch_cents`, `seed`, `group`. Returns the new track and clip ids with each voice's `render` state ([PITCH_EDITOR.md](PITCH_EDITOR.md#stage-5-harmony-tools)) |
+| `tune_send_to_vocoder` | tool | The clip's corrected notes (rounded to semitones) as a MIDI clip on an instrument track with a Baccan Vocoder keyed from the voice, **one undo step**; sending again updates that track. `mute_voice` (default true), `octave` -2..2. Returns the vocoder's track, clip and instance ids ([PITCH_EDITOR.md](PITCH_EDITOR.md#sending-notes-to-a-vocoder)) |
 
 Workflow: `tune_analyze` → poll the resource until `analysis.state` is `ready` → edit. Times are seconds of
 the source recording; `start_beat` / `end_beat` give the timeline position. Arguments:

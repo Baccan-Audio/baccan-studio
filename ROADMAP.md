@@ -862,6 +862,15 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 - [ ] Checked by hand with real footage, OpenGL and Vulkan
 - [ ] Embed or collect the video when saving a container; drag and drop of video files onto the window
 
+## Vocoder and live pitch correction (0.2, unreleased)
+
+- [x] **Baccan Vocoder** (`baccan.vocoder`, baccan-fx): 8..32 bands, formant shift, consonants, stereo, dry voice; voice from the sidechain or the track, carrier from its own synth played by the track's notes, the track or the sidechain; 10 presets; in the CLAP bundle with a note input
+- [x] Effects that receive their track's notes (`AudioDevice::accepts_notes`), on instrument tracks with or without an instrument
+- [x] Baccan Tune *Vocoder... → Send notes to vocoder*: the corrected notes as a MIDI clip on a vocoder track keyed from the voice, updated by sending again; MCP `tune_send_to_vocoder`, CLI `tune vocoder`; tests (`tests/audio/test_vocoder_dsp.cpp`, `tests/ai/test_mcp_tune.cpp`)
+- [ ] Listened to on real singing (synthetic voices only so far)
+- [x] **Baccan Live Tune** (`baccan.livetune`, baccan-fx): real-time pitch correction (key, 9 scales, speed, humanize, amount, transpose, 4 ranges, mix); YIN + TD-PSOLA, latency reported; 6 presets; in the CLAP bundle; tests (`tests/audio/test_livetune_dsp.cpp`)
+- [ ] Live Tune listened to on real singing, and an editor view with the detected and target notes
+
 ## Teleprompter — lyrics on the Timeline (0.2, unreleased)
 
 - [x] `ProjectModel::lyrics` (lines with start, length, text) through the CommandBus, saved in the project

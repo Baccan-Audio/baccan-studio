@@ -1520,6 +1520,88 @@ CommandBus::HarmonyTracksResult CommandBus::create_harmony_tracks(std::uint32_t 
     return result;
 }
 
+CommandBus::VocoderTrackResult CommandBus::vocoder_notes_track(std::uint32_t track_id, std::uint32_t clip_id,
+                                                               std::vector<MidiNote> notes,
+                                                               const std::string& track_name,
+                                                               const std::string& clip_name, bool mute_voice) {
+    VocoderTrackResult result;
+    const bool ok = execute("Send Notes to Vocoder", [&](ProjectModel& proj) {
+        result = {};
+        const TrackModel* source = proj.find_track(track_id);
+        const ClipModel* voice_clip = proj.find_clip(track_id, clip_id);
+        if (source == nullptr || voice_clip == nullptr || voice_clip->kind != ClipKind::Audio ||
+            !source->is_source()) {
+            return false;
+        }
+        const double start_beat = voice_clip->start_beat;
+        const double length_beats = voice_clip->length_beats;
+        const std::uint32_t color = source->color_rgba;
+        for (MidiNote& n : notes) {
+            n.note_id = proj.next_note_id++; // note ids are unique in the project
+        }
+
+        // An earlier vocoder track of this clip: same key track, same clip name.
+        const auto keyed_vocoder = [track_id](const TrackModel& t) -> const DeviceInstanceModel* {
+            for (const auto& ins : t.inserts) {
+                if (ins.has_value() && ins->plugin_id == "baccan.vocoder" && ins->sidechain_track_id == track_id) {
+                    return &*ins;
+                }
+            }
+            return nullptr;
+        };
+        for (TrackModel& t : proj.tracks) {
+            const DeviceInstanceModel* vocoder = keyed_vocoder(t);
+            if (t.kind != TrackCategory::Instrument || vocoder == nullptr) {
+                continue;
+            }
+            for (ClipModel& c : t.clips) {
+                if (c.kind == ClipKind::Midi && c.name == clip_name) {
+                    c.start_beat = start_beat;
+                    c.length_beats = length_beats;
+                    c.notes = std::move(notes);
+                    result = {t.track_id, c.clip_id, vocoder->instance_id, false};
+                    break;
+                }
+            }
+            if (result.track_id != 0) {
+                break;
+            }
+        }
+
+        if (result.track_id == 0) {
+            const std::uint32_t tid = append_track(proj, TrackCategory::Instrument, track_name, color, "");
+            TrackModel* trk = proj.find_track(tid);
+            DeviceInstanceModel vocoder{proj.next_instance_id++, "baccan.vocoder", {}, ""};
+            vocoder.sidechain_track_id = track_id;
+            trk->inserts[0] = vocoder;
+            ClipModel clip;
+            clip.clip_id = proj.next_clip_id++;
+            clip.kind = ClipKind::Midi;
+            clip.name = clip_name;
+            clip.start_beat = start_beat;
+            clip.length_beats = length_beats;
+            clip.notes = std::move(notes);
+            result = {tid, clip.clip_id, vocoder.instance_id, true};
+            trk->clips.push_back(std::move(clip));
+            // Right after the voice track.
+            const auto it = std::ranges::find_if(proj.tracks, [tid](const TrackModel& t) { return t.track_id == tid; });
+            TrackModel moved = std::move(*it);
+            proj.tracks.erase(it);
+            const auto anchor =
+                std::ranges::find_if(proj.tracks, [track_id](const TrackModel& t) { return t.track_id == track_id; });
+            proj.tracks.insert(anchor + 1, std::move(moved));
+        }
+        if (mute_voice) {
+            proj.find_track(track_id)->strip.mute = true;
+        }
+        return true;
+    });
+    if (!ok) {
+        result = {};
+    }
+    return result;
+}
+
 bool CommandBus::move_resize_clip(std::uint32_t track_id, std::uint32_t clip_id,
                                   double new_start_beat, double new_length_beats, bool coalesce) {
     const double s = std::max(0.0, new_start_beat);

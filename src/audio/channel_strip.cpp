@@ -151,15 +151,16 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
         return;
     }
 
-    if (AudioDevice* synth = instrument(); kind_ == TrackKind::Instrument && synth != nullptr) {
-        // An event can only land inside the block: one stamped at its end (the release at a loop
-        // wrap that falls on a block boundary) or past it would be skipped by instruments that only
-        // look at offsets below the block length, and its note would never stop.
-        if (count > 0) {
-            for (std::uint32_t i = 0; i < block_note_count_; ++i) {
-                block_notes_[i].sample_offset = std::min(block_notes_[i].sample_offset, count - 1U);
-            }
+    // An event can only land inside the block: one stamped at its end (the release at a loop
+    // wrap that falls on a block boundary) or past it would be skipped by devices that only look
+    // at offsets below the block length, and its note would never stop.
+    if (count > 0) {
+        for (std::uint32_t i = 0; i < block_note_count_; ++i) {
+            block_notes_[i].sample_offset = std::min(block_notes_[i].sample_offset, count - 1U);
         }
+    }
+
+    if (AudioDevice* synth = instrument(); kind_ == TrackKind::Instrument && synth != nullptr) {
         ProcessContext ctx;
         ctx.out_l = pre_fader_l_.data();
         ctx.out_r = pre_fader_r_.data();
@@ -194,6 +195,10 @@ void ChannelStrip::process_pre_fader(std::uint32_t nframes, double sample_rate,
             ctx.nframes = count;
             ctx.sample_rate = sample_rate;
             ctx.bpm = bpm;
+            if (ins->accepts_notes()) { // the vocoder's synth carrier plays the track's notes
+                ctx.note_events = block_notes_.data();
+                ctx.note_event_count = block_note_count_;
+            }
             if (ins->supports_sidechain()) {
                 if (const ChannelStrip* key = sidechain_[slot].load(std::memory_order_acquire)) {
                     ctx.sidechain_l = key->pre_fader_l();
