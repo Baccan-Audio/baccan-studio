@@ -327,9 +327,10 @@ TEST_CASE("baccan-fx.clap hosts Baccan Voice with its latency, and the equalizer
     const auto has = [&](const char* id) {
         return std::ranges::any_of(found, [id](const plugins::PluginDescriptor& d) { return d.id == id; });
     };
-    CHECK(found.size() == 9U); // reverb, delay, chorus, equalizer, compressor, voice, limiter, effector, vocoder
+    CHECK(found.size() == 10U); // reverb, delay, chorus, equalizer, compressor, voice, limiter, effector, vocoder, live tune
     CHECK(has("baccan.effector.clap"));
     CHECK(has("baccan.vocoder.clap"));
+    CHECK(has("baccan.livetune.clap"));
     REQUIRE(has("baccan.voice.clap"));
     REQUIRE(has("baccan.eq3.clap"));
     (void)scanner.scan_directories({std::filesystem::path(BACCAN_TEST_FX_CLAP).parent_path()},

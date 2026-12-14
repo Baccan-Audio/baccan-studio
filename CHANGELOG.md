@@ -18,6 +18,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   MIDI clip on a new track with a Baccan Vocoder keyed from the voice, so the vocoder sings the
   corrected melody with that voice, no keyboard needed; sending again updates the same track. One
   undo step. MCP `tune_send_to_vocoder`, CLI `tune vocoder`.
+- **Baccan Live Tune** (`baccan.livetune`): real-time pitch correction for live singing. Key and scale
+  (nine scales), retune speed down to instant (the robot effect), humanize for held notes, amount,
+  transpose, four voice ranges, mix. Pitch-synchronous resynthesis keeps the formants; latency
+  (about 20 ms on the *Mid* range) is reported for delay compensation. Six presets; also in the
+  `baccan-fx.clap` bundle. Tests: `tests/audio/test_livetune_dsp.cpp`.
 - **Help → Search commands** (`Ctrl+Shift+P`, or type in the Help menu): find any command by name, by
   what it does or by shortcut, see where it lives and its shortcut, and run it; commands that live
   in a panel bring that panel forward and say where to click. Every panel and extension action can

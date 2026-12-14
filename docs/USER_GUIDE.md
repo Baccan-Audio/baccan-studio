@@ -474,6 +474,24 @@ without changing the notes), *Attack* / *Release* (how fast the bands follow the
 for a whisper), *Detune* and *Octave*, *Stereo* (alternate bands left and right), *Dry Voice* and
 *Output*. Ten factory presets, from *Classic Robot* to *Choir Pad* and *Whisper (Noise Carrier)*.
 
+### Live pitch correction (Baccan Live Tune)
+
+**Baccan Live Tune** corrects the pitch of a voice while it plays, for singing live into a microphone
+or on a vocal track you don't want to edit note by note. Put it in an effect slot of the voice track.
+
+- **Key** and **Scale**: the notes the voice is pulled to (*Chromatic* uses all twelve).
+- **Speed**: how fast it gets there. Around 50 ms sounds natural; **0** jumps at once, the hard
+  "robot" effect.
+- **Humanize**: the longer a note is held, the more gently it is corrected, so vibrato and slides
+  stay. **Amount** pulls only part of the way; **Transpose** moves everything by semitones.
+- **Range**: pick the one that fits the singer (*Bass*, *Low*, *Mid*, *High*). A lower range delays
+  the sound a little more (about 20 ms on *Mid*); Baccan Studio compensates for it on playback.
+- **Mix** blends the corrected voice with the original (*Doubled (Half Wet)*), **Output** sets the level.
+
+Presets: *Natural*, *Tight Pop*, *Hard Tune (Robot)*, *Gentle Guide*, *Live Safety Net* and
+*Doubled (Half Wet)*. To fix single notes of a recording by hand, use
+[Baccan Tune](#39-editing-pitch-baccan-tune) instead; both can be used on the same track.
+
 ### 3.6 Tempo and time signature
 
 The strip at the top of the Timeline ruler is the tempo map. Double-click it to add a tempo change,

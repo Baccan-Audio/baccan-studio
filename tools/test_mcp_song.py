@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import baccan_ctl as ctl  # noqa: E402
 
 PLUGINS = ["baccan.synth", "baccan.drums", "baccan.sampler", "baccan.player", "baccan.delay", "baccan.reverb",
-           "baccan.chorus", "baccan.vocoder", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
+           "baccan.chorus", "baccan.vocoder", "baccan.livetune", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
            "baccan.scope", "baccan.vectorscope", "baccan.meter"]
 RATE = 48000
 
@@ -152,6 +152,7 @@ def compose(studio: Studio, folder: Path) -> Path:
     effect(tracks["Lead"], "baccan.chorus", 1)
     effect(tracks["Lead"], "baccan.compressor", 2)
     effect(tracks["Chops"], "baccan.voice", 0)
+    effect(tracks["Chops"], "baccan.livetune", 1)
     effect(tracks["Drums"], "baccan.limiter", 0)
     effect(tracks["Room"], "baccan.reverb", 0)
     effect(tracks["Echo"], "baccan.delay", 0)

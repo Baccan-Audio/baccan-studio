@@ -556,6 +556,7 @@ void PluginScanner::populate_builtins_locked() {
     add_builtin("baccan.reverb", "Baccan Reverb Pro", false, true);
     add_builtin("baccan.chorus", "Baccan Stereo Chorus", false, true);
     add_builtin("baccan.vocoder", "Baccan Vocoder", false, true);
+    add_builtin("baccan.livetune", "Baccan Live Tune", false, true);
     add_builtin("baccan.eq3", "Baccan Equalizer", false, true);
     add_builtin("baccan.voice", "Baccan Voice", false, true);
     add_builtin("baccan.compressor", "Baccan Bus Compressor", false, true);

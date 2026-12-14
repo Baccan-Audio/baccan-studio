@@ -868,4 +868,5 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 - [x] Effects that receive their track's notes (`AudioDevice::accepts_notes`), on instrument tracks with or without an instrument
 - [x] Baccan Tune *Vocoder... → Send notes to vocoder*: the corrected notes as a MIDI clip on a vocoder track keyed from the voice, updated by sending again; MCP `tune_send_to_vocoder`, CLI `tune vocoder`; tests (`tests/audio/test_vocoder_dsp.cpp`, `tests/ai/test_mcp_tune.cpp`)
 - [ ] Listened to on real singing (synthetic voices only so far)
-- [ ] A real-time pitch-correction effect (scale, retune speed, humanize), for live singing and as a vocoder alternative
+- [x] **Baccan Live Tune** (`baccan.livetune`, baccan-fx): real-time pitch correction (key, 9 scales, speed, humanize, amount, transpose, 4 ranges, mix); YIN + TD-PSOLA, latency reported; 6 presets; in the CLAP bundle; tests (`tests/audio/test_livetune_dsp.cpp`)
+- [ ] Live Tune listened to on real singing, and an editor view with the detected and target notes

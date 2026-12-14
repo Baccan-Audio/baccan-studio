@@ -122,6 +122,7 @@ add_executable(baccan_tests
     audio/test_equalizer.cpp
     audio/test_voice_dsp.cpp
     audio/test_vocoder_dsp.cpp
+    audio/test_livetune_dsp.cpp
     audio/test_audio_graph.cpp
     audio/test_audio_engine_rt.cpp
     audio/test_first_playable.cpp
