@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import baccan_ctl as ctl  # noqa: E402
 
 PLUGINS = ["baccan.synth", "baccan.drums", "baccan.sampler", "baccan.player", "baccan.delay", "baccan.reverb",
-           "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
+           "baccan.chorus", "baccan.vocoder", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
            "baccan.scope", "baccan.vectorscope", "baccan.meter"]
 RATE = 48000
 
@@ -158,6 +158,8 @@ def compose(studio: Studio, folder: Path) -> Path:
     for slot, analyzer in enumerate(["baccan.spectrum", "baccan.scope", "baccan.vectorscope", "baccan.meter"]):
         effect(0, analyzer, slot)
     do("plugin_set_sidechain", track_id=tracks["Lead"], slot_index=2, key_track_id=tracks["Drums"])
+    effect(tracks["Lead"], "baccan.vocoder", 3)  # its synth plays the Lead's notes, the Chops speak
+    do("plugin_set_sidechain", track_id=tracks["Lead"], slot_index=3, key_track_id=tracks["Chops"])
 
     catalog = {p["plugin_id"]: p for p in studio.read("baccan://plugins/catalog")["plugins"]}
     assert set(PLUGINS) <= set(instances), f"not loaded: {set(PLUGINS) - set(instances)}"
@@ -222,6 +224,8 @@ def compose(studio: Studio, folder: Path) -> Path:
             break
         time.sleep(0.05)
     do("tune_correct", track_id=tracks["Take"], clip_id=take, amount=1.0, key="C", scale="major")
+    sent = do("tune_send_to_vocoder", track_id=tracks["Take"], clip_id=take, mute_voice=False)["vocoder"]
+    assert sent["created"] and sent["notes"] >= 1, sent
 
     # ---- the mix ------------------------------------------------------------------------------
     for name, gain, pan in [("Lead", -6, 0.2), ("Drums", -3, 0), ("Chops", -9, -0.3), ("Keys", -8, 0)]:

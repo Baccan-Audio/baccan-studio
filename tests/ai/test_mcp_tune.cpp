@@ -439,3 +439,116 @@ TEST_CASE("MCP Baccan Tune harmony: suggest, create tracks, undo", "[mcp][tune][
     CHECK(bus.model().find_track(grouped["group_track_id"].get<std::uint32_t>()) == nullptr);
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("MCP Baccan Tune sends the corrected notes to a vocoder", "[mcp][tune][vocoder]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("baccan_tune_mcp_vocoder_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    baccan::audio::TuneService::Options options;
+    options.cache_dir = dir;
+    baccan::audio::TuneService service(options);
+    baccan::audio::set_offline_tune_options(options);
+
+    baccan::audio::AudioEngine engine;
+    core::CommandBus bus(core::make_empty_project());
+    bus.set_change_listener([&engine](const core::ProjectModel& p) { engine.sync_from_project(p); });
+    engine.sync_from_project(bus.model());
+    baccan::ai::McpServer mcp(bus, engine);
+    mcp.set_tune_service(&service);
+
+    const auto track = bus.create_track(core::TrackCategory::Audio, "Voice");
+    const auto after = bus.create_track(core::TrackCategory::Audio, "Other");
+    const auto clip = bus.create_audio_clip(track, "take", 0.0, 8.0, "", melody()); // A3+30c C#4 E4
+    const json ref{{"track_id", track}, {"clip_id", clip}};
+    const auto with = [&](json extra) {
+        extra.update(ref);
+        return extra;
+    };
+    const auto refused = [&](const json& args) {
+        const std::size_t undo = bus.undo_count();
+        const json got = call(mcp, "tune_send_to_vocoder", args);
+        INFO(got.dump());
+        CHECK_FALSE(got["ok"].get<bool>());
+        CHECK(bus.undo_count() == undo);
+        return got["ok"].get<bool>() ? std::string() : got["error"]["code"].get<std::string>();
+    };
+    const auto pitches = [&](std::uint32_t t, std::uint32_t c) {
+        std::vector<int> out;
+        for (const core::MidiNote& n : bus.model().find_clip(t, c)->notes) {
+            out.push_back(n.pitch);
+        }
+        return out;
+    };
+
+    const json listed = rpc(mcp, "tools/list", json::object());
+    CHECK(listed.dump().find("\"tune_send_to_vocoder\"") != std::string::npos);
+    CHECK(refused(ref) == "not_analysed");
+    REQUIRE(call(mcp, "tune_analyze", ref)["ok"].get<bool>());
+    REQUIRE(service.wait_idle(30s));
+    CHECK(refused(with({{"octave", 3}})) == "bad_request");
+    CHECK(refused(with({{"octave", 0.5}})) == "bad_request");
+    CHECK(refused(with({{"mute_voice", "yes"}})) == "bad_request");
+    CHECK(refused({{"track_id", track}, {"clip_id", 999}}) == "not_an_audio_clip");
+
+    // The first note corrected from A3 + 30 cents to B3.
+    REQUIRE(call(mcp, "tune_set_note", with({{"note_id", 1}, {"pitch", "B3"}}))["ok"].get<bool>());
+    const std::size_t undo = bus.undo_count();
+    const std::size_t tracks = bus.model().tracks.size();
+    const json sent = call(mcp, "tune_send_to_vocoder", ref);
+    INFO(sent.dump());
+    REQUIRE(sent["ok"].get<bool>());
+    CHECK(bus.undo_count() == undo + 1);
+    const json& v = sent["vocoder"];
+    CHECK(v["created"] == true);
+    CHECK(v["notes"] == 3);
+    CHECK(v["voice_muted"] == true);
+    CHECK(v["track_name"] == "Voice (vocoder)");
+    const auto vt = v["track_id"].get<std::uint32_t>();
+    const auto vc = v["clip_id"].get<std::uint32_t>();
+    const core::TrackModel* vocoder_track = bus.model().find_track(vt);
+    REQUIRE(vocoder_track != nullptr);
+    CHECK(vocoder_track->kind == core::TrackCategory::Instrument);
+    CHECK_FALSE(vocoder_track->instrument.has_value());
+    REQUIRE(vocoder_track->inserts[0].has_value());
+    CHECK(vocoder_track->inserts[0]->plugin_id == "baccan.vocoder");
+    CHECK(vocoder_track->inserts[0]->sidechain_track_id == track);
+    CHECK(vocoder_track->inserts[0]->instance_id == v["instance_id"].get<std::uint32_t>());
+    CHECK(bus.model().find_track(track)->strip.mute);
+    CHECK(bus.model().tracks.size() == tracks + 1);
+    // Placed right after the voice, before the next track.
+    const auto& all = bus.model().tracks;
+    const auto at = [&](std::uint32_t id) {
+        return std::ranges::find_if(all, [id](const core::TrackModel& t) { return t.track_id == id; }) - all.begin();
+    };
+    CHECK(at(vt) == at(track) + 1);
+    CHECK(at(after) == at(vt) + 1);
+    // The notes as corrected, where they are sung (120 BPM: 2 beats a second).
+    CHECK(pitches(vt, vc) == std::vector<int>{59, 61, 64});
+    const core::ClipModel* notes_clip = bus.model().find_clip(vt, vc);
+    CHECK(notes_clip->name == "take (notes)");
+    CHECK(notes_clip->start_beat == Approx(0.0));
+    CHECK(notes_clip->length_beats == Approx(8.0));
+    CHECK(notes_clip->notes[0].start_beat == Approx(0.4).margin(0.1));
+    CHECK(notes_clip->notes[1].start_beat == Approx(2.8).margin(0.1));
+    CHECK(notes_clip->notes[2].start_beat == Approx(5.2).margin(0.1));
+    CHECK(notes_clip->notes[2].length_beats == Approx(2.2).margin(0.15));
+
+    // Corrected again and sent again: the same track, the new notes.
+    REQUIRE(call(mcp, "tune_set_note", with({{"note_id", 2}, {"pitch", "D4"}}))["ok"].get<bool>());
+    const json again = call(mcp, "tune_send_to_vocoder", with({{"octave", -1}, {"mute_voice", false}}));
+    INFO(again.dump());
+    REQUIRE(again["ok"].get<bool>());
+    CHECK(again["vocoder"]["created"] == false);
+    CHECK(again["vocoder"]["track_id"] == vt);
+    CHECK(bus.model().tracks.size() == tracks + 1);
+    CHECK(pitches(vt, vc) == std::vector<int>{47, 50, 52});
+    REQUIRE(call(mcp, "command_undo", json::object())["ok"].get<bool>());
+    CHECK(pitches(vt, vc) == std::vector<int>{59, 61, 64});
+
+    // Undo takes the whole send back.
+    REQUIRE(call(mcp, "command_undo", json::object())["ok"].get<bool>()); // the D4 edit
+    REQUIRE(call(mcp, "command_undo", json::object())["ok"].get<bool>()); // the first send
+    CHECK(bus.model().find_track(vt) == nullptr);
+    CHECK_FALSE(bus.model().find_track(track)->strip.mute);
+    std::filesystem::remove_all(dir);
+}

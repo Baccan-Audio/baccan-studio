@@ -14,6 +14,7 @@
 #include "baccan_fx/analyzers.hpp"
 #include "baccan_fx/fx_suite_dsp.hpp"
 #include "baccan_fx/limiter.hpp"
+#include "baccan_fx/vocoder.hpp"
 #include "baccan_fx/voice.hpp"
 
 #include <algorithm>
@@ -282,6 +283,9 @@ std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id, b
     }
     if (device_id == "baccan.chorus") {
         return std::make_unique<fx::BaccanChorus>(is_on_aux);
+    }
+    if (device_id == "baccan.vocoder") {
+        return std::make_unique<fx::BaccanVocoder>();
     }
     if (device_id == "baccan.eq3") {
         return std::make_unique<fx::BaccanEq3>();

@@ -168,6 +168,10 @@ private:
     std::string render_notice_;
     HarmonyDialog harmony_;
     ImVec4 harmony_rect_{0.0F, 0.0F, 0.0F, 0.0F};
+    // "Vocoder..." (0.2): send the corrected notes to a Baccan Vocoder keyed from this voice.
+    bool vocoder_mute_voice_ = true;
+    int vocoder_octave_ = 0;
+    std::string vocoder_message_;
 
     // ---- Target clip ----------------------------------------------------------------------------------
     bool has_target_ = false;

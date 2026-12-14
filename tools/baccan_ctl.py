@@ -47,6 +47,8 @@ Examples:
   # Baccan Tune: harmony tracks from audio clip 1 on track 3, waiting until they are rendered:
   python3 tools/baccan_ctl.py tune analyze 3 1 --wait
   python3 tools/baccan_ctl.py tune harmony 3 1 --preset third_and_fifth --wait
+  # Baccan Tune: the corrected notes of that clip sung by a Baccan Vocoder with the same voice:
+  python3 tools/baccan_ctl.py tune vocoder 3 1
 """
 
 from __future__ import annotations
@@ -472,6 +474,9 @@ def add_tune_parser(sub: Any) -> None:
     p.add_argument("--group", action="store_true", help="Route the voices into a new group track")
     p.add_argument("--wait", action="store_true", help="Wait until every voice is rendered")
     p.add_argument("--timeout", type=float, default=600.0)
+    p = command("vocoder", "Send the corrected notes to a Baccan Vocoder keyed from this voice (one undo step)")
+    p.add_argument("--octave", type=int, choices=[-2, -1, 0, 1, 2], help="Move the notes by octaves")
+    p.add_argument("--keep-voice", action="store_true", help="Do not mute the voice track")
 
 
 def _render_text(render: dict[str, Any]) -> str:
@@ -617,11 +622,31 @@ def run_tune_harmony(client: "McpClient", args: argparse.Namespace) -> int:
     return 0
 
 
+def run_tune_vocoder(client: "McpClient", args: argparse.Namespace) -> int:
+    call: dict[str, Any] = {"track_id": args.track_id, "clip_id": args.clip_id, "mute_voice": not args.keep_voice}
+    if args.octave is not None:
+        call["octave"] = args.octave
+    res = client.call_tool("tune_send_to_vocoder", call)
+    if not res.get("ok"):
+        return _refused(res)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        v = res["vocoder"]
+        what = "Created" if v["created"] else "Updated"
+        print(f"{what} vocoder track {v['track_id']} \"{v['track_name']}\": {v['notes']} note(s) in clip "
+              f"{v['clip_id']}, Baccan Vocoder instance {v['instance_id']}"
+              f"{', voice muted' if v['voice_muted'] else ''}")
+    return 0
+
+
 def run_tune(client: "McpClient", args: argparse.Namespace) -> int:
     import time
 
     if args.tune_cmd.startswith("harmony"):
         return run_tune_harmony(client, args)
+    if args.tune_cmd == "vocoder":
+        return run_tune_vocoder(client, args)
 
     cmd = args.tune_cmd
     call: dict[str, Any] = {"track_id": args.track_id, "clip_id": args.clip_id}

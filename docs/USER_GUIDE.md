@@ -450,6 +450,30 @@ button for its name. Every change is one undo step.
 
 Details, presets and measured results: [VOICE_AND_EQ.md](VOICE_AND_EQ.md).
 
+### Vocoder (Baccan Vocoder)
+
+The **Baccan Vocoder** makes a voice sing the notes of a synth: the words and the vowels come from
+the voice, the notes and the tone from the *carrier*. It is an effect; where you put it decides what
+it listens to.
+
+- **Play it from MIDI (the usual way).** Make an instrument track (no instrument is needed), load
+  *Baccan Vocoder* in one of its effect slots and, under *Sidechain* in the Inspector, choose the
+  **voice track** as the key. Play notes on that track (a MIDI clip or a live keyboard) while the
+  voice plays: the vocoder's own synth sings them with the voice. Mute the voice track to hear only
+  the vocoder; it still hears the voice.
+- **Your own synth as the carrier.** On a track with an instrument (Baccan Synth, a plugin...), set
+  *Carrier* to **Track**: the instrument's sound is what the voice shapes.
+- **Vocoder on the voice track.** Put it on the voice track, set *Voice* to **Track** and *Carrier* to
+  **Sidechain**, and key it from the synth track.
+- **From the Pitch Editor**, without a keyboard: see [Sending the notes to a vocoder](#sending-the-notes-to-a-vocoder).
+
+The controls: *Bands* (8 to 32: fewer sound retro, more sound clearer), *Low* / *High* (the range of
+the bands), *Width*, *Formant* (moves the voice's resonances down for a giant, up for a small voice,
+without changing the notes), *Attack* / *Release* (how fast the bands follow the voice), *Consonants*
+(the voice's own "s" and "t" mixed back in), the synth's *Wave* (saw to pulse), *Noise* (all the way
+for a whisper), *Detune* and *Octave*, *Stereo* (alternate bands left and right), *Dry Voice* and
+*Output*. Ten factory presets, from *Classic Robot* to *Choir Pad* and *Whisper (Noise Carrier)*.
+
 ### 3.6 Tempo and time signature
 
 The strip at the top of the Timeline ruler is the tempo map. Double-click it to add a tempo change,
@@ -631,6 +655,22 @@ Turn one sung or played melody into several voices: press **Harmony...** in the 
 - From the terminal: `baccan_ctl.py tune harmony-suggest T C`, then for example
   `baccan_ctl.py tune harmony T C --preset third_and_fifth --wait` or
   `--voice third_up:-6:-0.3 --voice octave_down:-9 --key D --scale natural_minor`.
+
+#### Sending the notes to a vocoder
+
+Press **Vocoder...** in the Pitch Editor, then **Send notes to vocoder**: the notes as you corrected
+them become a MIDI clip on a new track under yours, with a [Baccan Vocoder](#vocoder-baccan-vocoder)
+whose synth plays them and whose sidechain is your voice. The vocoder sings exactly your corrected
+melody with your voice: a robot or choir version of the take, no MIDI keyboard needed.
+
+- *Mute this voice* (on by default) mutes your track, so only the vocoder is heard; the vocoder
+  still hears it. *Octave* moves the notes up or down.
+- Each note is sent at its corrected pitch, rounded to the nearest semitone, with its timing.
+- After more corrections press **Send notes to vocoder** again: the same track gets the new notes.
+  One **Undo** takes a send back.
+- The notes are a normal MIDI clip: edit them in the Piano Roll, or play the vocoder track from a
+  keyboard instead.
+- From the terminal: `baccan_ctl.py tune vocoder T C` (`--octave -1`, `--keep-voice`).
 
 ### 3.10 Editing audio (Audio Editor)
 

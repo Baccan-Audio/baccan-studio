@@ -166,6 +166,7 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 | [Move notes in time](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Alt+Left` / `Alt+Right` *(in the panel)* | Pitch Editor | Moves the selected notes by 10 ms. | `tune_set_note` |
 | [Select the previous / next note](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Left` / `Right` *(in the panel)* | Pitch Editor | Walks the selection along the melody. |  |
 | [Harmony voices](USER_GUIDE.md#harmony-voices) |  | Pitch Editor: Harmony button | Creates backing voices from the lead, following the key. | `tune_create_harmony` |
+| [Send notes to vocoder](USER_GUIDE.md#sending-the-notes-to-a-vocoder) |  | Pitch Editor: Vocoder button | A Baccan Vocoder sings the corrected notes with this voice. | `tune_send_to_vocoder` |
 
 ## Audio Editor
 

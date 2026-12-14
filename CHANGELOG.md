@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- **Baccan Vocoder** (`baccan.vocoder`): a classic channel vocoder (8 to 32 bands, formant shift,
+  consonants, stereo spread, dry voice). The voice comes from the sidechain or the track; the
+  carrier from its own 8-voice synth played by the track's notes (MIDI clips, a live keyboard), from
+  the track (e.g. its instrument) or from the sidechain. Ten factory presets; also in the
+  `baccan-fx.clap` bundle (with a note input). Effects can now receive their track's notes
+  (`AudioDevice::accepts_notes`). Tests: `tests/audio/test_vocoder_dsp.cpp`.
+- **Baccan Tune → Vocoder...**: *Send notes to vocoder* turns the corrected notes of a clip into a
+  MIDI clip on a new track with a Baccan Vocoder keyed from the voice, so the vocoder sings the
+  corrected melody with that voice, no keyboard needed; sending again updates the same track. One
+  undo step. MCP `tune_send_to_vocoder`, CLI `tune vocoder`.
 - **Help → Search commands** (`Ctrl+Shift+P`, or type in the Help menu): find any command by name, by
   what it does or by shortcut, see where it lives and its shortcut, and run it; commands that live
   in a panel bring that panel forward and say where to click. Every panel and extension action can

@@ -196,7 +196,7 @@ TEST_CASE("Baccan Multi-Wave Synth 27 parameters, 7-voice stereo Unison, Osc2/Su
 
 TEST_CASE("Baccan FX Suite (Chorus, 3-Band EQ & Drive, Bus Compressor, Reverb Pro, Delay Pro) presets and 0 RT allocations",
           "[audio][devices][fx][m5_5]") {
-    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter"}) {
+    for (const char* fx_id : {"baccan.reverb", "baccan.delay", "baccan.chorus", "baccan.vocoder", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter"}) {
         auto fx = create_builtin_device(fx_id, false);
         REQUIRE(fx != nullptr);
         CHECK(fx->kind() == DeviceKind::AudioEffect);
@@ -221,14 +221,26 @@ TEST_CASE("Baccan FX Suite (Chorus, 3-Band EQ & Drive, Bus Compressor, Reverb Pr
         ctx.out_r       = out_r.data();
         ctx.nframes     = 256;
         ctx.sample_rate = 48000.0;
+        // The vocoder sounds only with a voice (here on the sidechain, or the track for its
+        // presets that take the voice from the track) and a note for its synth.
+        NoteEvent note;
+        note.type = NoteEventType::NoteOn;
+        note.key = 57;
+        ctx.sidechain_l = in_l.data();
+        ctx.sidechain_r = in_r.data();
 
         for (std::uint32_t p = 0; p < fx->preset_count(); ++p) {
             REQUIRE(fx->load_preset(p));
             REQUIRE(fx->preset_name(p)[0] != '\0');
+            fx->reset();
             reset_rt_alloc_violations();
             {
                 const ScopedRtAudioGuard guard;
-                fx->process(ctx);
+                for (int block = 0; block < 8; ++block) { // 43 ms: envelopes have opened
+                    ctx.note_events = block == 0 ? &note : nullptr;
+                    ctx.note_event_count = block == 0 ? 1U : 0U;
+                    fx->process(ctx);
+                }
             }
             CHECK(rt_alloc_violations() == 0);
             CHECK(buffer_rms(out_l.data(), out_l.size()) > 0.01F);

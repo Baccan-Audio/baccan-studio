@@ -318,6 +318,23 @@ public:
     HarmonyTracksResult create_harmony_tracks(std::uint32_t track_id, std::uint32_t clip_id,
                                               const std::vector<HarmonyTrackSpec>& specs,
                                               const std::string& group_name = {});
+    /// Where Baccan Tune's notes went (see `vocoder_notes_track`).
+    struct VocoderTrackResult {
+        std::uint32_t track_id = 0;    ///< the vocoder's Instrument track
+        std::uint32_t clip_id = 0;     ///< its MIDI clip with the notes
+        std::uint32_t instance_id = 0; ///< the Baccan Vocoder insert
+        bool created = false;          ///< false: an earlier vocoder track of this clip was updated
+    };
+    /// Baccan Tune "Send notes to vocoder": the notes of audio clip `clip_id` (`notes`, clip-relative
+    /// beats) become a MIDI clip named `clip_name` at the clip's position on an Instrument track that
+    /// carries a Baccan Vocoder (synth carrier) keyed from `track_id`, so the vocoder sings the
+    /// corrected notes with that voice. A track made earlier for the same clip (an Instrument track
+    /// with a vocoder keyed from `track_id` and a MIDI clip of that name) gets the new notes instead
+    /// of a second track. `mute_voice` mutes the voice track (the vocoder still hears it). One undo
+    /// step. Nothing changes (track_id 0 in the result) when there is no such audio clip.
+    VocoderTrackResult vocoder_notes_track(std::uint32_t track_id, std::uint32_t clip_id, std::vector<MidiNote> notes,
+                                           const std::string& track_name, const std::string& clip_name,
+                                           bool mute_voice);
     bool move_resize_clip(std::uint32_t track_id, std::uint32_t clip_id, double new_start_beat,
                           double new_length_beats, bool coalesce = false);
     bool delete_clip(std::uint32_t track_id, std::uint32_t clip_id);

@@ -155,6 +155,11 @@ public:
     /// engine only passes key buffers to such devices.
     [[nodiscard]] virtual bool supports_sidechain() const noexcept { return false; }
 
+    /// 0.2: true for an audio effect that also listens to notes (the Baccan Vocoder's synth
+    /// carrier). The engine passes the notes its track receives (MIDI clips, a live keyboard) in
+    /// `ProcessContext::note_events`, as it does to an instrument. Instruments get them anyway.
+    [[nodiscard]] virtual bool accepts_notes() const noexcept { return false; }
+
     [[nodiscard]] virtual std::uint32_t param_count() const noexcept = 0;
     [[nodiscard]] virtual ParamInfo param_info(std::uint32_t index) const noexcept = 0;
     [[nodiscard]] virtual float get_param_normalized(std::uint32_t param_id) const noexcept = 0;
@@ -247,7 +252,7 @@ public:
 
 /// Non-RT factory for first-party Baccan devices (`"builtin.basic_synth"`, `"baccan.synth"`,
 /// `"baccan.drums"`, `"baccan.sampler"`, `"builtin.delay"`, `"baccan.delay"`, `"builtin.reverb"`, `"baccan.reverb"`, `"baccan.chorus"`,
-/// `"baccan.eq3"`, `"baccan.voice"`, `"baccan.compressor"`, `"baccan.limiter"`, `"baccan.spectrum"`, `"baccan.scope"`,
+/// `"baccan.vocoder"`, `"baccan.eq3"`, `"baccan.voice"`, `"baccan.compressor"`, `"baccan.limiter"`, `"baccan.spectrum"`, `"baccan.scope"`,
 /// `"baccan.vectorscope"`, `"baccan.meter"`, `"baccan.visualizer"`). When `is_on_aux` is true, effects default to 100 % wet.
 std::unique_ptr<AudioDevice> create_builtin_device(std::string_view device_id,
                                                    bool is_on_aux = false);

@@ -1,6 +1,7 @@
 #include "ai/mcp_tune.hpp"
 
 #include "ai/tune_harmony.hpp"
+#include "ai/tune_vocoder.hpp"
 #include "core/pitch_edit.hpp"
 
 #include <algorithm>
@@ -477,6 +478,45 @@ std::optional<std::vector<HarmonyVoice>> voices_arg(const json& args, std::strin
     return out;
 }
 
+TuneReply send_to_vocoder_reply(const json& args, const Target& t, TuneContext& ctx) {
+    VocoderRequest request;
+    if (const auto it = args.find("mute_voice"); it != args.end()) {
+        if (!it->is_boolean()) {
+            return fail("bad_request", "mute_voice must be true or false");
+        }
+        request.mute_voice = it->get<bool>();
+    }
+    if (args.contains("octave")) {
+        const auto value = number_arg(args, "octave");
+        if (!value || *value != std::floor(*value) || *value < -2.0 || *value > 2.0) {
+            return fail("bad_request", "octave must be a whole number from -2 to 2");
+        }
+        request.octave = static_cast<int>(*value);
+    }
+    if (t.edit == nullptr) {
+        return not_analysed(t);
+    }
+    const VocoderResult result = send_to_vocoder(ctx.bus, t.track_id, t.clip_id, t.seed, request);
+    if (!result.ok()) {
+        return fail(result.error_code, result.error);
+    }
+    const core::TrackModel* made = ctx.bus.model().find_track(result.track_id);
+    json out{{"ok", true},
+             {"track_id", t.track_id},
+             {"clip_id", t.clip_id},
+             {"vocoder",
+              {{"track_id", result.track_id},
+               {"track_name", made != nullptr ? made->name : std::string()},
+               {"clip_id", result.clip_id},
+               {"instance_id", result.instance_id},
+               {"created", result.created},
+               {"notes", result.notes},
+               {"voice_muted", request.mute_voice}}},
+             {"next", "Play the song: the vocoder sings these notes with this voice. Shape it with plugin_set_param "
+                      "on instance_id (Bands, Formant, Wave, ...); call again after more edits to update the notes."}};
+    return {std::move(out), false};
+}
+
 TuneReply create_harmony_reply(const json& args, const Target& t, TuneContext& ctx) {
     HarmonyRequest request;
     std::string error;
@@ -653,6 +693,14 @@ void append_tune_tools(json& tools) {
          {"key", text}, {"scale", text}, {"follow_chords", boolean}, {"timing_ms", number}, {"pitch_cents", number},
          {"seed", integer}, {"group", boolean}},
         json::array()));
+    tools.push_back(tool("tune_send_to_vocoder",
+        "Baccan Tune \"send notes to vocoder\": the clip's notes as corrected (heard pitch, rounded to semitones) "
+        "become a MIDI clip on an instrument track right after the voice, with a Baccan Vocoder (baccan.vocoder) whose "
+        "synth plays them and whose sidechain is this voice track: the vocoder sings the corrected melody with this "
+        "voice, no live MIDI needed. Sending again from the same clip updates that track's notes (created=false). "
+        "mute_voice (default true) mutes the voice track (the vocoder still hears it); octave -2..2 moves the notes. "
+        "One undo step. Needs an analysed clip.",
+        {{"mute_voice", boolean}, {"octave", integer}}, json::array()));
     tools.push_back(tool("tune_open_editor",
         "Baccan Tune: shows the pitch editor window on this clip, optionally with note_ids selected "
         "(needs the app window).",
@@ -668,10 +716,10 @@ json tune_resource_entry() {
 }
 
 bool is_tune_tool(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 11> kTools{
+    static constexpr std::array<std::string_view, 12> kTools{
         "tune_analyze", "tune_get_notes", "tune_set_note",        "tune_split_note",     "tune_merge_notes",
         "tune_correct", "tune_reset",     "tune_cancel",          "tune_open_editor",    "tune_suggest_harmony",
-        "tune_create_harmony"};
+        "tune_create_harmony", "tune_send_to_vocoder"};
     return std::find(kTools.begin(), kTools.end(), name) != kTools.end();
 }
 
@@ -731,6 +779,9 @@ TuneReply call_tune_tool(const std::string& name, const json& arguments, TuneCon
     }
     if (name == "tune_create_harmony") {
         return create_harmony_reply(args, t, ctx);
+    }
+    if (name == "tune_send_to_vocoder") {
+        return send_to_vocoder_reply(args, t, ctx);
     }
 
     // The remaining tools need notes.
