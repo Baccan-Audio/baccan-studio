@@ -169,7 +169,9 @@ void TimelineView::draw() {
     const float marker_h = time_h * 0.95F * ruler_k;
     const float loop_h = time_h * 0.55F * ruler_k;
     const float tempo_h = time_h * 0.85F * ruler_k; // M25 tempo / signature strip
-    const float ruler_h = tempo_h + marker_h + loop_h + time_h;
+    // 0.2 Teleprompter: the Lyrics lane, under the time strip, only when the song has lyrics.
+    const float lyrics_h = proj.lyrics.empty() ? 0.0F : time_h * 1.05F * ruler_k;
+    const float ruler_h = tempo_h + marker_h + loop_h + time_h + lyrics_h;
     const float tempo_y0 = origin.y;
     const float marker_y0 = origin.y + tempo_h;
     const float loop_y0 = marker_y0 + marker_h;
@@ -361,7 +363,7 @@ void TimelineView::draw() {
         const float cur_play_x =
             lane_x0 + (static_cast<float>(engine_.transport().beat_position()) - scroll_beats_) *
                           pixels_per_beat_;
-        const bool on_ruler = io.MousePos.y >= time_y0 && io.MousePos.y <= origin.y + ruler_h;
+        const bool on_ruler = io.MousePos.y >= time_y0 && io.MousePos.y <= time_y0 + time_h;
         const bool near_playhead = std::fabs(io.MousePos.x - cur_play_x) <= 5.0F * scale;
         if (hovered && io.MousePos.x >= lane_x0 && (on_ruler || near_playhead)) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
@@ -410,6 +412,10 @@ void TimelineView::draw() {
     handle_ruler(dl, RulerGeometry{tempo_y0, lane_x0, end.x, marker_y0, loop_y0, time_y0,
                                    origin.y + ruler_h, scale},
                  hovered, left_clicked, right_clicked, double_clicked);
+    if (lyrics_h > 0.0F) {
+        handle_lyrics_lane(dl, LyricsGeometry{origin.x, lane_x0, end.x, time_y0 + time_h, origin.y + ruler_h, scale},
+                           hovered, left_clicked, right_clicked, double_clicked);
+    }
 
     // Track headers, lanes and clips
     std::uint32_t hovered_clip_track = 0;
@@ -1401,6 +1407,7 @@ void TimelineView::draw() {
     draw_clip_context_menu();
     draw_automation_menu();
     draw_ruler_popups();
+    draw_lyrics_popups();
 }
 
 bool TimelineView::song_is_empty() const {

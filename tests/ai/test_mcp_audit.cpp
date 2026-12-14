@@ -1206,3 +1206,37 @@ TEST_CASE("MCP: the project's video is set, moved and removed with reasons for e
     s.ok("command_undo", json::object());
     CHECK(s.bus.model().video.has_value());
 }
+
+TEST_CASE("MCP: the song's lyrics are pasted, placed and removed with reasons for every refusal",
+          "[mcp][audit][lyrics]") {
+    Studio s;
+    CHECK(says(s.refused("lyrics_set_text", json::object()), "give text"));
+    CHECK(says(s.refused("lyrics_set_text", {{"text", 4}}), "must be a string"));
+    CHECK(says(s.refused("lyrics_set_text", {{"text", "a"}, {"line_beats", 0}}), "above 0"));
+    CHECK(says(s.refused("lyrics_set_text", {{"text", "a"}, {"start_beat", -1}}), "0 or more"));
+    CHECK(says(s.refused("lyrics_clear", json::object()), "no lyrics"));
+    CHECK(says(s.refused("lyrics_line_update", {{"line_id", 9}}), "no lyrics line 9"));
+    CHECK(says(s.refused("lyrics_line_delete", {{"line_id", 9}}), "no lyrics line 9"));
+    CHECK(says(s.refused("lyrics_line_add", {{"text", "x"}}), "start_beat"));
+    CHECK(says(s.refused("lyrics_line_add", {{"start_beat", 2}, {"text", " "}}), "text"));
+
+    CHECK(s.ok("lyrics_set_text", {{"text", "Prima\nSeconda\n\nTerza"}, {"start_beat", 4}, {"line_beats", 2}})
+              .at("lines") == 3);
+    CHECK(s.ok("lyrics_set_text", {{"text", "Prima\nSeconda\nTerza"}}).at("changed") == false);
+    const json summary = json::parse(s.request("resources/read", {{"uri", "baccan://project/summary"}})
+                                         ["result"]["contents"][0]["text"].get<std::string>());
+    REQUIRE(summary.at("lyrics").size() == 3);
+    CHECK(summary.at("lyrics")[1].at("start_beat") == 6.0);
+    const std::uint32_t second = summary.at("lyrics")[1].at("line_id").get<std::uint32_t>();
+    CHECK(s.ok("lyrics_line_update", {{"line_id", second}, {"start_beat", 7}, {"text", "Seconda!"}}).at("changed") ==
+          true);
+    CHECK(s.bus.model().find_lyric_line(second)->text == "Seconda!");
+    CHECK(s.bus.model().find_lyric_line(second)->length_beats == 2.0);
+    const json added = s.ok("lyrics_line_add", {{"start_beat", 20}, {"text", "Coda"}});
+    s.ok("lyrics_line_delete", {{"line_id", added.at("line_id")}});
+    CHECK(s.bus.model().lyrics.size() == 3);
+    s.ok("lyrics_clear", json::object());
+    CHECK(s.bus.model().lyrics.empty());
+    s.ok("command_undo", json::object());
+    CHECK(s.bus.model().lyrics.size() == 3);
+}

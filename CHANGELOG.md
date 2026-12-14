@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- **Teleprompter** for singing and recording vocals (View → Teleprompter,
+  [docs/LYRICS.md](docs/LYRICS.md)): paste the song's lyrics and each line becomes a block in a new
+  Lyrics lane of the Timeline, placed like subtitles in a video editor (drag, resize, retype) or by
+  tapping `Enter` along with the song. The panel shows the line being sung in big type with a
+  progress bar, the next line and a count-in. Saved in the project; MCP `lyrics_*` tools, CLI
+  `lyrics`.
 - **Help → Search commands** (`Ctrl+Shift+P`, or type in the Help menu): find any command by name, by
   what it does or by shortcut, see where it lives and its shortcut, and run it; commands that live
   in a panel bring that panel forward and say where to click. Every panel and extension action can

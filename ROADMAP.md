@@ -861,3 +861,12 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 - [x] MCP `video_set` / `video_clear` / `video_import_sound`, CLI `video`, tests (`tests/core/test_video.cpp`, MCP audit, MCP song)
 - [ ] Checked by hand with real footage, OpenGL and Vulkan
 - [ ] Embed or collect the video when saving a container; drag and drop of video files onto the window
+
+## Teleprompter — lyrics on the Timeline (0.2, unreleased)
+
+- [x] `ProjectModel::lyrics` (lines with start, length, text) through the CommandBus, saved in the project
+- [x] Teleprompter panel: paste / edit the text keeping the timing of unchanged lines, prompt view (big current line, progress, next line, count-in), text size, tap sync
+- [x] Lyrics lane in the Timeline: move, resize, retype, add, delete, start / end at the playhead
+- [x] MCP `lyrics_*`, CLI `lyrics`, command catalogue and user guide, tests (`tests/core/test_lyrics.cpp`, MCP audit, MCP song)
+- [ ] Checked by hand while singing (readability, tap sync timing)
+- [ ] Per-word (karaoke) timing; lyrics in exported videos
