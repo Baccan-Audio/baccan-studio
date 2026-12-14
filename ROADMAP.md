@@ -870,3 +870,12 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 - [ ] Listened to on real singing (synthetic voices only so far)
 - [x] **Baccan Live Tune** (`baccan.livetune`, baccan-fx): real-time pitch correction (key, 9 scales, speed, humanize, amount, transpose, 4 ranges, mix); YIN + TD-PSOLA, latency reported; 6 presets; in the CLAP bundle; tests (`tests/audio/test_livetune_dsp.cpp`)
 - [ ] Live Tune listened to on real singing, and an editor view with the detected and target notes
+
+## Teleprompter — lyrics on the Timeline (0.2, unreleased)
+
+- [x] `ProjectModel::lyrics` (lines with start, length, text) through the CommandBus, saved in the project
+- [x] Teleprompter panel: paste / edit the text keeping the timing of unchanged lines, prompt view (big current line, progress, next line, count-in), text size, tap sync
+- [x] Lyrics lane in the Timeline: move, resize, retype, add, delete, start / end at the playhead
+- [x] MCP `lyrics_*`, CLI `lyrics`, command catalogue and user guide, tests (`tests/core/test_lyrics.cpp`, MCP audit, MCP song)
+- [ ] Checked by hand while singing (readability, tap sync timing)
+- [ ] Per-word (karaoke) timing; lyrics in exported videos

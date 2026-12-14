@@ -262,6 +262,18 @@ def compose(studio: Studio, folder: Path) -> Path:
         do("command_undo")
         do("command_undo")
         do("video_clear")
+
+    # ---- lyrics for the Teleprompter (0.2) ----------------------------------------------------
+    assert "no lyrics" in studio.refused("lyrics_clear")
+    assert "give text" in studio.refused("lyrics_set_text")
+    assert do("lyrics_set_text", text="Prima riga\nSeconda riga\n\nTerza riga", start_beat=0, line_beats=2)["lines"] == 3
+    lines = studio.read("baccan://project/summary")["lyrics"]
+    assert [line["start_beat"] for line in lines] == [0, 2, 4]
+    do("lyrics_line_update", line_id=lines[1]["line_id"], start_beat=2.5, length_beats=1.5)
+    assert do("lyrics_set_text", text="Prima riga\nSeconda riga!\nTerza riga")["lines"] == 3
+    assert studio.read("baccan://project/summary")["lyrics"][1]["start_beat"] == 2.5
+    extra = do("lyrics_line_add", start_beat=6, text="Coda")["line_id"]
+    do("lyrics_line_delete", line_id=extra)
     do("transport_set_loop", enabled=True, start_beat=0, end_beat=8)
 
     # ---- listen without speakers, then keep it ------------------------------------------------

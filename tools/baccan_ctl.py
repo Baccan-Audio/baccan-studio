@@ -1832,6 +1832,17 @@ def main() -> int:
     p_video.add_argument("--offset", type=float, help="set: seconds into the file where playback starts")
     p_video.add_argument("--opacity", type=float, help="set: 0..1")
 
+    p_lyrics = sub.add_parser(
+        "lyrics", help="The song's lyrics for the Teleprompter: show | set | add | move | length | text | rm | clear")
+    p_lyrics.add_argument("action", nargs="?", default="show",
+                          choices=["show", "set", "add", "move", "length", "text", "rm", "clear"])
+    p_lyrics.add_argument("args", nargs="*",
+                          help="add BEAT TEXT | move ID BEAT | length ID BEATS | text ID TEXT | rm ID")
+    p_lyrics.add_argument("--file", help="set: read the text from this file ('-' = standard input)")
+    p_lyrics.add_argument("--text", help="set: the text itself (one line per line)")
+    p_lyrics.add_argument("--start-beat", type=float, help="set: where the first line goes (song without lyrics)")
+    p_lyrics.add_argument("--line-beats", type=float, help="set/add: length of a new line in beats (default 4)")
+
     p_clip = sub.add_parser(
         "clip",
         help="Edit clips: split | merge | merge-all | duplicate | paste | rename | trim | params | "
@@ -2430,6 +2441,50 @@ def main() -> int:
                 res = client.call_tool("video_clear", {})
             else:
                 res = client.call_tool("video_import_sound", {})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "lyrics":
+            a = args.args
+            if args.action == "show":
+                lines = client.read_resource("baccan://project/summary").get("lyrics") or []
+                if not lines:
+                    print("No lyrics")
+                for line in lines:
+                    print(f"{line['line_id']:>4}  beat {line['start_beat']:>8.2f}  +{line['length_beats']:<6.2f} "
+                          f"{line['text']}")
+                return 0
+            if args.action == "set":
+                if args.file is not None:
+                    text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+                elif args.text is not None:
+                    text = args.text
+                else:
+                    print("lyrics set needs --file or --text", file=sys.stderr)
+                    return 2
+                payload = {"text": text}
+                if args.start_beat is not None:
+                    payload["start_beat"] = args.start_beat
+                if args.line_beats is not None:
+                    payload["line_beats"] = args.line_beats
+                res = client.call_tool("lyrics_set_text", payload)
+            elif args.action == "clear":
+                res = client.call_tool("lyrics_clear", {})
+            elif args.action == "add" and len(a) >= 2:
+                payload = {"start_beat": float(a[0]), "text": " ".join(a[1:])}
+                if args.line_beats is not None:
+                    payload["length_beats"] = args.line_beats
+                res = client.call_tool("lyrics_line_add", payload)
+            elif args.action == "rm" and len(a) == 1:
+                res = client.call_tool("lyrics_line_delete", {"line_id": int(a[0])})
+            elif args.action in ("move", "length", "text") and len(a) >= 2:
+                key = {"move": "start_beat", "length": "length_beats", "text": "text"}[args.action]
+                value = " ".join(a[1:]) if key == "text" else float(a[1])
+                res = client.call_tool("lyrics_line_update", {"line_id": int(a[0]), key: value})
+            else:
+                print("usage: lyrics add BEAT TEXT | move ID BEAT | length ID BEATS | text ID TEXT | rm ID",
+                      file=sys.stderr)
+                return 2
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
 

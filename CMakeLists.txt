@@ -57,6 +57,7 @@ add_library(baccan_core STATIC
     src/core/video_driver.cpp
     src/core/video_decoder.cpp
     src/core/video_project.cpp
+    src/core/lyrics.cpp
     src/core/window_state.cpp
     src/core/layout_store.cpp
     src/core/command_catalog.cpp
@@ -232,6 +233,8 @@ add_library(baccan_ui STATIC
     src/ui/panels/mixer_view.cpp
     src/ui/panels/loudness_panel.cpp
     src/ui/panels/video_view.cpp
+    src/ui/panels/lyrics_view.cpp
+    src/ui/panels/timeline_lyrics.cpp
     src/ui/video_playback.cpp
     src/ui/panels/device_panel.cpp
     src/ui/panels/drum_pad_view.cpp

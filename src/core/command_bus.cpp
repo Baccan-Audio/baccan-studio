@@ -1,4 +1,5 @@
 #include "core/command_bus.hpp"
+#include "core/lyrics.hpp"
 
 #include "core/audio_stretch.hpp"
 
@@ -1265,6 +1266,110 @@ bool CommandBus::clear_video() {
             return false;
         }
         proj.video.reset();
+        return true;
+    });
+}
+
+bool CommandBus::set_lyrics_text(std::string_view text, double start_beat, double line_beats) {
+    const std::vector<std::string> new_text = split_lyrics_text(text);
+    return execute(model().lyrics.empty() ? "Paste Lyrics" : "Edit Lyrics", [&](ProjectModel& proj) {
+        std::uint32_t next = proj.next_lyric_id;
+        std::vector<LyricLineModel> lines = retext_lyrics(proj.lyrics, new_text, start_beat, line_beats, next);
+        if (lines == proj.lyrics) {
+            return false;
+        }
+        proj.lyrics = std::move(lines);
+        proj.next_lyric_id = next;
+        return true;
+    });
+}
+
+std::uint32_t CommandBus::add_lyric_line(double start_beat, double length_beats, std::string text) {
+    std::vector<std::string> parts = split_lyrics_text(text);
+    if (parts.empty()) {
+        return 0;
+    }
+    std::uint32_t created = 0;
+    const bool ok = execute("Add Lyric Line", [&](ProjectModel& proj) {
+        LyricLineModel l;
+        l.line_id = proj.next_lyric_id++;
+        l.start_beat = start_beat;
+        l.length_beats = length_beats;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            l.text += (i > 0 ? " " : "") + parts[i];
+        }
+        created = l.line_id;
+        proj.lyrics.push_back(std::move(l));
+        sanitize_lyrics(proj.lyrics);
+        return true;
+    });
+    return ok ? created : 0;
+}
+
+bool CommandBus::update_lyric_line(std::uint32_t line_id, double start_beat, double length_beats, std::string text,
+                                   bool coalesce) {
+    const std::uint64_t key = coalesce ? make_coalesce_key(47, line_id) : 0;
+    std::string clean;
+    for (const std::string& part : split_lyrics_text(text)) {
+        clean += (clean.empty() ? "" : " ") + part;
+    }
+    return execute(
+        "Edit Lyric Line",
+        [&](ProjectModel& proj) {
+            LyricLineModel* l = proj.find_lyric_line(line_id);
+            if (l == nullptr) {
+                return false;
+            }
+            LyricLineModel next = *l;
+            next.start_beat = start_beat;
+            next.length_beats = length_beats;
+            if (!clean.empty()) {
+                next.text = clean;
+            }
+            std::vector<LyricLineModel> one{next};
+            sanitize_lyrics(one);
+            if (one.front() == *l) {
+                return false;
+            }
+            *l = one.front();
+            sanitize_lyrics(proj.lyrics);
+            return true;
+        },
+        key);
+}
+
+bool CommandBus::tap_lyric_line(std::uint32_t line_id, double beat, std::uint32_t end_line_id) {
+    if (!std::isfinite(beat)) {
+        return false;
+    }
+    beat = std::max(0.0, beat);
+    return execute("Sync Lyric Line", [&](ProjectModel& proj) {
+        const auto it = std::ranges::find(proj.lyrics, line_id, &LyricLineModel::line_id);
+        if (it == proj.lyrics.end()) {
+            return false;
+        }
+        if (LyricLineModel* prev = proj.find_lyric_line(end_line_id);
+            prev != nullptr && prev->line_id != line_id && prev->start_beat < beat) {
+            prev->length_beats = beat - prev->start_beat;
+        }
+        it->start_beat = beat; // keeps its length until the next tap ends it
+        sanitize_lyrics(proj.lyrics);
+        return true;
+    });
+}
+
+bool CommandBus::delete_lyric_line(std::uint32_t line_id) {
+    return execute("Delete Lyric Line", [line_id](ProjectModel& proj) {
+        return std::erase_if(proj.lyrics, [line_id](const LyricLineModel& l) { return l.line_id == line_id; }) > 0;
+    });
+}
+
+bool CommandBus::clear_lyrics() {
+    return execute("Remove Lyrics", [](ProjectModel& proj) {
+        if (proj.lyrics.empty()) {
+            return false;
+        }
+        proj.lyrics.clear();
         return true;
     });
 }
