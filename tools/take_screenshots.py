@@ -55,6 +55,7 @@ GUIDE_SHOTS = [
     ("inspector", {"BACCAN_INSPECT": f"{LEAD_TRACK}:-1"}, (1268, 76, 1600, 972)),
     ("loudness", {"BACCAN_SHOW_PANEL": "loudness"}, (276, 604, 1264, 972)),
     # Sampler and Baciccia: the demo song has no track of theirs yet, so they would show empty windows.
+    # teleprompter.png: the demo song has no lyrics; it was taken from a copy with a few lines added.
 ]
 
 

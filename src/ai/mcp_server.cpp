@@ -922,6 +922,14 @@ json build_resource_project_summary(
                              {"offset_seconds", project.video->offset_seconds},
                              {"opacity", project.video->opacity}}
                       : json(nullptr)},
+        {"lyrics", [&project]() {
+             json arr = json::array();
+             for (const core::LyricLineModel& l : project.lyrics) {
+                 arr.push_back({{"line_id", l.line_id}, {"start_beat", l.start_beat},
+                                {"length_beats", l.length_beats}, {"text", l.text}});
+             }
+             return arr;
+         }()},
         {"playing", tp.is_playing()},
         {"metronome_enabled", tp.metronome_enabled()},
         {"position_samples", tp.sample_position()},
@@ -1968,6 +1976,69 @@ json build_tools_list() {
                 {"description",
                  "Puts the sound of the project's video on a new audio track, lined up with the picture "
                  "(clip at the video's start_beat, skipping offset_seconds of the file)."},
+                {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
+            },
+            {
+                {"name", "lyrics_set_text"},
+                {"description",
+                 "Teleprompter (0.2): sets the song's lyrics from text, one line per non-empty line, shown "
+                 "in the Teleprompter panel while the playhead is inside each line (undoable). Lines whose "
+                 "text is unchanged keep their timing and a changed line keeps the place of the line it "
+                 "replaces; new lines follow the line before them, `line_beats` long (default 4), starting "
+                 "at `start_beat` (default 0) when the song had no lyrics. Empty text removes them all. "
+                 "The project summary lists the lines (`lyrics`)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"text"})},
+                    {"properties", {
+                        {"text", {{"type", "string"}, {"description", "the song text, one line per line"}}},
+                        {"start_beat", {{"type", "number"}, {"minimum", 0},
+                                        {"description", "where the first line goes when the song has no lyrics yet"}}},
+                        {"line_beats", {{"type", "number"}, {"exclusiveMinimum", 0},
+                                        {"description", "length of each new line in beats (default 4)"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "lyrics_line_add"},
+                {"description", "Adds one lyrics line at a beat (undoable); returns its line_id."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"start_beat", "text"})},
+                    {"properties", {
+                        {"start_beat", {{"type", "number"}, {"minimum", 0}, {"description", "Timeline beat where the line shows"}}},
+                        {"length_beats", {{"type", "number"}, {"exclusiveMinimum", 0},
+                                          {"description", "how long it stays, in beats (default 4)"}}},
+                        {"text", {{"type", "string"}, {"description", "the words of the line"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "lyrics_line_update"},
+                {"description", "Moves, resizes or rewrites a lyrics line (omitted fields are kept; undoable)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"line_id"})},
+                    {"properties", {
+                        {"line_id", {{"type", "integer"}, {"description", "from `lyrics` in the project summary"}}},
+                        {"start_beat", {{"type", "number"}, {"minimum", 0}, {"description", "new start (Timeline beat)"}}},
+                        {"length_beats", {{"type", "number"}, {"exclusiveMinimum", 0}, {"description", "new length in beats"}}},
+                        {"text", {{"type", "string"}, {"description", "new words (empty keeps them)"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "lyrics_line_delete"},
+                {"description", "Deletes a lyrics line (undoable)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"line_id"})},
+                    {"properties", {{"line_id", {{"type", "integer"}, {"description", "from `lyrics` in the project summary"}}}}},
+                }},
+            },
+            {
+                {"name", "lyrics_clear"},
+                {"description", "Removes all the song's lyrics (undoable)."},
                 {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
             },
             {
@@ -3192,6 +3263,75 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             }
             return make_jsonrpc_result(id, make_tool_response(
                 {{"ok", true}, {"track_id", made.track_id}, {"clip_id", made.clip_id}}, false)).dump();
+        }
+
+        if (tool_name.starts_with("lyrics_")) {
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const auto done = [&](json result) {
+                result["ok"] = true;
+                return make_jsonrpc_result(id, make_tool_response(std::move(result), false)).dump();
+            };
+            const auto bad_number = [&](const char* key, bool positive) {
+                if (!args.contains(key)) {
+                    return false;
+                }
+                const json& v = args[key];
+                return !v.is_number() || !std::isfinite(v.get<double>()) || v.get<double>() < 0.0 ||
+                       (positive && v.get<double>() <= 0.0);
+            };
+            if (bad_number("start_beat", false)) {
+                return refuse("start_beat must be a number of 0 or more");
+            }
+            if (bad_number("line_beats", true) || bad_number("length_beats", true)) {
+                return refuse("the length must be a number above 0 (beats)");
+            }
+            if (args.contains("text") && !args["text"].is_string()) {
+                return refuse("text must be a string");
+            }
+            if (tool_name == "lyrics_set_text") {
+                if (!args.contains("text")) {
+                    return refuse("give text: the song's lyrics, one line per line");
+                }
+                const bool changed = bus_.set_lyrics_text(args["text"].get<std::string>(),
+                                                          args.value("start_beat", 0.0), args.value("line_beats", 4.0));
+                return done({{"changed", changed}, {"lines", bus_.model().lyrics.size()}});
+            }
+            if (tool_name == "lyrics_line_add") {
+                if (!args.contains("start_beat")) {
+                    return refuse("give start_beat");
+                }
+                const std::uint32_t line = bus_.add_lyric_line(args["start_beat"].get<double>(),
+                                                               args.value("length_beats", 4.0),
+                                                               args.value("text", std::string{}));
+                if (line == 0U) {
+                    return refuse("give the line's text");
+                }
+                return done({{"line_id", line}});
+            }
+            if (tool_name == "lyrics_clear") {
+                if (!bus_.clear_lyrics()) {
+                    return refuse("the song has no lyrics");
+                }
+                return done(json::object());
+            }
+            const std::uint32_t line_id = args.value("line_id", 0U);
+            const core::LyricLineModel* line = bus_.model().find_lyric_line(line_id);
+            if (line == nullptr) {
+                return refuse("there is no lyrics line " + std::to_string(line_id) +
+                              " (`lyrics` in baccan://project/summary lists them)");
+            }
+            if (tool_name == "lyrics_line_update") {
+                const bool changed = bus_.update_lyric_line(line_id, args.value("start_beat", line->start_beat),
+                                                            args.value("length_beats", line->length_beats),
+                                                            args.value("text", std::string{}));
+                return done({{"changed", changed}});
+            }
+            if (tool_name == "lyrics_line_delete") {
+                (void)bus_.delete_lyric_line(line_id);
+                return done(json::object());
+            }
         }
 
         if (tool_name == "settings_set") {

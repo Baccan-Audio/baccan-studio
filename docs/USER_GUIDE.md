@@ -742,6 +742,36 @@ project as a reference to the file.
 
 Every change is one undo step. Technical details: [VIDEO.md](VIDEO.md).
 
+### Singing with the lyrics (Teleprompter)
+
+The **Teleprompter** panel (**View → Teleprompter**, or search *lyrics*) shows the song's words in
+big type while you sing or record, so you don't have to read them from your phone or a sheet of
+paper. It works like subtitles in a video editor: each line of the text is a block on the Timeline.
+
+![The Lyrics lane in the Timeline and the Teleprompter counting in to the next line](images/teleprompter.png)
+
+1. **Paste the text**: in the panel's **Edit** tab, paste the lyrics (one line per line; blank
+   lines between verses are skipped), put the playhead where the singing starts and press
+   **Place on the Timeline**. The lines go one after the other, each *bars per new line* long.
+2. **Place the lines**, in whichever way is quicker:
+   - **Tap sync** (the timer button): play the song and press `Enter` as each line begins. The line
+     starts there and the one before it ends there. `Backspace` ends a line without starting the
+     next (an instrumental break), `Esc` stops. Start the playback from the verse you want to redo:
+     syncing begins with the line under the playhead.
+   - The **Lyrics lane** in the Timeline, under the bar numbers (it appears once the song has
+     lyrics): drag a line to move it, drag its left or right edge to change where it starts or
+     ends, double-click it to retype it, double-click an empty spot to add a line. Right-click a
+     line to start or end it at the playhead or delete it. Lines snap to the grid (`Alt` = free).
+3. **Read**: the **Prompt** tab shows the line being sung in large white letters with a bar that
+   fills up as the line goes by, the line just sung above it and the next one under it. Between
+   lines it shows the next one dimmed with a count-in (*3, 2, 1*). Make the text bigger or smaller
+   with the zoom buttons or `Ctrl`+mouse wheel; pop the panel out to put it on another screen.
+
+To fix a word, edit the text in the **Edit** tab and press **Apply changes**: the lines you keep stay
+where they are, a retyped line keeps its place, and added lines go right after the line before them.
+The **Lines** list under the text shows where each line starts (click: go there). The lyrics are
+saved in the project and every change is one undo step. Technical details: [LYRICS.md](LYRICS.md).
+
 ### Editing clips and tracks
 
 Select clips with a click, `Ctrl`/`Shift`+click or a box (`Ctrl`/`Shift`+drag); right-click a clip

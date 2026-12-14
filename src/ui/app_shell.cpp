@@ -44,6 +44,7 @@
 #include "audio/midi_learn.hpp"
 #include "ui/panels/loudness_panel.hpp"
 #include "ui/panels/video_view.hpp"
+#include "ui/panels/lyrics_view.hpp"
 #include "ui/panels/timeline_view.hpp"
 #include "ui/panels/transport_bar.hpp"
 #include "ui/renderer.hpp"
@@ -1380,6 +1381,7 @@ void AppShell::Impl::build_default_layout(ImGuiID dockspace_id) {
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_mx).c_str(), bottom);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_ld).c_str(), bottom);
     ImGui::DockBuilderDockWindow("Video###video", inspector_node); // hidden until opened
+    ImGui::DockBuilderDockWindow("Teleprompter###lyrics", inspector_node); // hidden until opened
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_dp).c_str(), inspector_node);
     ImGui::DockBuilderDockWindow(PanelHost::window_name(dummy_br).c_str(), browser_node);
     ImGui::DockBuilderFinish(dockspace_id);
@@ -2477,6 +2479,14 @@ int AppShell::run() {
     s.panels.add(std::move(mixer_panel));
     s.panels.add(std::make_unique<LoudnessPanel>(s.audio_engine));
     s.panels.add(std::make_unique<VideoView>(s.audio_engine, s.command_bus));
+    auto lyrics_panel = std::make_unique<LyricsView>(s.audio_engine, s.command_bus);
+    s.timeline->set_lyrics_opener([&s, lyrics = lyrics_panel.get()](bool edit) {
+        if (edit) {
+            lyrics->show_editor();
+        }
+        s.panels.show(lyrics->id());
+    });
+    s.panels.add(std::move(lyrics_panel));
     s.panels.add(std::move(dev_panel));
 
     for (const auto& ext_panel : s.extension_manager.custom_panels()) {

@@ -282,6 +282,21 @@ public:
     /// Removes the project's video; false if there is none.
     bool clear_video();
 
+    /// 0.2 Teleprompter (docs/LYRICS.md). Replaces the song text: one line per non-empty line of
+    /// `text`. Lines that stay keep their timing; new ones go after the line before them (at
+    /// `start_beat` when the song had no lyrics), `line_beats` long. Empty text removes them all.
+    bool set_lyrics_text(std::string_view text, double start_beat, double line_beats = 4.0);
+    /// Adds one line; returns its id (0 on failure: empty text).
+    std::uint32_t add_lyric_line(double start_beat, double length_beats, std::string text);
+    /// Moves, resizes or rewrites a line (empty `text` keeps it). `coalesce` merges a drag.
+    bool update_lyric_line(std::uint32_t line_id, double start_beat, double length_beats, std::string text,
+                           bool coalesce = false);
+    /// Tap sync: starts line `line_id` at `beat` and, when `end_line_id` is set (the line tapped
+    /// before it), ends that line there, so each line lasts until the next is tapped. One undo step.
+    bool tap_lyric_line(std::uint32_t line_id, double beat, std::uint32_t end_line_id = 0);
+    bool delete_lyric_line(std::uint32_t line_id);
+    bool clear_lyrics();
+
     std::uint32_t create_midi_clip(std::uint32_t track_id, std::string name, double start_beat,
                                    double length_beats, std::vector<MidiNote> initial_notes = {},
                                    std::vector<ControllerLane> initial_controllers = {});

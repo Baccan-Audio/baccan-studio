@@ -21,6 +21,7 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 - [Pitch Editor](#pitch-editor)
 - [Audio Editor](#audio-editor)
 - [Video](#video)
+- [Teleprompter](#teleprompter)
 - [Sounds and plugins](#sounds-and-plugins)
 - [Mixing](#mixing)
 - [AI assistant and activity](#ai-assistant-and-activity)
@@ -193,6 +194,20 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 | [Video opacity](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Opacity | Dims the picture (0 hides it). | `video_set` |
 | [Import sound from the video](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: Import sound | Puts the video's sound on a new audio track, lined up with the picture. | `video_import_sound` |
 | [Remove the video](USER_GUIDE.md#313-scoring-to-picture-video) |  | Video panel: x button in the toolbar | Removes the video from the project. | `video_clear` |
+
+## Teleprompter
+
+| Command | Shortcut | Where | What it does | MCP tool |
+|---------|----------|-------|--------------|----------|
+| [Paste the song's lyrics](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Teleprompter panel: Edit → Place on the Timeline | Turns the pasted text into lines on the Timeline, one after the other from the playhead. | `lyrics_set_text` |
+| [Edit the lyrics](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Teleprompter panel: Edit → Apply changes | Fixes words or adds and removes lines; the lines you keep stay where they are. | `lyrics_set_text` |
+| [Read the lyrics while singing](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Teleprompter panel: Prompt | Shows the line being sung in big type, with the next one under it and a count-in before each line. |  |
+| [Teleprompter text size](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Teleprompter panel: zoom buttons, or Ctrl+wheel | Makes the lyrics bigger or smaller. |  |
+| [Tap sync](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) | `Enter` / `Backspace` / `Esc` *(in the panel)* | Teleprompter panel: timer button, then Enter as each line begins | Play the song and press Enter as each line begins: the line starts there and the one before ends. Backspace ends a line without starting the next (a break); Esc stops. | `lyrics_line_update` |
+| [Move or resize a lyrics line](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Timeline: Lyrics lane (drag a line or its edges) | Moves a line, or changes where it starts or ends, like a subtitle in a video editor. | `lyrics_line_update` |
+| [Add a lyrics line](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Timeline: double-click the Lyrics lane | Adds one line at that point. | `lyrics_line_add` |
+| [Edit, place or delete a lyrics line](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Timeline: double-click or right-click a line in the Lyrics lane | Retype the line, start or end it at the playhead, or delete it. | `lyrics_line_update` |
+| [Remove the lyrics](USER_GUIDE.md#singing-with-the-lyrics-teleprompter) |  | Teleprompter panel: Edit → Remove all | Removes every line from the song. | `lyrics_clear` |
 
 ## Sounds and plugins
 

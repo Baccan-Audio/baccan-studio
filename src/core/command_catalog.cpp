@@ -32,6 +32,7 @@ constexpr const char* kGuideAudioEditor = "310-editing-audio-audio-editor";
 constexpr const char* kGuideSampler = "311-baccan-sampler";
 constexpr const char* kGuidePlayer = "312-baciccia-the-instrument-player";
 constexpr const char* kGuideVideo = "313-scoring-to-picture-video";
+constexpr const char* kGuideLyrics = "singing-with-the-lyrics-teleprompter";
 constexpr const char* kGuideClips = "editing-clips-and-tracks";
 constexpr const char* kGuidePlayMidi = "playing-and-recording-midi";
 constexpr const char* kGuidePlugins = "4-plugins-clap-vst3-windows-plugins";
@@ -387,6 +388,36 @@ std::vector<CommandInfo> make_catalog() {
           "video audio sound import track dialogue", kGuideVideo, "video_import_sound");
     b.add("video.remove", "Remove the video", "Video panel: x button in the toolbar", "", kNone, "video",
           "Removes the video from the project.", "video remove delete clear", kGuideVideo, "video_clear");
+
+    b.category = "Teleprompter";
+    b.add("lyrics.paste", "Paste the song's lyrics", "Teleprompter panel: Edit → Place on the Timeline", "", kNone,
+          "lyrics", "Turns the pasted text into lines on the Timeline, one after the other from the playhead.",
+          "lyrics text words song paste teleprompter karaoke subtitles singing", kGuideLyrics, "lyrics_set_text");
+    b.add("lyrics.edit_text", "Edit the lyrics", "Teleprompter panel: Edit → Apply changes", "", kNone, "lyrics",
+          "Fixes words or adds and removes lines; the lines you keep stay where they are.",
+          "lyrics text edit typo words change", kGuideLyrics, "lyrics_set_text");
+    b.add("lyrics.prompt", "Read the lyrics while singing", "Teleprompter panel: Prompt", "", kNone, "lyrics",
+          "Shows the line being sung in big type, with the next one under it and a count-in before each line.",
+          "teleprompter prompt read lyrics singing recording vocals big text karaoke", kGuideLyrics, "");
+    b.add("lyrics.text_size", "Teleprompter text size", "Teleprompter panel: zoom buttons, or Ctrl+wheel", "", kNone,
+          "lyrics", "Makes the lyrics bigger or smaller.", "teleprompter font size zoom bigger smaller",
+          kGuideLyrics, "");
+    b.add("lyrics.tap_sync", "Tap sync", "Teleprompter panel: timer button, then Enter as each line begins",
+          "Enter / Backspace / Esc", kPanel, "lyrics",
+          "Play the song and press Enter as each line begins: the line starts there and the one before ends. "
+          "Backspace ends a line without starting the next (a break); Esc stops.",
+          "lyrics sync tap timing align place lines rhythm", kGuideLyrics, "lyrics_line_update");
+    b.add("lyrics.move_line", "Move or resize a lyrics line", "Timeline: Lyrics lane (drag a line or its edges)", "",
+          kNone, "timeline", "Moves a line, or changes where it starts or ends, like a subtitle in a video editor.",
+          "lyrics line move drag resize start end subtitle", kGuideLyrics, "lyrics_line_update");
+    b.add("lyrics.add_line", "Add a lyrics line", "Timeline: double-click the Lyrics lane", "", kNone, "timeline",
+          "Adds one line at that point.", "lyrics line add new insert", kGuideLyrics, "lyrics_line_add");
+    b.add("lyrics.line_menu", "Edit, place or delete a lyrics line",
+          "Timeline: double-click or right-click a line in the Lyrics lane", "", kNone, "timeline",
+          "Retype the line, start or end it at the playhead, or delete it.",
+          "lyrics line edit rename delete remove playhead", kGuideLyrics, "lyrics_line_update");
+    b.add("lyrics.remove_all", "Remove the lyrics", "Teleprompter panel: Edit → Remove all", "", kNone, "lyrics",
+          "Removes every line from the song.", "lyrics remove delete clear", kGuideLyrics, "lyrics_clear");
 
     b.category = "Sounds and plugins";
     b.add("sounds.browser_search", "Find a sound, plugin or preset", "Browser: search field and filter chips", "",

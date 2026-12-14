@@ -558,6 +558,18 @@ struct VideoModel {
     bool operator==(const VideoModel&) const = default;
 };
 
+/// 0.2 Teleprompter: one line of the song's lyrics, shown while the playhead is inside
+/// [start_beat, start_beat + length_beats). Lines live in `ProjectModel::lyrics`, sorted by start;
+/// they may leave gaps (instrumental parts) and should not overlap (the later start wins).
+struct LyricLineModel {
+    std::uint32_t line_id = 0;
+    double start_beat = 0.0;
+    double length_beats = 4.0;
+    std::string text;
+
+    bool operator==(const LyricLineModel&) const = default;
+};
+
 /// M25 MIDI learn: a hardware controller (CC number, optional channel) bound to a parameter. The
 /// target uses the same identity as an automation lane (`kind`, `track_id`, `slot_index`,
 /// `param_id`); `track_id` 0 is the Master (fader, pan, inserts). Values are absolute (CC 0..127 ->
@@ -590,6 +602,7 @@ struct ProjectModel {
     std::vector<MarkerModel> markers; ///< Sorted by beat (M14)
     std::vector<MidiMappingModel> midi_mappings; ///< M25 MIDI learn
     std::optional<VideoModel> video; ///< 0.2: the picture to score to (none by default)
+    std::vector<LyricLineModel> lyrics; ///< 0.2 Teleprompter: sorted by start_beat (none by default)
 
     /// Folder the project was loaded from: relative `audio_path`s resolve against it when a
     /// container is saved (M21). Not serialized and ignored by `operator==`.
@@ -603,9 +616,13 @@ struct ProjectModel {
     std::uint32_t next_point_id = 1;
     std::uint32_t next_marker_id = 1;
     std::uint32_t next_mapping_id = 1;
+    std::uint32_t next_lyric_id = 1;
 
     [[nodiscard]] MarkerModel* find_marker(std::uint32_t marker_id) noexcept;
     [[nodiscard]] const MarkerModel* find_marker(std::uint32_t marker_id) const noexcept;
+
+    [[nodiscard]] LyricLineModel* find_lyric_line(std::uint32_t line_id) noexcept;
+    [[nodiscard]] const LyricLineModel* find_lyric_line(std::uint32_t line_id) const noexcept;
 
     [[nodiscard]] TrackModel* find_track(std::uint32_t track_id) noexcept;
     [[nodiscard]] const TrackModel* find_track(std::uint32_t track_id) const noexcept;
