@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace baccan::audio {
@@ -62,20 +63,28 @@ public:
     /// Offline (blocking): the analysis of `buffer` from the disk cache, or computed now and cached.
     /// Null when the audio cannot be analysed or `cancel` is set. For renders outside the editor
     /// (export, freeze); the same result the background worker gives.
+    /// `detection` is the clip's (`PitchEdit::detection`); Normal analyses with `options.settings`.
     [[nodiscard]] static std::shared_ptr<const PitchAnalysis>
     analyze_now(const core::AudioClipBuffer& buffer, double buffer_scale, const Options& options,
-                const std::atomic<bool>* cancel = nullptr);
+                const std::atomic<bool>* cancel = nullptr, const tune::DetectionSettings& detection = {});
+
+    /// The analysis settings for a clip's detection settings: `base` itself for Normal, else `base`
+    /// with the detection values in place.
+    [[nodiscard]] static tune::AnalysisSettings effective_settings(const tune::AnalysisSettings& base,
+                                                                   const tune::DetectionSettings& detection);
 
     /// The state of the analysis of `buffer` (nothing is started). `buffer_scale` is
     /// `core::ClipTuneMap::buffer_scale`: source seconds per buffer second.
+    /// Each detection setting is its own analysis (the clip's `PitchEdit::detection`).
     [[nodiscard]] TuneStatus status(const std::shared_ptr<const core::AudioClipBuffer>& buffer,
-                                    double buffer_scale) const;
+                                    double buffer_scale, const tune::DetectionSettings& detection = {}) const;
     /// Starts the analysis unless it is already queued, running or ready (a cancelled or failed one
     /// starts again). `force` re-analyses even a ready or disk-cached result.
     TuneStatus request(const std::shared_ptr<const core::AudioClipBuffer>& buffer, double buffer_scale,
-                       bool force = false);
+                       bool force = false, const tune::DetectionSettings& detection = {});
     /// Cancels a queued or running analysis; false if there was none.
-    bool cancel(const std::shared_ptr<const core::AudioClipBuffer>& buffer, double buffer_scale);
+    bool cancel(const std::shared_ptr<const core::AudioClipBuffer>& buffer, double buffer_scale,
+                const tune::DetectionSettings& detection = {});
     void cancel_all();
 
     /// Called from the worker thread whenever a job ends (e.g. to wake an idle UI). Thread-safe.
@@ -87,6 +96,7 @@ private:
     struct Job {
         std::shared_ptr<const core::AudioClipBuffer> buffer; ///< released when the job ends
         double scale = 1.0;
+        tune::DetectionSettings detection;
         bool force = false;
         std::atomic<bool> cancel{false};
         std::atomic<float> progress{0.0F};
@@ -96,23 +106,25 @@ private:
         std::string error;
         bool from_disk = false;
     };
-    using Key = std::pair<const void*, long long>;
+    using Key = std::tuple<const void*, long long, std::uint64_t>;
     struct Entry {
         std::weak_ptr<const core::AudioClipBuffer> buffer; ///< detects a recycled address
         std::shared_ptr<Job> job;
     };
 
-    [[nodiscard]] static Key key_of(const core::AudioClipBuffer* buffer, double scale) noexcept;
+    [[nodiscard]] static Key key_of(const core::AudioClipBuffer* buffer, double scale,
+                                    const tune::DetectionSettings& detection) noexcept;
     [[nodiscard]] static TuneStatus status_of(const Job& job);
     [[nodiscard]] const Entry* find_locked(const std::shared_ptr<const core::AudioClipBuffer>& buffer,
-                                           double scale) const;
+                                           double scale, const tune::DetectionSettings& detection) const;
     struct Outcome {
         std::shared_ptr<const PitchAnalysis> result;
         bool from_disk = false;
         std::string error;
     };
     [[nodiscard]] static Outcome compute(const core::AudioClipBuffer& buffer, double scale, const Options& options,
-                                         bool force, const tune::AnalysisHooks& hooks);
+                                         const tune::DetectionSettings& detection, bool force,
+                                         const tune::AnalysisHooks& hooks);
     void worker();
     void run(Job& job, core::JobRegistry::Job& activity);
 

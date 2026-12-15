@@ -10,6 +10,7 @@
 // edited audio (the same time base, equal to the source times until the user moves the note).
 #pragma once
 
+#include "tune/detection.hpp"
 #include "tune/types.hpp"
 
 #include <cstddef>
@@ -105,6 +106,10 @@ struct EditNote {
     /// "Robotic" (hard tune): the pitch is held exactly on the note and jumps to the next one, with no
     /// glide; drift and vibrato are ignored.
     bool hard = false;
+    /// An "unpitched" block: audio (a short, spoken or noisy word, a consonant, a breath) that can be
+    /// moved, split and changed in level but is never re-pitched. Its pitch fields stay neutral
+    /// (`sanitize` keeps them so); `convert_to_note` turns it into a note.
+    bool unpitched = false;
 
     [[nodiscard]] float drift_amount() const noexcept { return hard ? 0.0F : drift_scale; }
     [[nodiscard]] float vibrato_amount() const noexcept { return hard ? 0.0F : vibrato_scale; }
@@ -120,6 +125,7 @@ struct EditNote {
 
 struct PitchEdit {
     Scale scale;                       ///< used by `correction` and by scale snapping
+    DetectionSettings detection;       ///< how the notes were detected (Normal unless the user changed it)
     double source_duration_s = 0.0;    ///< length of the source recording
     std::vector<EditNote> notes;       ///< ordered in time (source and output); outputs never overlap
     std::uint32_t next_note_id = 1;
@@ -222,6 +228,73 @@ struct EditWindow {
 
 /// Median pitch of the voiced frames in [from_s, to_s) (source seconds).
 [[nodiscard]] std::optional<double> median_pitch(const PitchContour& contour, double from_s, double to_s);
+
+// ---- Audio without a note, added notes and boundaries ---------------------------------------------
+
+/// Audio the analysis gave no note: either stored in the edit as an unpitched note (`stored`, with
+/// its id) or found in the contour, not yet part of the edit (`id` 0). Times as in `EditNote`.
+struct UnpitchedBlock {
+    std::uint32_t id = 0;
+    double source_start_s = 0.0;
+    double source_end_s = 0.0;
+    double start_s = 0.0;
+    double end_s = 0.0;
+    float gain_db = 0.0F;
+    bool stored = false;
+
+    [[nodiscard]] double duration_s() const noexcept { return end_s - start_s; }
+};
+
+/// Every unpitched block of the edit, in output order: the stored unpitched notes and the audible
+/// stretches of the contour that no note of the edit covers (`find_unpitched_regions` with the edit's
+/// detection settings), mapped to output time.
+[[nodiscard]] std::vector<UnpitchedBlock> unpitched_blocks(const PitchContour& contour, const PitchEdit& edit);
+
+/// Stores the found block that contains the source time `source_s` as an unpitched note and returns
+/// its id (an already stored one returns its id unchanged; 0 when no block is there).
+std::uint32_t store_unpitched(PitchEdit& edit, const PitchContour& contour, double source_s);
+
+/// The voiced frames of [from_s, to_s) (source seconds) are enough to re-pitch: at least 3 of them and
+/// a fifth of the frames, or fewer that agree within a semitone. Returns their median pitch.
+[[nodiscard]] std::optional<double> reliable_pitch(const PitchContour& contour, double from_s, double to_s);
+
+struct AddNoteResult {
+    std::uint32_t id = 0;   ///< 0 = nothing added
+    bool pitched = false;   ///< false: no reliable pitch, an unpitched block was added instead
+    std::string message;    ///< why nothing (or only a block) was added
+};
+/// Adds a note over the output span [from_s, to_s) (cut to the gap between the pitched notes around
+/// `from_s`; unpitched blocks under it give way). With a reliable pitch it is a note at `midi` (the
+/// detected pitch when not given); without one it is an unpitched block.
+AddNoteResult add_note(PitchEdit& edit, const PitchContour& contour, double from_s, double to_s,
+                       std::optional<double> midi = std::nullopt);
+
+/// Turns an unpitched block into a note at `midi` (the detected pitch when not given). False, with
+/// the reason in `why`, when the block has no reliable pitch.
+bool convert_to_note(PitchEdit& edit, const PitchContour& contour, std::uint32_t id, std::optional<double> midi,
+                     std::string* why = nullptr);
+
+enum class NoteEdge : std::uint8_t { Start = 0, End };
+/// Moves a note's start or end to the output time `t` WITHOUT moving audio: the note takes in (or
+/// gives back) the audio next to it, and its time map stays as it was. A neighbour sharing the edge
+/// gives up or takes the same audio; an unpitched block in the way is shortened or removed. The
+/// detected pitch is measured again; an edited note keeps the pitch it was moved to. True if changed.
+bool set_note_boundary(PitchEdit& edit, std::uint32_t id, NoteEdge edge, double t,
+                       const PitchContour* contour = nullptr);
+
+/// What survives of the user's edits when a clip is analysed again with other settings.
+struct RebaseResult {
+    PitchEdit edit;                    ///< the new notes, with the edits that still match applied
+    std::size_t kept = 0;              ///< edited notes carried over
+    std::vector<std::uint32_t> lost;   ///< ids (in `old`) of edited notes with no single match
+};
+/// Carries the edits of `old` over to `seed` (a new analysis of the same recording): an edited note
+/// is kept when exactly one new note covers most of it and it covers most of that note; it keeps its
+/// target pitch, modulation, formant, level and its move in time. An edited unpitched block stays a
+/// block where the new notes leave most of it free, else it passes its move and level to the one
+/// new note that matches it the same way.
+/// The scale is kept, the detection comes from `seed`, ids of new notes start at old.next_note_id.
+[[nodiscard]] RebaseResult rebase_edit(const PitchEdit& old, const PitchEdit& seed);
 
 // ---- Curves and the time map (editor overlay and renderer) ---------------------------------------
 

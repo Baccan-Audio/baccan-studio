@@ -213,6 +213,17 @@ const std::map<std::string_view, const char*>& descriptions() {
         {"transpose_semitones", "Semitones"},
         {"trim_silence", "Cut silence at both ends"},
         {"tune_cents", "Fine tuning in cents"},
+        {"tune_analyze.sensitivity", "Note detection: strict, normal (the default) or sensitive"},
+        {"tune_analyze.discard_lost", "Apply new detection settings even if edited notes with no match are lost"},
+        {"tune_add_note.pitch", "Pitch as heard, MIDI number or name (default: the detected pitch)"},
+        {"tune_set_boundary.edge", "start or end of the note"},
+        {"tune_set_boundary.at_s", "New position of the edge, in seconds of the clip's audio"},
+        {"tune_edit_unpitched.block_id", "A stored unpitched block (tune_unpitched lists them)"},
+        {"tune_edit_unpitched.at_s", "A time inside the block, in seconds of the clip's audio"},
+        {"tune_edit_unpitched.convert", "true: turn the block into a note"},
+        {"tune_edit_unpitched.split_at_s", "Split the block here, in seconds of the clip's audio"},
+        {"tune_edit_unpitched.move_s", "Seconds to move the block by"},
+        {"tune_edit_unpitched.pitch", "With convert: pitch as heard, MIDI number or name"},
         {"value", "The new value"},
         {"midi_inject_cc.value", "Controller value 0..127"},
         {"velocity", "1..127"},
@@ -257,6 +268,8 @@ const std::map<std::string_view, std::vector<const char*>>& choices() {
         {"midi_learn_set.target", {"gain_db", "pan", "send_gain", "device_param"}},
         {"midi_learn_start.target", {"gain_db", "pan", "send_gain", "device_param"}},
         {"plugin_load.slot_role", {"instrument", "insert_fx"}},
+        {"tune_analyze.sensitivity", {"strict", "normal", "sensitive"}},
+        {"tune_set_boundary.edge", {"start", "end"}},
     };
     return map;
 }

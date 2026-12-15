@@ -17,6 +17,9 @@ namespace tune = baccan::tune;
 
 namespace {
 
+constexpr const char* kDetectionKeys[] = {"min_note_seconds", "unvoiced_bias", "min_level_db", "split_cents",
+                                          "merge_cents", "edge_extend_seconds", "edge_level_db"};
+
 TuneReply fail(const std::string& code, const std::string& message, const std::string& hint = {}) {
     return {json{{"ok", false}, {"error", {{"code", code}, {"message", message}, {"hint", hint}}}}, true};
 }
@@ -75,6 +78,7 @@ struct Target {
     /// The edit in effect: the clip's own, else the unedited one from the analysis, else null.
     std::shared_ptr<const tune::PitchEdit> edit;
     std::shared_ptr<const tune::PitchEdit> seed;
+    tune::DetectionSettings detection; ///< the clip's (Normal without an edit)
 
     [[nodiscard]] const tune::PitchContour* contour() const {
         return analysis.result != nullptr ? &analysis.result->contour : nullptr;
@@ -91,7 +95,8 @@ std::optional<Target> find_target(std::uint32_t track_id, std::uint32_t clip_id,
     t.clip_id = clip_id;
     t.clip = clip;
     t.map = core::clip_tune_map(*clip, ctx.bus.model().transport.tempo_map());
-    t.analysis = ctx.service.status(clip->audio_buffer, t.map.buffer_scale);
+    t.detection = clip->pitch_edit != nullptr ? clip->pitch_edit->detection : tune::DetectionSettings{};
+    t.analysis = ctx.service.status(clip->audio_buffer, t.map.buffer_scale, t.detection);
     t.seed = t.analysis.result != nullptr ? t.analysis.result->seed : nullptr;
     t.edit = clip->pitch_edit != nullptr ? clip->pitch_edit : t.seed;
     return t;
@@ -158,6 +163,38 @@ json note_json(const Target& t, const tune::EditNote& n, const core::TempoMap& t
     if (n.is_glide) {
         out["glide"] = true;
     }
+    if (n.unpitched) { // audio without a reliable pitch: time and level only
+        out["unpitched"] = true;
+        out["name"] = "unpitched";
+        out["pitch"] = nullptr;
+    }
+    return out;
+}
+
+json block_json(const Target& t, const tune::UnpitchedBlock& b, const core::TempoMap& tempo) {
+    return json{{"block_id", b.id},
+                {"stored", b.stored},
+                {"start_s", b.start_s},
+                {"end_s", b.end_s},
+                {"source_start_s", b.source_start_s},
+                {"source_end_s", b.source_end_s},
+                {"start_beat", t.map.beat_at_source(tempo, b.start_s)},
+                {"end_beat", t.map.beat_at_source(tempo, b.end_s)},
+                {"gain_db", b.gain_db},
+                {"in_clip", b.end_s > t.map.window_start() + 1e-6 && b.start_s < t.map.window_end() - 1e-6}};
+}
+
+json blocks_json(const Target& t, const core::TempoMap& tempo, bool all) {
+    json out = json::array();
+    if (t.edit == nullptr || t.contour() == nullptr) {
+        return out;
+    }
+    for (const tune::UnpitchedBlock& b : tune::unpitched_blocks(*t.contour(), *t.edit)) {
+        json j = block_json(t, b, tempo);
+        if (all || j["in_clip"].get<bool>()) {
+            out.push_back(std::move(j));
+        }
+    }
     return out;
 }
 
@@ -171,6 +208,7 @@ json clip_json(const Target& t, TuneContext& ctx, bool all, const std::vector<st
         {"analysis", analysis_json(t.analysis)},
         {"render", render_json(t, ctx)},
         {"edited", t.clip->pitch_edit != nullptr},
+        {"detection", core::detection_to_json(t.detection)},
         {"time",
          {{"unit", "source seconds"},
           {"clip_window", json::array({t.map.window_start(), t.map.window_end()})},
@@ -193,6 +231,8 @@ json clip_json(const Target& t, TuneContext& ctx, bool all, const std::vector<st
         out["hint"] = "No notes yet: call tune_analyze, then read again until analysis.state is ready.";
     }
     out["notes"] = std::move(notes);
+    // Audio with no note: stored blocks (also in notes, unpitched=true) and found ones (block_id 0).
+    out["unpitched"] = blocks_json(t, tempo, all);
     return out;
 }
 
@@ -259,6 +299,16 @@ TuneReply set_note(const json& args, const Target& t, TuneContext& ctx) {
     for (const std::uint32_t id : ids) {
         if (t.edit->find(id) == nullptr) {
             return fail("unknown_note", "There is no note " + std::to_string(id) + " in this clip.");
+        }
+    }
+    static constexpr std::array<const char*, 9> kPitchFields{
+        "pitch", "offset_cents", "transpose_semitones", "scale_steps", "correction", "drift", "vibrato",
+        "formant_cents", "hard"};
+    for (const std::uint32_t id : ids) {
+        if (t.edit->find(id)->unpitched &&
+            std::any_of(kPitchFields.begin(), kPitchFields.end(), [&](const char* k) { return args.contains(k); })) {
+            return fail("unpitched", "Note " + std::to_string(id) + " is an unpitched block: only its timing and level "
+                        "change.", "Convert it first: tune_edit_unpitched with convert=true (needs a reliable pitch).");
         }
     }
     const auto start = number_arg(args, "start_s");
@@ -342,6 +392,261 @@ TuneReply set_note(const json& args, const Target& t, TuneContext& ctx) {
             return true;
         });
     return changed ? edited_reply(t, ctx, ids) : unchanged(ctx, t);
+}
+
+// ---- Detection settings, audio without a note, boundaries ------------------------------------------
+
+/// A MIDI number or a note name ("A4", "C#3 -20") as heard.
+std::optional<double> pitch_arg(const json& args, const char* key, bool& bad) {
+    bad = false;
+    const auto it = args.find(key);
+    if (it == args.end()) {
+        return std::nullopt;
+    }
+    std::optional<double> pitch;
+    if (it->is_number()) {
+        const double v = it->get<double>();
+        pitch = v >= 0.0 && v <= 127.0 ? std::optional<double>(v) : std::nullopt;
+    } else if (it->is_string()) {
+        pitch = tune::parse_note_name(it->get<std::string>());
+    }
+    bad = !pitch.has_value();
+    return pitch;
+}
+
+/// `<name>_s` (source seconds) or `<name>_beat` (timeline beats).
+std::optional<double> time_arg(const json& args, const std::string& name, const Target& t, TuneContext& ctx) {
+    if (const auto v = number_arg(args, (name + "_s").c_str())) {
+        return v;
+    }
+    if (const auto beat = number_arg(args, (name + "_beat").c_str())) {
+        return t.map.source_at_beat(ctx.bus.model().transport.tempo_map(), *beat);
+    }
+    return std::nullopt;
+}
+
+/// The detection settings a call asks for (`sensitivity` and / or `detection`), nullopt = none given.
+std::optional<tune::DetectionSettings> detection_arg(const json& args, const Target& t, std::string& error) {
+    const auto sens = args.find("sensitivity");
+    const auto det = args.find("detection");
+    if (sens == args.end() && det == args.end()) {
+        return std::nullopt;
+    }
+    tune::DetectionSettings out = t.detection;
+    if (sens != args.end()) {
+        const auto p = sens->is_string() ? tune::parse_detection_preset(sens->get<std::string>()) : std::nullopt;
+        if (!p.has_value() || *p == tune::DetectionPreset::Custom) {
+            error = "sensitivity must be strict, normal or sensitive";
+            return std::nullopt;
+        }
+        out = tune::detection_preset(*p);
+    }
+    if (det != args.end()) {
+        if (!det->is_object()) {
+            error = "detection must be an object (preset, min_note_seconds, unvoiced_bias, min_level_db, split_cents, "
+                    "merge_cents, edge_extend_seconds, edge_level_db)";
+            return std::nullopt;
+        }
+        for (const auto& [key, value] : det->items()) {
+            const bool known = key == "preset" || std::any_of(std::begin(kDetectionKeys), std::end(kDetectionKeys),
+                                                              [&](const char* k) { return key == k; });
+            if (!known || (key != "preset" && !value.is_number())) {
+                error = "unknown or non-numeric detection setting: " + key;
+                return std::nullopt;
+            }
+        }
+        out = core::detection_from_json(*det, out);
+    }
+    return tune::clamp(out);
+}
+
+TuneReply analyze_reply(const json& args, const Target& t, TuneContext& ctx) {
+    std::string error;
+    const auto wanted = detection_arg(args, t, error);
+    if (!error.empty()) {
+        return fail("bad_request", error);
+    }
+    const bool force = bool_arg(args, "force");
+    const std::string poll = "baccan://tune/" + std::to_string(t.track_id) + "/" + std::to_string(t.clip_id);
+    if (!wanted.has_value() || *wanted == t.detection) {
+        const audio::TuneStatus s = ctx.service.request(t.clip->audio_buffer, t.map.buffer_scale, force, t.detection);
+        json out{{"ok", s.state != audio::TuneState::Failed}, {"track_id", t.track_id}, {"clip_id", t.clip_id},
+                 {"analysis", analysis_json(s)}, {"detection", core::detection_to_json(t.detection)},
+                 {"next", "Poll " + poll + " until analysis.state is ready."}};
+        if (s.result != nullptr) {
+            out["note_count"] = s.result->seed->notes.size();
+        }
+        if (s.state == audio::TuneState::Failed) {
+            out["error"] = {{"code", "analysis_failed"}, {"message", s.error}, {"hint", ""}};
+        }
+        return {std::move(out), s.state == audio::TuneState::Failed};
+    }
+    // Other settings: analyse with them in the background, apply once ready (a second call).
+    const audio::TuneStatus s = ctx.service.request(t.clip->audio_buffer, t.map.buffer_scale, force, *wanted);
+    if (s.state == audio::TuneState::Failed) {
+        return fail("analysis_failed", s.error.empty() ? std::string("The analysis failed.") : s.error);
+    }
+    if (s.state != audio::TuneState::Ready || s.result == nullptr) {
+        return {json{{"ok", true},
+                     {"track_id", t.track_id},
+                     {"clip_id", t.clip_id},
+                     {"applied", false},
+                     {"analysis", analysis_json(s)},
+                     {"detection", core::detection_to_json(*wanted)},
+                     {"next", "Analysing with these settings in the background (tune_cancel stops it). Call tune_analyze "
+                              "again with the same settings once it is ready to apply them."}},
+                false};
+    }
+    tune::RebaseResult r;
+    if (t.clip->pitch_edit != nullptr) {
+        r = tune::rebase_edit(*t.clip->pitch_edit, *s.result->seed);
+    } else {
+        r.edit = *s.result->seed;
+    }
+    if (!r.lost.empty() && !bool_arg(args, "discard_lost")) {
+        json out = fail("edits_lost",
+                        std::to_string(r.lost.size()) + " edited note(s) have no match in the new notes and would be "
+                        "lost; nothing was changed.",
+                        "Pass discard_lost=true to apply anyway (undoable), or keep the current settings.")
+                       .payload;
+        out["lost_note_ids"] = r.lost;
+        out["kept"] = r.kept;
+        return {std::move(out), true};
+    }
+    const std::size_t before = t.edit != nullptr ? t.edit->notes.size() : 0;
+    if (!ctx.bus.set_pitch_detection(t.track_id, t.clip_id, std::make_shared<const tune::PitchEdit>(r.edit))) {
+        return unchanged(ctx, t);
+    }
+    return edited_reply(t, ctx, {},
+                        {{"applied", true}, {"kept", r.kept}, {"lost_note_ids", r.lost},
+                         {"notes_before", before}, {"note_count", r.edit.notes.size()}});
+}
+
+TuneReply add_note_reply(const json& args, const Target& t, TuneContext& ctx) {
+    const auto from = time_arg(args, "start", t, ctx);
+    const auto to = time_arg(args, "end", t, ctx);
+    if (!from || !to) {
+        return fail("bad_request", "start_s and end_s (source seconds) or start_beat and end_beat are required");
+    }
+    bool bad = false;
+    const auto pitch = pitch_arg(args, "pitch", bad);
+    if (bad) {
+        return fail("bad_request", "pitch must be a MIDI number (0..127) or a note name such as \"A4\"");
+    }
+    if (t.contour() == nullptr) {
+        return not_analysed(t);
+    }
+    const std::optional<double> midi =
+        pitch.has_value() ? std::optional<double>(*pitch - t.map.transpose_semitones) : std::nullopt;
+    const tune::AddNoteResult r = ctx.bus.add_pitch_note(t.track_id, t.clip_id, t.seed, *t.contour(), *from, *to, midi);
+    if (r.id == 0) {
+        const core::TrackModel* trk = ctx.bus.model().find_track(t.track_id);
+        if (trk != nullptr && trk->frozen) {
+            return unchanged(ctx, t);
+        }
+        return fail("not_added", r.message.empty() ? std::string("No note could be added there.") : r.message);
+    }
+    json extra{{"note_id", r.id}, {"pitched", r.pitched}};
+    if (!r.message.empty()) {
+        extra["message"] = r.message;
+    }
+    return edited_reply(t, ctx, {r.id}, std::move(extra));
+}
+
+TuneReply boundary_reply(const json& args, const Target& t, TuneContext& ctx) {
+    const auto note = uint_arg(args, "note_id");
+    const auto at = time_arg(args, "at", t, ctx);
+    const auto edge = args.find("edge");
+    if (!note || !at || edge == args.end() || !edge->is_string() ||
+        (edge->get<std::string>() != "start" && edge->get<std::string>() != "end")) {
+        return fail("bad_request", "note_id, edge (\"start\" or \"end\") and at_s (or at_beat) are required");
+    }
+    if (t.edit->find(*note) == nullptr) {
+        return fail("unknown_note", "There is no note " + std::to_string(*note) + " in this clip.");
+    }
+    const tune::NoteEdge e = edge->get<std::string>() == "start" ? tune::NoteEdge::Start : tune::NoteEdge::End;
+    if (!ctx.bus.set_pitch_note_boundary(t.track_id, t.clip_id, t.seed, *note, e, *at, t.contour())) {
+        return unchanged(ctx, t);
+    }
+    return edited_reply(t, ctx, {*note});
+}
+
+TuneReply edit_unpitched_reply(const json& args, const Target& t, TuneContext& ctx) {
+    if (t.contour() == nullptr) {
+        return not_analysed(t);
+    }
+    const auto id = uint_arg(args, "block_id");
+    const auto at = number_arg(args, "at_s");
+    if ((!id || *id == 0) && !at) {
+        return fail("bad_request", "block_id (a stored block) or at_s (a time inside the block) is required");
+    }
+    const std::vector<tune::UnpitchedBlock> blocks = tune::unpitched_blocks(*t.contour(), *t.edit);
+    const tune::UnpitchedBlock* block = nullptr;
+    for (const tune::UnpitchedBlock& b : blocks) {
+        if ((id && *id != 0 && b.id == *id) || (!(id && *id != 0) && at && *at >= b.start_s && *at < b.end_s)) {
+            block = &b;
+        }
+    }
+    if (block == nullptr) {
+        return fail("unknown_block", "There is no unpitched block there.",
+                    "tune_get_notes lists them under unpitched (block_id 0 = not stored yet: address it with at_s).");
+    }
+    const auto move = number_arg(args, "move_s");
+    const auto gain = number_arg(args, "gain_db");
+    const auto split = number_arg(args, "split_at_s");
+    const bool convert = bool_arg(args, "convert");
+    bool bad = false;
+    const auto pitch = pitch_arg(args, "pitch", bad);
+    if (bad) {
+        return fail("bad_request", "pitch must be a MIDI number (0..127) or a note name such as \"A4\"");
+    }
+    if (pitch && !convert) {
+        return fail("unpitched", "An unpitched block has no pitch to set.", "Add convert=true to make it a note.");
+    }
+    if (!move && !gain && !split && !convert) {
+        return fail("bad_request", "Give move_s, gain_db, split_at_s and / or convert.");
+    }
+    const double source_mid = 0.5 * (block->source_start_s + block->source_end_s);
+    std::uint32_t stored = block->id;
+    std::uint32_t created = 0;
+    std::string why;
+    const std::optional<double> midi =
+        pitch.has_value() ? std::optional<double>(*pitch - t.map.transpose_semitones) : std::nullopt;
+    const bool changed = ctx.bus.edit_pitch(t.track_id, t.clip_id, t.seed, "Edit Unpitched Audio", [&](tune::PitchEdit& edit) {
+        stored = tune::store_unpitched(edit, *t.contour(), source_mid);
+        if (stored == 0) {
+            return false;
+        }
+        if (gain) {
+            edit.find(stored)->gain_db = static_cast<float>(*gain);
+        }
+        if (move) {
+            (void)tune::move_notes(edit, {stored}, *move);
+        }
+        if (convert && !tune::convert_to_note(edit, *t.contour(), stored, midi, &why)) {
+            return false;
+        }
+        if (split) {
+            created = tune::split_note(edit, stored, *split, t.contour());
+        }
+        tune::sanitize(edit);
+        return true;
+    });
+    if (!why.empty()) {
+        return fail("no_pitch", why, "It can still be moved, split and changed in level.");
+    }
+    if (!changed) {
+        return unchanged(ctx, t);
+    }
+    json extra{{"block_id", stored}, {"converted", convert}};
+    if (created != 0) {
+        extra["new_block_id"] = created;
+    }
+    std::vector<std::uint32_t> ids{stored};
+    if (created != 0) {
+        ids.push_back(created);
+    }
+    return edited_reply(t, ctx, ids, std::move(extra));
 }
 
 // ---- Harmony (stage 5) ---------------------------------------------------------------------------
@@ -632,11 +937,51 @@ void append_tune_tools(json& tools) {
     const json ids{{"type", "array"}, {"items", integer}};
     const json text{{"type", "string"}};
     const json boolean{{"type", "boolean"}};
+    const json detection{
+        {"type", "object"},
+        {"description", "Advanced detection settings (each optional): preset (strict|normal|sensitive), "
+                        "min_note_seconds 0.02..0.5, unvoiced_bias 0.005..4 (lower = more audio counts as sung; it "
+                        "starts to matter below about 0.05), min_level_db -90..-20, split_cents 20..300, merge_cents "
+                        "10..290, edge_extend_seconds 0..0.2, edge_level_db 3..40."}};
     tools.push_back(tool("tune_analyze",
         "Baccan Tune: starts the background pitch analysis (monophonic voice / bass / lead) of an audio clip and returns "
         "at once. Poll baccan://tune/{track_id}/{clip_id} until analysis.state is ready. Results are cached; "
-        "force re-analyses. Does not change the project.",
-        {{"force", boolean}}, json::array()));
+        "force re-analyses. Without settings it does not change the project. With sensitivity (strict | normal | "
+        "sensitive; normal = the default detection) and / or detection, the clip is analysed with those settings in "
+        "the background; call again with the same settings once ready to apply them (one undo step, saved with the "
+        "project). Edited notes that still match keep their edits; if some would be lost nothing changes (error "
+        "edits_lost with lost_note_ids) unless discard_lost=true.",
+        {{"force", boolean}, {"sensitivity", text}, {"detection", detection}, {"discard_lost", boolean}},
+        json::array()));
+    tools.push_back(tool("tune_add_note",
+        "Baccan Tune \"add note\": a new note over start_s..end_s (source seconds as in tune_get_notes; or "
+        "start_beat..end_beat), cut to the gap between the notes around start_s; unpitched blocks under it give way. "
+        "pitch (MIDI number or name, as heard) sets its pitch, else the detected one. Where the audio has no reliable "
+        "pitch an unpitched block is added instead (pitched=false, message says so): it can be moved, split and "
+        "changed in level only. One undo step.",
+        {{"start_s", number}, {"end_s", number}, {"start_beat", number}, {"end_beat", number},
+         {"pitch", {{"type", json::array({"number", "string"})}}}},
+        json::array()));
+    tools.push_back(tool("tune_set_boundary",
+        "Baccan Tune: moves a note's start or end (edge) to at_s (source seconds) or at_beat WITHOUT moving audio: the "
+        "note takes in or gives back the audio next to it (e.g. the consonant before a syllable), so later moves and "
+        "pitch changes include it. A note sharing that edge gives the audio up (or takes it); an unpitched block in "
+        "the way is shortened. Not the same as tune_set_note start_s / end_s, which stretch audio. One undo step.",
+        {{"note_id", integer}, {"edge", text}, {"at_s", number}, {"at_beat", number}},
+        json::array({"note_id", "edge"})));
+    tools.push_back(tool("tune_unpitched",
+        "Baccan Tune: the clip's unpitched blocks, audible audio with no note (short or spoken words, consonants, "
+        "breaths): block_id (0 = found but not stored yet), start_s / end_s, beats, gain_db. all=true includes "
+        "blocks outside the part the clip plays. Read only.",
+        {{"all", boolean}}, json::array()));
+    tools.push_back(tool("tune_edit_unpitched",
+        "Baccan Tune: edits one unpitched block, given by block_id or by at_s (a time inside it): move_s moves it in "
+        "time (as far as its neighbours allow), gain_db sets its level, split_at_s cuts it in two, convert=true turns "
+        "it into a note (with pitch, else the detected one; refused with no_pitch when it has no reliable pitch). "
+        "No pitch change otherwise. One undo step.",
+        {{"block_id", integer}, {"at_s", number}, {"move_s", number}, {"gain_db", number}, {"split_at_s", number},
+         {"convert", boolean}, {"pitch", {{"type", json::array({"number", "string"})}}}},
+        json::array()));
     tools.push_back(tool("tune_get_notes",
         "Baccan Tune: the notes of an audio clip (detected pitch, edits, times in source seconds and timeline beats). "
         "all=true includes notes outside the part the clip plays. render.up_to_date says whether playback already "
@@ -673,8 +1018,9 @@ void append_tune_tools(json& tools) {
         "Baccan Tune: restores note_ids to the detected pitch and timing; without note_ids removes every pitch edit "
         "of the clip (notes come from the analysis again). One undo step.",
         {{"note_ids", ids}}, json::array()));
-    tools.push_back(tool("tune_cancel", "Baccan Tune: cancels the clip's queued or running analysis.",
-        json::object(), json::array()));
+    tools.push_back(tool("tune_cancel",
+        "Baccan Tune: cancels the clip's queued or running analysis, also one started with other detection settings.",
+        {{"sensitivity", text}, {"detection", detection}}, json::array()));
     tools.push_back(tool("tune_suggest_harmony",
         "Baccan Tune: what to base harmony voices of a clip on (read only): the suggested key (from the project's "
         "MIDI, else the clip's scale, else the melody), the other candidates, the chords the voices would follow, the "
@@ -716,10 +1062,11 @@ json tune_resource_entry() {
 }
 
 bool is_tune_tool(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 12> kTools{
+    static constexpr std::array<std::string_view, 16> kTools{
         "tune_analyze", "tune_get_notes", "tune_set_note",        "tune_split_note",     "tune_merge_notes",
         "tune_correct", "tune_reset",     "tune_cancel",          "tune_open_editor",    "tune_suggest_harmony",
-        "tune_create_harmony", "tune_send_to_vocoder"};
+        "tune_create_harmony", "tune_send_to_vocoder", "tune_add_note", "tune_set_boundary", "tune_unpitched",
+        "tune_edit_unpitched"};
     return std::find(kTools.begin(), kTools.end(), name) != kTools.end();
 }
 
@@ -737,21 +1084,22 @@ TuneReply call_tune_tool(const std::string& name, const json& arguments, TuneCon
     const Target& t = *target;
 
     if (name == "tune_analyze") {
-        const audio::TuneStatus s = ctx.service.request(t.clip->audio_buffer, t.map.buffer_scale, bool_arg(args, "force"));
-        json out{{"ok", s.state != audio::TuneState::Failed}, {"track_id", t.track_id}, {"clip_id", t.clip_id},
-                 {"analysis", analysis_json(s)},
-                 {"next", "Poll baccan://tune/" + std::to_string(t.track_id) + "/" + std::to_string(t.clip_id) +
-                              " until analysis.state is ready."}};
-        if (s.result != nullptr) {
-            out["note_count"] = s.result->seed->notes.size();
-        }
-        return {std::move(out), s.state == audio::TuneState::Failed};
+        return analyze_reply(args, t, ctx);
     }
     if (name == "tune_get_notes") {
         return {clip_json(t, ctx, bool_arg(args, "all")), false};
     }
     if (name == "tune_cancel") {
-        if (!ctx.service.cancel(t.clip->audio_buffer, t.map.buffer_scale)) {
+        // The clip's analysis, or one started with other detection settings (tune_analyze).
+        bool any = ctx.service.cancel(t.clip->audio_buffer, t.map.buffer_scale, t.detection);
+        for (int p = 0; p < tune::kDetectionPresetCount - 1; ++p) {
+            any = ctx.service.cancel(t.clip->audio_buffer, t.map.buffer_scale,
+                                     tune::detection_preset(static_cast<tune::DetectionPreset>(p))) || any;
+        }
+        if (std::string error; const auto wanted = detection_arg(args, t, error)) {
+            any = ctx.service.cancel(t.clip->audio_buffer, t.map.buffer_scale, *wanted) || any;
+        }
+        if (!any) {
             return fail("not_cancellable", "No analysis of this clip is queued or running.");
         }
         return {json{{"ok", true}, {"track_id", t.track_id}, {"clip_id", t.clip_id}}, false};
@@ -790,6 +1138,24 @@ TuneReply call_tune_tool(const std::string& name, const json& arguments, TuneCon
     }
     if (name == "tune_set_note") {
         return set_note(args, t, ctx);
+    }
+    if (name == "tune_add_note") {
+        return add_note_reply(args, t, ctx);
+    }
+    if (name == "tune_set_boundary") {
+        return boundary_reply(args, t, ctx);
+    }
+    if (name == "tune_unpitched") {
+        json out{{"ok", true}, {"track_id", t.track_id}, {"clip_id", t.clip_id},
+                 {"analysis", analysis_json(t.analysis)},
+                 {"unpitched", blocks_json(t, ctx.bus.model().transport.tempo_map(), bool_arg(args, "all"))}};
+        if (t.contour() == nullptr) {
+            out["hint"] = "The pitch curve is not loaded: call tune_analyze and wait until analysis.state is ready.";
+        }
+        return {std::move(out), false};
+    }
+    if (name == "tune_edit_unpitched") {
+        return edit_unpitched_reply(args, t, ctx);
     }
     if (name == "tune_split_note") {
         const auto note = uint_arg(args, "note_id");

@@ -676,7 +676,8 @@ struct RenderPlan::Builder {
     void find_untouched() {
         const double hop = rec.hop_frames();
         for (const EditNote& n : edit.notes) {
-            if (n.is_moved() || n.gain_db != 0.0F || n.formant_cents != 0.0F) {
+            // Unpitched blocks are audio between notes as far as the pitch is concerned.
+            if (n.unpitched || n.is_moved() || n.gain_db != 0.0F || n.formant_cents != 0.0F) {
                 continue;
             }
             const double from = rec.frame_of_source(n.source_start_s);

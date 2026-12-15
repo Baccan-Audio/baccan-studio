@@ -156,6 +156,11 @@ assistant or `tools/baccan_ctl.py`. The [user guide](USER_GUIDE.md) explains eac
 | [Pitch tool](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+1` *(in the panel)* | Pitch Editor: tool buttons | Drag notes up and down. | `tune_set_note` |
 | [Time tool](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+2` *(in the panel)* | Pitch Editor: tool buttons | Drag notes in time and stretch them. | `tune_set_note` |
 | [Split tool](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+3` *(in the panel)* | Pitch Editor: tool buttons | Click a note to split it. | `tune_split_note` |
+| [Boundary tool](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+4` *(in the panel)* | Pitch Editor: tool buttons | Drag where a note starts or ends without moving audio. | `tune_set_boundary` |
+| [Add note tool](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+5` *(in the panel)* | Pitch Editor: tool buttons | Drag over audio that has no note to add one. | `tune_add_note` |
+| [Note detection](USER_GUIDE.md#39-editing-pitch-baccan-tune) |  | Pitch Editor: Detection button | How eagerly notes are found: Strict, Normal or Sensitive, or advanced settings, per clip. | `tune_analyze` |
+| [Edit unpitched audio](USER_GUIDE.md#39-editing-pitch-baccan-tune) |  | Pitch Editor: hatched blocks | Move, split or change the level of audio that has no note (spoken words, consonants, breaths). | `tune_edit_unpitched` |
+| [Convert to note](USER_GUIDE.md#39-editing-pitch-baccan-tune) |  | Pitch Editor: right-click → Convert to note | Turns the selected unpitched block into a note, when it has a reliable pitch. | `tune_edit_unpitched` |
 | [Zoom to fit](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+0` *(in the panel)* | Pitch Editor: right-click | Shows the whole clip. |  |
 | [Hear the selection](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Enter` *(in the panel)* | Pitch Editor: right-click → Hear | Plays the selected notes alone; Shift+Enter plays them in the mix. |  |
 | [Select all notes](USER_GUIDE.md#39-editing-pitch-baccan-tune) | `Ctrl+A` *(in the panel)* | Pitch Editor: right-click → Select all | Selects every note of the clip. |  |

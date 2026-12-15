@@ -316,6 +316,21 @@ std::vector<CommandInfo> make_catalog() {
           "Drag notes in time and stretch them.", "tool time stretch", kGuideTune, "tune_set_note");
     b.add("tune.tool_split", "Split tool", "Pitch Editor: tool buttons", "Ctrl+3", kPanel, "pitch_editor",
           "Click a note to split it.", "tool split cut", kGuideTune, "tune_split_note");
+    b.add("tune.tool_boundary", "Boundary tool", "Pitch Editor: tool buttons", "Ctrl+4", kPanel, "pitch_editor",
+          "Drag where a note starts or ends without moving audio.", "tool boundary edge onset consonant note start end",
+          kGuideTune, "tune_set_boundary");
+    b.add("tune.tool_add", "Add note tool", "Pitch Editor: tool buttons", "Ctrl+5", kPanel, "pitch_editor",
+          "Drag over audio that has no note to add one.", "tool add note new draw missing syllable", kGuideTune,
+          "tune_add_note");
+    b.add("tune.detection", "Note detection", "Pitch Editor: Detection button", "", kNone, "pitch_editor",
+          "How eagerly notes are found: Strict, Normal or Sensitive, or advanced settings, per clip.",
+          "sensitivity detection analyse missing notes short syllables strict sensitive", kGuideTune, "tune_analyze");
+    b.add("tune.unpitched", "Edit unpitched audio", "Pitch Editor: hatched blocks", "", kNone, "pitch_editor",
+          "Move, split or change the level of audio that has no note (spoken words, consonants, breaths).",
+          "unpitched no pitch spoken word consonant breath block move", kGuideTune, "tune_edit_unpitched");
+    b.add("tune.convert", "Convert to note", "Pitch Editor: right-click → Convert to note", "", kNone,
+          "pitch_editor", "Turns the selected unpitched block into a note, when it has a reliable pitch.",
+          "convert unpitched note pitch", kGuideTune, "tune_edit_unpitched");
     b.add("tune.zoom_fit", "Zoom to fit", "Pitch Editor: right-click", "Ctrl+0", kPanel, "pitch_editor",
           "Shows the whole clip.", "zoom fit view all", kGuideTune, "");
     b.add("tune.hear", "Hear the selection", "Pitch Editor: right-click → Hear", "Enter", kPanel, "pitch_editor",

@@ -519,7 +519,7 @@ public:
     // one clip merge into one undo step (drags and sliders; call `break_coalescing` on release).
     using PitchSeed = std::shared_ptr<const tune::PitchEdit>;
     using PitchMutation = std::function<bool(tune::PitchEdit&)>;
-    enum class PitchGesture : std::uint8_t { None = 0, Notes, Scale, Correct };
+    enum class PitchGesture : std::uint8_t { None = 0, Notes, Scale, Correct, Boundary };
     bool edit_pitch(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
                     std::string description, const PitchMutation& mutate,
                     PitchGesture coalesce = PitchGesture::None);
@@ -545,8 +545,31 @@ public:
     /// Puts `note_ids` (empty = all) back to the detected pitch and timing.
     bool reset_pitch_notes(std::uint32_t track_id, std::uint32_t clip_id,
                            const std::vector<std::uint32_t>& note_ids);
-    /// Removes the clip's pitch edit altogether (notes are taken from the analysis again).
+    /// Removes the clip's pitch edit altogether (notes are taken from the analysis again, with the
+    /// Normal detection settings).
     bool clear_pitch_edit(std::uint32_t track_id, std::uint32_t clip_id);
+    /// Replaces the clip's edit by `edit`: the result of analysing it again with other detection
+    /// settings (`tune::rebase_edit`), which carries those settings. "Change Note Detection".
+    bool set_pitch_detection(std::uint32_t track_id, std::uint32_t clip_id,
+                             std::shared_ptr<const tune::PitchEdit> edit);
+    /// Stores the audio without a note at `source_s` as an unpitched block, so it can be edited;
+    /// returns its id (also when it was stored already; 0 = no such audio). With `coalesce` it joins
+    /// the undo step of the drag that follows.
+    std::uint32_t store_unpitched_block(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                        const tune::PitchContour& contour, double source_s,
+                                        PitchGesture coalesce = PitchGesture::None);
+    /// "Add note" over the output span [from_s, to_s) (tune::add_note); `result.id` 0 = refused.
+    tune::AddNoteResult add_pitch_note(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                       const tune::PitchContour& contour, double from_s, double to_s,
+                                       std::optional<double> midi = std::nullopt);
+    /// Turns an unpitched block into a note (tune::convert_to_note); `why` says why not.
+    bool convert_unpitched_block(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                 const tune::PitchContour& contour, std::uint32_t block_id,
+                                 std::optional<double> midi = std::nullopt, std::string* why = nullptr);
+    /// Moves a note's start or end without moving audio (tune::set_note_boundary).
+    bool set_pitch_note_boundary(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                 std::uint32_t note_id, tune::NoteEdge edge, double t,
+                                 const tune::PitchContour* contour = nullptr, bool coalesce = false);
 
     // ---- Automation Lanes (M6) ----------------------------------------------------------------
     std::uint32_t create_automation_lane(std::uint32_t track_id, AutomationTargetKind target_kind,

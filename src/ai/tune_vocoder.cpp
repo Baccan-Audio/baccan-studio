@@ -27,7 +27,7 @@ std::vector<core::MidiNote> vocoder_notes(const core::ClipModel& clip, const cor
     for (const tune::EditNote& n : edit.notes) {
         const double from = std::max(n.start_s, map.window_start());
         const double to = std::min(n.end_s, map.window_end());
-        if (to - from <= 1e-6 || n.gain_db <= tune::kMinNoteGainDb) {
+        if (to - from <= 1e-6 || n.unpitched || n.gain_db <= tune::kMinNoteGainDb) {
             continue;
         }
         const double heard = tune::target_midi(n, edit.scale, map.transpose_semitones) + map.transpose_semitones +

@@ -216,6 +216,7 @@ add_executable(baccan_tune_tests
     tune/test_edit.cpp
     tune/test_render.cpp
     tune/test_harmony.cpp
+    tune/test_detection.cpp
     isolated_user_dirs.cpp
 )
 target_include_directories(baccan_tune_tests PRIVATE tune)
@@ -226,6 +227,10 @@ catch_discover_tests(baccan_tune_tests PROPERTIES LABELS "tune")
 add_executable(baccan_tune_render_report EXCLUDE_FROM_ALL ../tools/tune_render_report.cpp)
 target_include_directories(baccan_tune_render_report PRIVATE tune)
 target_link_libraries(baccan_tune_render_report PRIVATE baccan_tune baccan::warnings)
+
+add_executable(baccan_tune_detection_report EXCLUDE_FROM_ALL ../tools/tune_detection_report.cpp)
+target_include_directories(baccan_tune_detection_report PRIVATE tune)
+target_link_libraries(baccan_tune_detection_report PRIVATE baccan_tune baccan::warnings)
 
 add_executable(baccan_tune_report EXCLUDE_FROM_ALL ../tools/tune_report.cpp)
 target_include_directories(baccan_tune_report PRIVATE tune)
