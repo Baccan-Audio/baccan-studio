@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- **Headless use and ARM64.** [docs/HEADLESS.md](docs/HEADLESS.md): make, save and render a song with no
+  window and no sound card (`--mcp-stdio`, `tools/baccan_ctl.py --headless`), and build on aarch64
+  (Raspberry Pi 5) in a Debian trixie container (`packaging/docker/Dockerfile.build`). Example and ctest
+  `tools/headless_song.py` (drums, bass and lead rendered to WAV and checked). `baccan_ctl.py` finds an
+  installed `baccan-studio` (`$BACCAN_BINARY`, `PATH`), keeps a headless session's stderr with `--log FILE`
+  and says when that session ended instead of "Empty response".
+
 - **Baccan Tune: missing notes and audio without a note.** Note detection per clip (**Detection**
   in the Pitch Editor): Strict, Normal (unchanged) or Sensitive, and Advanced settings, analysed in
   the background and applied in one undo step, keeping the edits that still match (Baccan asks before
@@ -70,6 +77,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - New screenshots of the current interface in the README and on the website (and its social card),
   taken from the Scrapyard Orbit demo song by `tools/take_screenshots.py`, offscreen and silent.
   `BACCAN_PIANO_ROLL=<track>:<clip>` opens a clip in the Piano Roll for such scripted runs.
+
+### Fixed
+
+- VST3 bundles load the binary for the CPU Baccan runs on (`Contents/aarch64-linux` on ARM64), no longer
+  always `Contents/x86_64-linux`.
+- ARM64 renders match x86_64 ones: the build no longer lets the compiler fuse multiply-adds
+  (`-ffp-contract=off`), which put the Baccan Limiter's ceiling one float step too high on aarch64.
 
 ## [0.1.0] - 2026-12-09
 

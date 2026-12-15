@@ -29,6 +29,7 @@
 | [SETTINGS.md](SETTINGS.md) | Settings window: audio/MIDI backend, plugins + Wine/yabridge, MCP transports (HTTP), UI, library |
 | [FLP_IMPORT.md](FLP_IMPORT.md) | FL Studio `.flp` import: mapping, limits, file-format notes |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | System dependencies, build, tests, tooling, CI |
+| [HEADLESS.md](HEADLESS.md) | Headless use (no window, no sound card): make, save and render a song from a script or an AI agent; ARM64 / Raspberry Pi build in Docker; limits |
 | [PUBLICATION_AUDIT.md](PUBLICATION_AUDIT.md) | Fresh setup, release hardening, tracked files and remaining publication checks |
 | [AUDIT.md](AUDIT.md) | Pre-publication audit: what was checked and fixed, and what is still open |
 | [AUDIT_2.md](AUDIT_2.md) | Second pre-publication audit (27 November 2026): findings by severity, what was run, what is still open |

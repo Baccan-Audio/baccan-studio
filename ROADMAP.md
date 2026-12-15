@@ -3,7 +3,7 @@
 > **Living document.** Update it in every PR that completes (or changes) an item.
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-12-09 · **Released:** `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
+**Last updated:** 2026-12-15 · **Released:** `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
 
 ## Legend
 
@@ -880,3 +880,12 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 - [x] MCP `lyrics_*`, CLI `lyrics`, command catalogue and user guide, tests (`tests/core/test_lyrics.cpp`, MCP audit, MCP song)
 - [ ] Checked by hand while singing (readability, tap sync timing)
 - [ ] Per-word (karaoke) timing; lyrics in exported videos
+
+## Headless use and ARM64 (0.2, unreleased)
+
+- [x] Build and test on aarch64 (Raspberry Pi 5, Debian trixie container `packaging/docker/Dockerfile.build`): no warnings under `-Werror`, 907 / 907 CTest
+- [x] Portability fixes: VST3 bundles read `Contents/<this CPU>-linux` (`Vst3Host::kBundleArchDir`); `-ffp-contract=off` so aarch64 computes the same samples as x86_64 (the Baccan Limiter's ceiling was one float step high)
+- [x] Headless workflow documented ([docs/HEADLESS.md](docs/HEADLESS.md)): `--mcp-stdio`, `baccan_ctl.py --headless` (`$BACCAN_BINARY`, `PATH`, `--log`), example and ctest `tools/headless_song.py` (a song made, saved and rendered with no window or sound card, checked not silent)
+- [ ] An optional build without SDL3 / OpenGL / Vulkan for servers (needs the project host split out of `ui::ProjectWorkflow`, see D-029)
+- [ ] Native aarch64 third-party CLAP / VST3 plugins tried on the Pi (only the built-in devices so far)
+- [ ] ARM64 in CI and an aarch64 AppImage
