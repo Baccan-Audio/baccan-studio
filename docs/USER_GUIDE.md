@@ -610,6 +610,11 @@ freeze, bounce, stem and *Save as sample*. They never change the original audio.
   you picked, or free; `Shift` is fine adjustment, `Alt` free. Double-click a note to put it on the
   scale. **Time** (`Ctrl+2`): drag notes sideways. In both, drag a note's **edges** to change where it
   starts or ends (a touching neighbour follows). **Split** (`Ctrl+3`): click to cut a note.
+- **Boundary** (`Ctrl+4`): drag where a note starts or ends **without moving audio**: the note takes in
+  (or gives back) the audio next to it, for example the "s" before a syllable, so it moves and changes
+  pitch with it. A note that shares the edge gives that audio up. (Dragging an edge with Pitch or Time
+  stretches the audio instead.) **Add** (`Ctrl+5`): drag over audio that has no note to add one, at
+  the pitch where you start.
 - Select with a click, `Ctrl` / `Shift`+click or a box on empty space.
 - **Preview** (top bar): clicking a note, or dragging it up and down, plays it. *Voice* plays the note
   itself at its new pitch, *tone* a plain reference tone at the target pitch, *off* nothing. While the
@@ -629,11 +634,29 @@ freeze, bounce, stem and *Save as sample*. They never change the original audio.
 - Wheel: scroll; `Shift`+wheel: sideways; `Ctrl`+wheel: zoom in time; `Ctrl+Shift` (or `Alt`)+wheel:
   zoom in pitch; middle-drag: pan; `Ctrl+0`: show the whole clip.
 
+#### Missing notes and audio without a note
+
+Short, quiet or half-spoken words can come out with **no note**. They are not lost:
+
+- Audible audio without a note is drawn as a **hatched block** marked *no pitch*. Click it to select
+  it, drag it to move it in time (for example a little earlier), split it with the Split tool, set its
+  level in the inspector. It is never re-pitched: correction, styles and harmony leave it alone.
+  *Convert to note* (right-click or inspector) turns it into a note when it has a clear pitch.
+- **Detection: Normal** (top bar) sets how eagerly this clip's notes are found: **Strict** (fewer,
+  safer notes), **Normal** (as always) or **Sensitive** (short, quiet and half-spoken words too), and
+  under **Advanced** the minimum note length, how easily audio counts as sung, the quietest level,
+  where notes split and merge, and how far a note reaches into the audio around it (each with a tip;
+  *Reset* goes back to Normal). The clip is analysed again in the background (progress bar,
+  *Cancel*), then the new notes replace the old ones in one undo step. Your edits stay on the notes
+  that still match; if some would be lost, Baccan asks first and lists them. The setting is saved with
+  the project; projects saved before open as Normal and sound the same.
+
 | In the Pitch Editor | Action |
 |---------------------|--------|
 | `Up` / `Down` (`Shift`: 10 cents) | Move the selected notes by a step |
 | `Left` / `Right` | Previous / next note |
 | `Alt+Left` / `Alt+Right` | Move in time by 10 ms |
+| `Ctrl+1` ... `Ctrl+5` | Pitch, Time, Split, Boundary, Add tool |
 | `Ctrl+B` / `Ctrl+J` | Split at the playhead / merge neighbouring notes |
 | `Ctrl+U` | Correct to the scale (100 %) |
 | `Delete` | Reset the selected notes |
@@ -642,7 +665,8 @@ freeze, bounce, stem and *Save as sample*. They never change the original audio.
 
 Every change is one undo step, and an assistant or the terminal can do the same
 (`baccan_ctl.py tune analyze|notes|set|split|merge|correct|reset|wait|open`, with `set --hard` and
-`correct --style robot`; `wait` returns once playback has your latest edit). Details: [PITCH_EDITOR.md](PITCH_EDITOR.md#stage-4-clip-integration).
+`correct --style robot`; `wait` returns once playback has your latest edit; `analyze --sensitivity
+sensitive --wait`, `unpitched`, `edit-unpitched --at 12.4 --move -0.03`, `add-note`, `boundary`). Details: [PITCH_EDITOR.md](PITCH_EDITOR.md#stage-4-clip-integration).
 
 #### Harmony voices
 

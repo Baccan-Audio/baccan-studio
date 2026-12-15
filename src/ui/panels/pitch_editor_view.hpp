@@ -67,10 +67,27 @@ public:
     /// The "Harmony..." button of the last frame {x0, y0, x1, y1} and the window it opens, for UI tests.
     [[nodiscard]] ImVec4 harmony_button_rect() const noexcept { return harmony_rect_; }
     [[nodiscard]] const HarmonyDialog& harmony() const noexcept { return harmony_; }
+    /// Audio without a note drawn in the last frame: {x0, centre y, x1, half height}, for UI tests
+    /// (stored blocks are also in `note_screen_rect` under their id).
+    [[nodiscard]] const std::vector<ImVec4>& unpitched_screen_rects() const noexcept { return block_rects_; }
+    /// The last message of an action that did not do all it was asked ("" = none), for UI tests.
+    [[nodiscard]] const std::string& notice() const noexcept { return notice_; }
+    /// Detection settings being analysed (background) before they are applied, for UI tests.
+    [[nodiscard]] const std::optional<tune::DetectionSettings>& pending_detection() const noexcept {
+        return pending_detection_;
+    }
+    /// Asks for the clip to be analysed with `settings` (the Sensitivity control): applied once the
+    /// analysis is ready, after a confirmation when edits would be lost.
+    void request_detection(const tune::DetectionSettings& settings) {
+        pending_detection_ = tune::clamp(settings);
+        confirm_open_ = false;
+    }
 
 private:
-    enum class Tool : std::uint8_t { Pitch, Time, Split };
-    enum class Drag : std::uint8_t { None, PitchMove, TimeMove, StartEdge, EndEdge, Marquee, Pan, Seek, Overview };
+    enum class Tool : std::uint8_t { Pitch, Time, Split, Boundary, Add };
+    enum class Drag : std::uint8_t {
+        None, PitchMove, TimeMove, StartEdge, EndEdge, BoundaryStart, BoundaryEnd, AddSpan, Marquee, Pan, Seek, Overview
+    };
 
     /// What the frame being drawn is about (rebuilt every frame).
     struct Context;
@@ -88,6 +105,19 @@ private:
 
     [[nodiscard]] bool build_context(Context& ctx);
     void draw_controls(Context& ctx);
+    void draw_detection_popup(Context& ctx);
+    void draw_detection_confirm(Context& ctx);
+    /// Follows a re-analysis with other detection settings: applies it when ready.
+    void update_detection(Context& ctx);
+    void apply_detection(Context& ctx, const tune::RebaseResult& result);
+    void draw_unpitched(const Context& ctx, const Layout& l);
+    /// The found (not stored) unpitched block under the mouse, or -1.
+    [[nodiscard]] int hit_block(const Context& ctx, const Layout& l, ImVec2 mouse) const;
+    /// Stores the found block `index` so it can be edited (joins the following drag's undo step).
+    std::uint32_t store_block(Context& ctx, int index);
+    void add_note_over(Context& ctx, double from_s, double to_s, double heard_midi);
+    void convert_selection(Context& ctx);
+    void set_notice(std::string text);
     void draw_render_notice(const Context& ctx);
     void draw_canvas(Context& ctx, ImVec2 size);
     void draw_inspector(Context& ctx);
@@ -194,6 +224,20 @@ private:
     std::vector<tune::EditFrame> curve_; ///< edit_frames() of the shown edit
 
     std::vector<std::pair<std::uint32_t, ImVec4>> note_rects_; ///< drawn in the last frame
+    std::shared_ptr<const tune::PitchEdit> blocks_edit_;
+    std::shared_ptr<const audio::PitchAnalysis> blocks_analysis_;
+    std::vector<tune::UnpitchedBlock> blocks_;
+    std::vector<ImVec4> block_rects_;
+    // ---- Detection settings ------------------------------------------------------------------------------
+    std::optional<tune::DetectionSettings> pending_detection_; ///< being analysed, then applied
+    tune::DetectionSettings advanced_;                         ///< the values in the Advanced section
+    bool advanced_open_ = false;
+    bool confirm_open_ = false;
+    tune::RebaseResult confirm_;                                 ///< what applying would keep and lose
+    std::string notice_;
+    std::chrono::steady_clock::time_point notice_since_{};
+    double add_from_s_ = 0.0;  ///< Add tool: where the drag started (source seconds, output time)
+    double add_midi_ = 60.0;   ///< ... and the pitch (heard)
     ImVec4 grid_rect_{0.0F, 0.0F, 0.0F, 0.0F};
 
     // ---- View -----------------------------------------------------------------------------------------------

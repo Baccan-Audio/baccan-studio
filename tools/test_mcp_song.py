@@ -464,6 +464,11 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("set-batch", "--track", track, "cutoff=800 Hz", "resonance=0.3")
     command("audio", "edit", bounce, clip, "gain", "--gain-db", "-1")
     command("audio", "info", bounce, clip)
+    command("tune", "analyze", bounce, clip, "--wait")
+    command("tune", "analyze", bounce, clip, "--sensitivity", "sensitive", "--wait")  # analyses, then applies
+    command("tune", "analyze", bounce, clip, "--detection", "volume=3", fails=True)
+    command("tune", "boundary", bounce, clip, "987654", "start", "--at", "0.5", fails=True)
+    command("tune", "edit-unpitched", bounce, clip, "--at", "9999", "--move", "-0.01", fails=True)
     command("sampler", "add", str(folder / "cli.wav"))
     command("sampler", "add", str(folder / "cli.wav"), str(folder / "missing.wav"), fails=True)
     command("play-scope")

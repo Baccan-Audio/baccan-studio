@@ -1,6 +1,7 @@
 #include "tune/edit.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <string_view>
 #include <array>
 #include <cctype>
@@ -371,6 +372,7 @@ void sanitize(PitchEdit& edit) {
     if (static_cast<int>(edit.scale.type) >= kScaleTypeCount) {
         edit.scale.type = ScaleType::Chromatic;
     }
+    edit.detection = clamp(edit.detection);
     if (!std::isfinite(edit.source_duration_s) || edit.source_duration_s < 0.0) {
         edit.source_duration_s = 0.0;
     }
@@ -409,6 +411,14 @@ void sanitize(PitchEdit& edit) {
         n.formant_cents = clamp_finite(n.formant_cents, -kMaxFormantCents, kMaxFormantCents, 0.0F);
         n.gain_db = clamp_finite(n.gain_db, kMinNoteGainDb, kMaxNoteGainDb, 0.0F);
         n.vibrato_rate_hz = clamp_finite(n.vibrato_rate_hz, 0.0F, 100.0F, 0.0F);
+        if (n.unpitched) { // never re-pitched: only time and level apply
+            n.offset_cents = 0.0F;
+            n.correction = 0.0F;
+            n.drift_scale = 1.0F;
+            n.vibrato_scale = 1.0F;
+            n.formant_cents = 0.0F;
+            n.hard = false;
+        }
         source_prev = n.source_end_s;
         prev = n.end_s;
         if (n.id == 0 || contains_id(seen, n.id)) {
@@ -441,6 +451,9 @@ double target_midi(const EditNote& note, const Scale& scale, double transpose) n
 }
 
 void set_target_midi(EditNote& note, double midi) noexcept {
+    if (note.unpitched) {
+        return;
+    }
     const double cents = (midi - note.detected_midi) * 100.0;
     note.offset_cents = std::clamp(static_cast<float>(cents), -kMaxOffsetCents, kMaxOffsetCents);
     if (std::fabs(note.offset_cents) < 1e-3F) {
@@ -463,6 +476,9 @@ std::vector<EditNote> drag_pitch(const std::vector<EditNote>& originals, std::ui
     const auto semitones = static_cast<int>(std::lround(wanted) - std::lround(anchor_heard));
     const int degrees = scale.degrees_between(anchor_heard, static_cast<double>(scale.nearest(wanted)));
     for (EditNote& n : out) {
+        if (n.unpitched) {
+            continue;
+        }
         const double heard = target_midi(n, scale, transpose) + transpose;
         double next = heard + delta_semitones;
         if (snap == SnapMode::Semitone) {
@@ -513,7 +529,7 @@ std::optional<Style> parse_style(std::string_view slug) noexcept {
 
 bool apply_style(PitchEdit& edit, const std::vector<std::uint32_t>& ids, Style style, double transpose) {
     const auto chosen = [&ids](const EditNote& n) {
-        return ids.empty() || std::find(ids.begin(), ids.end(), n.id) != ids.end();
+        return !n.unpitched && (ids.empty() || std::find(ids.begin(), ids.end(), n.id) != ids.end());
     };
     // Monotone: the scale pitch nearest the middle (by singing time) of the notes' pitches.
     double monotone = 60.0;
@@ -585,7 +601,7 @@ bool correct_notes(PitchEdit& edit, const std::vector<std::uint32_t>& ids,
                    std::optional<float> amount, std::optional<float> drift_removal) {
     bool changed = false;
     for (EditNote& n : edit.notes) {
-        if (!ids.empty() && !contains_id(ids, n.id)) {
+        if ((!ids.empty() && !contains_id(ids, n.id)) || n.unpitched) {
             continue;
         }
         if (amount.has_value()) {
@@ -758,6 +774,10 @@ std::uint32_t merge_notes(PitchEdit& edit, const std::vector<std::uint32_t>& ids
     if (idx.size() < 2 || idx.back() - idx.front() + 1 != idx.size()) {
         return 0;
     }
+    const bool unpitched = edit.notes[idx.front()].unpitched;
+    if (std::any_of(idx.begin(), idx.end(), [&](std::size_t i) { return edit.notes[i].unpitched != unpitched; })) {
+        return 0; // a note and an unpitched block: convert the block first
+    }
     EditNote merged = edit.notes[idx.front()];
     merged.source_end_s = edit.notes[idx.back()].source_end_s;
     merged.end_s = edit.notes[idx.back()].end_s;
@@ -878,6 +898,7 @@ std::optional<PitchEdit> compose_edits(const std::vector<EditWindow>& windows) {
 
     PitchEdit out;
     out.scale = reference->scale;
+    out.detection = reference->detection;
     for (const EditWindow& w : windows) {
         if (w.edit != nullptr) {
             out.source_duration_s = std::max(out.source_duration_s, w.edit->source_duration_s);
@@ -924,6 +945,464 @@ std::optional<PitchEdit> compose_edits(const std::vector<EditWindow>& windows) {
     }
     sanitize(out);
     return out;
+}
+
+// ---- Audio without a note, added notes and boundaries ---------------------------------------------
+
+namespace {
+
+/// Source spans of every note, ordered.
+std::vector<std::pair<double, double>> covered_spans(const PitchEdit& edit) {
+    std::vector<std::pair<double, double>> out;
+    out.reserve(edit.notes.size());
+    for (const EditNote& n : edit.notes) {
+        out.emplace_back(n.source_start_s, n.source_end_s);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// Mean level and voiced probability of the frames in [from_s, to_s) (source seconds).
+std::pair<float, float> level_and_confidence(const PitchContour& contour, double from_s, double to_s) {
+    double level = 0.0;
+    double conf = 0.0;
+    std::size_t count = 0;
+    if (contour.hop_s > 0.0) {
+        const auto first = static_cast<std::size_t>(std::max(0.0, std::ceil(from_s / contour.hop_s - 1e-6)));
+        for (std::size_t i = first; i < contour.frames.size() && static_cast<double>(i) * contour.hop_s < to_s;
+             ++i) {
+            level += static_cast<double>(contour.frames[i].rms_db);
+            conf += static_cast<double>(contour.frames[i].voiced_prob);
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return {-120.0F, 0.0F};
+    }
+    return {static_cast<float>(level / static_cast<double>(count)), static_cast<float>(conf / static_cast<double>(count))};
+}
+
+/// Removes the output span [from_s, to_s) from the stored unpitched notes (other than `keep_id`):
+/// each is shortened, split in two or removed.
+void clear_unpitched(PitchEdit& edit, double from_s, double to_s, std::uint32_t keep_id) {
+    std::vector<EditNote> out;
+    out.reserve(edit.notes.size() + 1);
+    for (EditNote n : edit.notes) {
+        if (!n.unpitched || n.id == keep_id || n.end_s <= from_s + kTimeEps || n.start_s >= to_s - kTimeEps) {
+            out.push_back(n);
+            continue;
+        }
+        if (n.start_s < from_s - kTimeEps) { // a part before the span survives
+            EditNote left = n;
+            (void)cut_note(left, from_s);
+            if (left.duration_s() >= kMinNoteSeconds) {
+                out.push_back(left);
+            }
+        }
+        if (n.end_s > to_s + kTimeEps) { // a part after it
+            EditNote right = n.start_s < to_s ? cut_note(n, to_s) : n;
+            if (right.duration_s() >= kMinNoteSeconds) {
+                if (std::any_of(out.begin(), out.end(), [&](const EditNote& o) { return o.id == right.id; })) {
+                    right.id = edit.next_note_id++;
+                }
+                out.push_back(right);
+            }
+        }
+    }
+    edit.notes = std::move(out);
+}
+
+/// The note's source time at output time `t`, on its own (linear) map.
+double note_source_at(const EditNote& n, double t) noexcept {
+    const double dur = n.duration_s();
+    const double ratio = dur > 0.0 ? n.source_duration_s() / dur : 1.0;
+    return n.source_start_s + (t - n.start_s) * ratio;
+}
+
+/// Measures the detected pitch again after the note's source span changed; an edited note keeps the
+/// pitch it was moved to, an unedited one stays as sung.
+void remeasure(EditNote& n, const PitchContour* contour) {
+    if (contour == nullptr || n.unpitched) {
+        return;
+    }
+    const auto m = median_pitch(*contour, n.source_start_s, n.source_end_s);
+    if (!m.has_value()) {
+        return;
+    }
+    if (n.offset_cents != 0.0F) {
+        const double shifted = n.detected_midi + static_cast<double>(n.offset_cents) / 100.0;
+        n.detected_midi = *m;
+        n.offset_cents = std::clamp(static_cast<float>((shifted - *m) * 100.0), -kMaxOffsetCents, kMaxOffsetCents);
+    } else {
+        n.detected_midi = *m;
+    }
+}
+
+} // namespace
+
+std::vector<UnpitchedBlock> unpitched_blocks(const PitchContour& contour, const PitchEdit& edit) {
+    std::vector<UnpitchedBlock> out;
+    for (const EditNote& n : edit.notes) {
+        if (n.unpitched) {
+            out.push_back({n.id, n.source_start_s, n.source_end_s, n.start_s, n.end_s, n.gain_db, true});
+        }
+    }
+    const std::vector<TimeAnchor> map = time_map(edit);
+    for (const auto& [a, b] : find_unpitched_regions(contour.frames, contour.hop_s, covered_spans(edit), edit.detection)) {
+        const double to = std::min(b, edit.source_duration_s > 0.0 ? edit.source_duration_s : b);
+        if (to - a < kMinNoteSeconds) {
+            continue;
+        }
+        out.push_back({0, a, to, source_to_output(map, a), source_to_output(map, to), 0.0F, false});
+    }
+    std::sort(out.begin(), out.end(), [](const UnpitchedBlock& x, const UnpitchedBlock& y) { return x.start_s < y.start_s; });
+    return out;
+}
+
+std::uint32_t store_unpitched(PitchEdit& edit, const PitchContour& contour, double source_s) {
+    for (const EditNote& n : edit.notes) {
+        if (n.unpitched && source_s >= n.source_start_s - kTimeEps && source_s < n.source_end_s + kTimeEps) {
+            return n.id;
+        }
+    }
+    for (const UnpitchedBlock& b : unpitched_blocks(contour, edit)) {
+        if (b.stored || source_s < b.source_start_s - kTimeEps || source_s >= b.source_end_s + kTimeEps) {
+            continue;
+        }
+        EditNote e;
+        e.id = edit.next_note_id++;
+        e.unpitched = true;
+        e.source_start_s = b.source_start_s;
+        e.source_end_s = b.source_end_s;
+        e.start_s = b.start_s;
+        e.end_s = b.end_s;
+        e.detected_midi = median_pitch(contour, b.source_start_s, b.source_end_s).value_or(0.0);
+        std::tie(e.level_db, e.confidence) = level_and_confidence(contour, b.source_start_s, b.source_end_s);
+        edit.notes.push_back(e);
+        sanitize(edit);
+        return edit.find(e.id) != nullptr ? e.id : 0;
+    }
+    return 0;
+}
+
+std::optional<double> reliable_pitch(const PitchContour& contour, double from_s, double to_s) {
+    if (!(contour.hop_s > 0.0) || !(to_s > from_s)) {
+        return std::nullopt;
+    }
+    std::size_t total = 0;
+    std::size_t voiced = 0;
+    float lo = 1000.0F;
+    float hi = -1000.0F;
+    const auto first = static_cast<std::size_t>(std::max(0.0, std::ceil(from_s / contour.hop_s - 1e-6)));
+    for (std::size_t i = first; i < contour.frames.size() && static_cast<double>(i) * contour.hop_s < to_s; ++i) {
+        ++total;
+        const PitchFrame& f = contour.frames[i];
+        if (f.voiced) {
+            ++voiced;
+            lo = std::min(lo, f.midi);
+            hi = std::max(hi, f.midi);
+        }
+    }
+    // A few voiced frames in a longer span count only when they agree (a short sung syllable inside
+    // a block of consonants), not when they scatter (noise that looked periodic for a moment).
+    if (voiced < 3 || (voiced * 5 < total && hi - lo > 1.0F)) {
+        return std::nullopt;
+    }
+    return median_pitch(contour, from_s, to_s);
+}
+
+AddNoteResult add_note(PitchEdit& edit, const PitchContour& contour, double from_s, double to_s,
+                       std::optional<double> midi) {
+    AddNoteResult res;
+    if (!std::isfinite(from_s) || !std::isfinite(to_s)) {
+        res.message = "The span is not a number.";
+        return res;
+    }
+    if (to_s < from_s) {
+        std::swap(from_s, to_s);
+    }
+    from_s = std::clamp(from_s, 0.0, edit.source_duration_s);
+    to_s = std::clamp(to_s, 0.0, edit.source_duration_s);
+    double lo = 0.0;
+    double hi = edit.source_duration_s;
+    for (const EditNote& n : edit.notes) {
+        if (n.unpitched) {
+            continue;
+        }
+        if (from_s >= n.start_s - kTimeEps && from_s < n.end_s - kTimeEps) {
+            res.message = "There is already a note there.";
+            return res;
+        }
+        if (n.end_s <= from_s + kTimeEps) {
+            lo = std::max(lo, n.end_s);
+        }
+        if (n.start_s >= from_s - kTimeEps) {
+            hi = std::min(hi, n.start_s);
+        }
+    }
+    from_s = std::max(from_s, lo);
+    to_s = std::min(to_s, hi);
+    if (to_s - from_s < kMinNoteSeconds) {
+        res.message = "The span is too short for a note (at least 20 ms between the notes around it).";
+        return res;
+    }
+    const std::vector<TimeAnchor> map = time_map(edit);
+    const double src_from = output_to_source(map, from_s);
+    const double src_to = output_to_source(map, to_s);
+    if (src_to - src_from < kTimeEps) {
+        res.message = "No audio plays there.";
+        return res;
+    }
+    clear_unpitched(edit, from_s, to_s, 0);
+
+    EditNote e;
+    e.id = edit.next_note_id++;
+    e.source_start_s = src_from;
+    e.source_end_s = src_to;
+    e.start_s = from_s;
+    e.end_s = to_s;
+    std::tie(e.level_db, e.confidence) = level_and_confidence(contour, src_from, src_to);
+    if (const auto pitch = reliable_pitch(contour, src_from, src_to)) {
+        e.detected_midi = *pitch;
+        if (midi.has_value() && std::isfinite(*midi)) {
+            set_target_midi(e, std::clamp(*midi, 0.0, 127.0));
+        }
+        res.pitched = true;
+    } else {
+        e.unpitched = true;
+        e.detected_midi = median_pitch(contour, src_from, src_to).value_or(0.0);
+        res.message = "No reliable pitch there: added an unpitched block (it can be moved, split and changed in "
+                      "level, not re-pitched).";
+    }
+    edit.notes.push_back(e);
+    sanitize(edit);
+    res.id = edit.find(e.id) != nullptr ? e.id : 0;
+    if (res.id == 0) {
+        res.pitched = false;
+        res.message = "The note did not fit.";
+    }
+    return res;
+}
+
+bool convert_to_note(PitchEdit& edit, const PitchContour& contour, std::uint32_t id, std::optional<double> midi,
+                     std::string* why) {
+    EditNote* n = edit.find(id);
+    const auto fail = [why](const char* text) {
+        if (why != nullptr) {
+            *why = text;
+        }
+        return false;
+    };
+    if (n == nullptr) {
+        return fail("There is no such block.");
+    }
+    if (!n->unpitched) {
+        return fail("It is already a note.");
+    }
+    const auto pitch = reliable_pitch(contour, n->source_start_s, n->source_end_s);
+    if (!pitch.has_value()) {
+        return fail("No reliable pitch in this block: it can only be moved, split and changed in level.");
+    }
+    n->unpitched = false;
+    n->detected_midi = *pitch;
+    if (midi.has_value() && std::isfinite(*midi)) {
+        set_target_midi(*n, std::clamp(*midi, 0.0, 127.0));
+    }
+    return true;
+}
+
+bool set_note_boundary(PitchEdit& edit, std::uint32_t id, NoteEdge edge, double t, const PitchContour* contour) {
+    const auto idx = edit.index_of(id);
+    if (!idx.has_value() || !std::isfinite(t)) {
+        return false;
+    }
+    const EditNote n = edit.notes[*idx];
+    // The neighbour on that side; a pitched note pushes unpitched blocks aside instead.
+    const auto neighbour = [&](int dir) -> std::optional<std::size_t> {
+        for (auto i = static_cast<std::ptrdiff_t>(*idx) + dir; i >= 0 && i < static_cast<std::ptrdiff_t>(edit.notes.size());
+             i += dir) {
+            if (!n.unpitched && edit.notes[static_cast<std::size_t>(i)].unpitched) {
+                continue;
+            }
+            return static_cast<std::size_t>(i);
+        }
+        return std::nullopt;
+    };
+    const double dur = n.duration_s();
+    const double ratio = dur > 0.0 ? n.source_duration_s() / dur : 1.0; // source per output second
+    if (!(ratio > 0.0)) {
+        return false;
+    }
+    double lo = 0.0;
+    double hi = 0.0;
+    std::optional<std::size_t> shared;
+    if (edge == NoteEdge::Start) {
+        const auto p = neighbour(-1);
+        hi = n.end_s - kMinNoteSeconds;
+        if (p.has_value() && close(edit.notes[*p].end_s, n.start_s)) {
+            shared = p;
+            lo = edit.notes[*p].start_s + kMinNoteSeconds;
+        } else {
+            const double out_lo = p.has_value() ? edit.notes[*p].end_s : 0.0;
+            const double src_lo = p.has_value() ? edit.notes[*p].source_end_s : 0.0;
+            lo = std::max(out_lo, n.start_s + (src_lo - n.source_start_s) / ratio);
+        }
+    } else {
+        const auto q = neighbour(1);
+        lo = n.start_s + kMinNoteSeconds;
+        if (q.has_value() && close(edit.notes[*q].start_s, n.end_s)) {
+            shared = q;
+            hi = edit.notes[*q].end_s - kMinNoteSeconds;
+        } else {
+            const double out_hi = q.has_value() ? edit.notes[*q].start_s : edit.source_duration_s;
+            const double src_hi = q.has_value() ? edit.notes[*q].source_start_s : edit.source_duration_s;
+            hi = std::min(out_hi, n.end_s + (src_hi - n.source_end_s) / ratio);
+        }
+    }
+    if (hi < lo) {
+        return false;
+    }
+    t = std::clamp(t, lo, hi);
+    EditNote& m = edit.notes[*idx];
+    if (close(t, edge == NoteEdge::Start ? m.start_s : m.end_s)) {
+        return false;
+    }
+    if (edge == NoteEdge::Start) {
+        m.source_start_s = note_source_at(n, t);
+        m.start_s = t;
+    } else {
+        m.source_end_s = note_source_at(n, t);
+        m.end_s = t;
+    }
+    const std::uint32_t other_id = shared.has_value() ? edit.notes[*shared].id : 0;
+    if (shared.has_value()) {
+        EditNote& o = edit.notes[*shared];
+        const EditNote before = o;
+        if (edge == NoteEdge::Start) {
+            o.source_end_s = note_source_at(before, t);
+            o.end_s = t;
+        } else {
+            o.source_start_s = note_source_at(before, t);
+            o.start_s = t;
+        }
+    }
+    const double from = edit.find(id)->start_s;
+    const double to = edit.find(id)->end_s;
+    clear_unpitched(edit, from, to, id);
+    if (EditNote* changed = edit.find(id)) {
+        remeasure(*changed, contour);
+    }
+    if (EditNote* o = other_id != 0 ? edit.find(other_id) : nullptr) {
+        remeasure(*o, contour);
+    }
+    sanitize(edit);
+    return true;
+}
+
+RebaseResult rebase_edit(const PitchEdit& old, const PitchEdit& seed) {
+    RebaseResult res;
+    res.edit = seed;
+    res.edit.scale = old.scale;
+    std::uint32_t next = std::max(old.next_note_id, 1U);
+    for (EditNote& n : res.edit.notes) {
+        n.id = next++;
+    }
+    res.edit.next_note_id = next;
+    const auto overlap = [](const EditNote& a, const EditNote& b) {
+        return std::max(0.0, std::min(a.source_end_s, b.source_end_s) - std::max(a.source_start_s, b.source_start_s));
+    };
+    std::vector<char> claimed(res.edit.notes.size(), 0);
+    std::vector<EditNote> blocks;
+    for (const EditNote& o : old.notes) {
+        if (o.is_unedited()) {
+            continue; // nothing of the user's to keep
+        }
+        if (o.unpitched) {
+            // Kept where the new analysis found no note (most of it), cut to the free audio; where
+            // a new note took it over, that note gets its timing and level below.
+            double covered = 0.0;
+            for (const EditNote& n : res.edit.notes) {
+                covered += overlap(o, n);
+            }
+            if (covered <= 0.5 * o.source_duration_s()) {
+                blocks.push_back(o);
+                continue;
+            }
+        }
+        std::optional<std::size_t> match;
+        std::size_t candidates = 0;
+        for (std::size_t i = 0; i < res.edit.notes.size(); ++i) {
+            const EditNote& n = res.edit.notes[i];
+            const double ov = overlap(o, n);
+            // A sliver (a neighbour's edge reaching in) is no rival; a real piece of the note is.
+            if (ov <= std::max(kTimeEps, 0.2 * o.source_duration_s()) || n.unpitched) {
+                continue;
+            }
+            ++candidates;
+            if (ov >= 0.5 * o.source_duration_s() && ov >= 0.5 * n.source_duration_s() && claimed[i] == 0) {
+                match = i;
+            }
+        }
+        if (!match.has_value() || candidates != 1) {
+            res.lost.push_back(o.id);
+            continue;
+        }
+        claimed[*match] = 1;
+        EditNote& n = res.edit.notes[*match];
+        if (o.unpitched) { // a block that is a note now: it keeps where it plays and its level
+            n.gain_db = o.gain_db;
+            if (o.is_moved()) {
+                n.start_s = n.source_start_s + (o.start_s - o.source_start_s);
+                n.end_s = n.source_end_s + (o.end_s - o.source_end_s);
+            }
+            ++res.kept;
+            continue;
+        }
+        const double shifted = o.detected_midi + static_cast<double>(o.offset_cents) / 100.0;
+        n.offset_cents = o.offset_cents == 0.0F
+                             ? 0.0F
+                             : std::clamp(static_cast<float>((shifted - n.detected_midi) * 100.0), -kMaxOffsetCents,
+                                          kMaxOffsetCents);
+        n.correction = o.correction;
+        n.drift_scale = o.drift_scale;
+        n.vibrato_scale = o.vibrato_scale;
+        n.formant_cents = o.formant_cents;
+        n.gain_db = o.gain_db;
+        n.hard = o.hard;
+        if (o.is_moved()) {
+            n.start_s = n.source_start_s + (o.start_s - o.source_start_s);
+            n.end_s = n.source_end_s + (o.end_s - o.source_end_s);
+        }
+        ++res.kept;
+    }
+    for (EditNote b : blocks) {
+        // Cut away what the new notes cover (in source time; the block's own map is linear).
+        for (const EditNote& n : res.edit.notes) {
+            if (overlap(b, n) <= kTimeEps) {
+                continue;
+            }
+            if (n.source_start_s <= b.source_start_s) {
+                const double t = b.start_s + (n.source_end_s - b.source_start_s) *
+                                                 (b.duration_s() / std::max(b.source_duration_s(), kTimeEps));
+                if (t < b.end_s) {
+                    b = cut_note(b, t);
+                }
+            } else {
+                const double t = b.start_s + (n.source_start_s - b.source_start_s) *
+                                                 (b.duration_s() / std::max(b.source_duration_s(), kTimeEps));
+                (void)cut_note(b, std::max(t, b.start_s));
+            }
+        }
+        if (b.duration_s() < kMinNoteSeconds) {
+            res.lost.push_back(b.id);
+            continue;
+        }
+        b.id = res.edit.next_note_id++;
+        res.edit.notes.push_back(b);
+        ++res.kept;
+    }
+    sanitize(res.edit);
+    return res;
 }
 
 // ---- Curves and the time map ---------------------------------------------------------------------
@@ -1087,6 +1566,9 @@ std::vector<EditFrame> edit_frames(const PitchContour& contour, const PitchEdit&
         f.source_midi = f.voiced ? contour.frames[i].midi : 0.0F;
     }
     for (const EditNote& n : edit.notes) {
+        if (n.unpitched) {
+            continue; // never re-pitched; for the pitch it is audio between notes (level: build_gain)
+        }
         const NoteContour c = decompose_note(contour, n);
         const double target = target_midi(n, edit.scale, transpose);
         const bool pitch_changed =

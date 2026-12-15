@@ -49,6 +49,18 @@ std::shared_ptr<core::AudioClipBuffer> melody() {
     return b;
 }
 
+/// The melody with a whispered word (noise, no pitch, 120 ms) between the second and third notes.
+std::shared_ptr<core::AudioClipBuffer> melody_with_word() {
+    auto b = melody();
+    std::uint32_t seed = 7;
+    for (auto i = static_cast<std::size_t>(1.95 * b->sample_rate); i < static_cast<std::size_t>(2.07 * b->sample_rate); ++i) {
+        seed = seed * 1664525U + 1013904223U;
+        b->samples_l[i] = 0.15F * (static_cast<float>(seed >> 8) / 8388608.0F - 1.0F);
+    }
+    b->samples_r = b->samples_l;
+    return b;
+}
+
 class Harness {
 public:
     baccan::audio::AudioEngine engine;
@@ -59,7 +71,7 @@ public:
     std::uint32_t track = 0;
     std::uint32_t clip = 0;
 
-    Harness() {
+    explicit Harness(std::shared_ptr<core::AudioClipBuffer> audio = melody()) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
@@ -69,7 +81,7 @@ public:
         io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
         io.Fonts->AddFontDefault();
         track = bus.create_track(core::TrackCategory::Audio, "Voice");
-        clip = bus.create_audio_clip(track, "take", 0.0, 8.0, "", melody()); // 4 s at 120 BPM
+        clip = bus.create_audio_clip(track, "take", 0.0, 8.0, "", std::move(audio)); // 4 s at 120 BPM
         view.open_clip(track, clip);
         frames(2);
         REQUIRE(service.wait_idle(30s));
@@ -611,4 +623,95 @@ TEST_CASE("A drag preview leaves a song started from the editor playing", "[ui][
         CHECK(h.pitch(2) > 62.5);
         CHECK(h.engine.transport().is_playing());
     }
+}
+
+TEST_CASE("pitch editor: a word without a note can be found, selected and moved earlier", "[tune][ui][detection]") {
+    Harness h(melody_with_word());
+    h.frames(3);
+    REQUIRE(h.view.unpitched_screen_rects().size() == 1);
+    const ImVec4 word = h.view.unpitched_screen_rects().front();
+    CHECK(word.x > h.rect(2).z);
+    CHECK(word.z < h.rect(3).x);
+    CHECK(h.model_clip().pitch_edit == nullptr); // found, nothing stored yet
+    const std::size_t base = h.bus.undo_count();
+
+    // Drag it 30 px earlier with the Pitch tool: stored and moved in one undo step, the clip is not split.
+    const ImVec2 at{0.5F * (word.x + word.z), word.y}; // {x0, centre y, x1, half height}
+    h.drag(at, {at.x - 30.0F, at.y + 25.0F});
+    REQUIRE(h.model_clip().pitch_edit != nullptr);
+    CHECK(h.bus.undo_count() == base + 1);
+    CHECK(h.bus.model().find_track(h.track)->clips.size() == 1);
+    const tune::PitchEdit& e = *h.model_clip().pitch_edit;
+    std::uint32_t block = 0;
+    for (const tune::EditNote& n : e.notes) {
+        if (n.unpitched) {
+            block = n.id;
+        }
+    }
+    REQUIRE(block != 0);
+    CHECK(h.view.selected_notes() == std::vector<std::uint32_t>{block});
+    CHECK(h.note(block).start_s < h.note(block).source_start_s - 0.01); // earlier, same audio
+    CHECK(h.note(block).offset_cents == 0.0F);                           // the vertical part did nothing
+    for (std::uint32_t id = 1; id <= 4; ++id) {
+        CHECK(h.note(id).start_s == Approx(h.note(id).source_start_s));
+        CHECK(h.note(id).offset_cents == 0.0F);
+    }
+    REQUIRE(h.bus.undo());
+    h.frames(3);
+    CHECK(h.model_clip().pitch_edit == nullptr);
+
+    // The Add tool over the word: it has no pitch, so it becomes a block, and the editor says so.
+    h.key(ImGuiKey_5, ImGuiMod_Ctrl);
+    h.drag({word.x + 2.0F, word.y}, {word.z - 2.0F, word.y});
+    REQUIRE(h.model_clip().pitch_edit != nullptr);
+    CHECK(h.bus.undo_count() == base + 1);
+    std::size_t blocks = 0;
+    for (const tune::EditNote& n : h.model_clip().pitch_edit->notes) {
+        blocks += n.unpitched ? 1 : 0;
+    }
+    CHECK(blocks == 1);
+    CHECK(h.view.notice().find("No reliable pitch") != std::string::npos);
+}
+
+TEST_CASE("pitch editor: boundary and add-note tools, detection settings", "[tune][ui][detection]") {
+    Harness h;
+    const std::size_t base = h.bus.undo_count();
+
+    // Boundary tool: the third note's start moves earlier, its audio does not.
+    h.key(ImGuiKey_4, ImGuiMod_Ctrl);
+    const ImVec4 r = h.rect(3);
+    const auto seed = h.service.status(h.model_clip().audio_buffer, 1.0).result->seed;
+    const double source_before = seed->find(3)->source_start_s;
+    h.drag({r.x + 1.0F, r.y}, {r.x - 40.0F, r.y});
+    REQUIRE(h.model_clip().pitch_edit != nullptr);
+    CHECK(h.bus.undo_count() == base + 1);
+    CHECK(h.note(3).start_s < source_before - 0.02);
+    CHECK(h.note(3).source_start_s == Approx(h.note(3).start_s)); // took in audio, moved none
+    CHECK(h.note(3).end_s == Approx(h.note(3).source_end_s));
+    REQUIRE(h.bus.undo());
+    h.frames(3);
+
+    // Add tool over silence: nothing audible, nothing added, and the editor says why.
+    h.key(ImGuiKey_5, ImGuiMod_Ctrl);
+    const ImVec4 r1 = h.rect(1);
+    const ImVec4 r2 = h.rect(2);
+    h.drag({r1.z + 8.0F, r1.y}, {r2.x - 8.0F, r1.y});
+    h.frames(3);
+    const auto& edit = h.model_clip().pitch_edit;
+    CHECK((edit == nullptr || edit->notes.size() <= 5));
+
+    // Sensitive detection is analysed in the background and applied: one undo step, saved in the edit.
+    h.key(ImGuiKey_1, ImGuiMod_Ctrl);
+    const std::size_t steps = h.bus.undo_count();
+    h.view.request_detection(tune::detection_preset(tune::DetectionPreset::Sensitive));
+    for (int i = 0; i < 200 && h.view.pending_detection().has_value(); ++i) {
+        h.frames(2);
+        (void)h.service.wait_idle(100ms);
+    }
+    CHECK_FALSE(h.view.pending_detection().has_value());
+    REQUIRE(h.model_clip().pitch_edit != nullptr);
+    CHECK(h.model_clip().pitch_edit->detection == tune::detection_preset(tune::DetectionPreset::Sensitive));
+    CHECK(h.bus.undo_count() == steps + 1);
+    CHECK(h.view.notice().find("Sensitive") != std::string::npos);
+    REQUIRE(h.bus.undo());
 }

@@ -22,7 +22,7 @@ namespace fs = std::filesystem;
 namespace {
 
 /// Bump when the analysis library changes its results, so stale disk entries are ignored.
-constexpr std::uint32_t kCacheVersion = 1;
+constexpr std::uint32_t kCacheVersion = 2; // 2: every setting in the key
 constexpr std::array<char, 8> kMagic{'B', 'A', 'C', 'T', 'U', 'N', 'E', '1'};
 
 /// Two independent 64-bit mixes over the audio (a cache key, not a security hash).
@@ -62,10 +62,14 @@ std::string content_key(const core::AudioClipBuffer& buf, const tune::AnalysisSe
     h.add(kCacheVersion);
     h.add(buf.sample_rate);
     h.add(buf.frame_count());
-    // Settings that shape the result.
-    for (const float v : {s.pitch.min_hz, s.pitch.max_hz, s.pitch.hop_seconds, s.pitch.reference_hz,
-                          s.pitch.min_level_db, s.pitch.unvoiced_bias, s.notes.min_note_seconds,
-                          s.notes.split_cents, s.notes.merge_cents, s.notes.smooth_seconds}) {
+    // Every setting that shapes the result (tracker and segmenter alike).
+    const tune::PitchTrackerSettings& p = s.pitch;
+    const tune::NoteSegmenterSettings& n = s.notes;
+    for (const float v : {p.min_hz, p.max_hz, p.hop_seconds, p.bin_cents, p.reference_hz, p.min_level_db,
+                          p.max_glide_cents_per_second, p.switch_probability, p.unvoiced_bias, p.threshold_prior_a,
+                          p.threshold_prior_b, p.max_analysis_rate_hz, n.min_note_seconds, n.max_gap_seconds,
+                          n.split_cents, n.merge_cents, n.smooth_seconds, n.glide_cents_per_second,
+                          n.min_glide_seconds, n.energy_split_db, n.edge_extend_seconds, n.edge_level_db}) {
         h.add(std::bit_cast<std::uint32_t>(v));
     }
     h.add(buf.samples_l.data(), buf.frame_count() * sizeof(float));
@@ -183,15 +187,17 @@ std::optional<tune::AnalysisResult> load_cache(const fs::path& file) {
 }
 
 /// The analysis in source time.
-std::shared_ptr<const PitchAnalysis> to_source_time(tune::AnalysisResult&& r, double scale) {
+std::shared_ptr<const PitchAnalysis> to_source_time(tune::AnalysisResult&& r, double scale,
+                                                    const tune::DetectionSettings& detection) {
     auto out = std::make_shared<PitchAnalysis>();
     out->contour.hop_s = r.hop_seconds * scale;
     out->contour.frames = std::move(r.frames);
     for (tune::PitchFrame& f : out->contour.frames) {
         f.time_s *= scale;
     }
-    out->seed = std::make_shared<const tune::PitchEdit>(
-        tune::make_pitch_edit(r.notes, r.duration_s * scale, scale));
+    tune::PitchEdit seed = tune::make_pitch_edit(r.notes, r.duration_s * scale, scale);
+    seed.detection = detection;
+    out->seed = std::make_shared<const tune::PitchEdit>(std::move(seed));
     return out;
 }
 
@@ -238,8 +244,31 @@ TuneService::~TuneService() {
     }
 }
 
-TuneService::Key TuneService::key_of(const core::AudioClipBuffer* buffer, double scale) noexcept {
-    return {buffer, std::llround(scale * 1e6)};
+TuneService::Key TuneService::key_of(const core::AudioClipBuffer* buffer, double scale,
+                                     const tune::DetectionSettings& d) noexcept {
+    ContentHash h;
+    for (const float v : {d.min_note_seconds, d.unvoiced_bias, d.min_level_db, d.split_cents, d.merge_cents,
+                          d.edge_extend_seconds, d.edge_level_db}) {
+        h.add(std::bit_cast<std::uint32_t>(v));
+    }
+    return {buffer, std::llround(scale * 1e6), h.a};
+}
+
+tune::AnalysisSettings TuneService::effective_settings(const tune::AnalysisSettings& base,
+                                                       const tune::DetectionSettings& detection) {
+    if (detection.is_default()) {
+        return base;
+    }
+    tune::AnalysisSettings s = base;
+    const tune::AnalysisSettings d = tune::to_analysis_settings(detection);
+    s.pitch.unvoiced_bias = d.pitch.unvoiced_bias;
+    s.pitch.min_level_db = d.pitch.min_level_db;
+    s.notes.min_note_seconds = d.notes.min_note_seconds;
+    s.notes.split_cents = d.notes.split_cents;
+    s.notes.merge_cents = d.notes.merge_cents;
+    s.notes.edge_extend_seconds = d.notes.edge_extend_seconds;
+    s.notes.edge_level_db = d.notes.edge_level_db;
+    return s;
 }
 
 TuneStatus TuneService::status_of(const Job& job) {
@@ -253,8 +282,8 @@ TuneStatus TuneService::status_of(const Job& job) {
 }
 
 const TuneService::Entry* TuneService::find_locked(const std::shared_ptr<const core::AudioClipBuffer>& buffer,
-                                                   double scale) const {
-    const auto it = entries_.find(key_of(buffer.get(), scale));
+                                                   double scale, const tune::DetectionSettings& detection) const {
+    const auto it = entries_.find(key_of(buffer.get(), scale, detection));
     if (it == entries_.end() || it->second.buffer.lock() != buffer) {
         return nullptr;
     }
@@ -262,14 +291,14 @@ const TuneService::Entry* TuneService::find_locked(const std::shared_ptr<const c
 }
 
 TuneStatus TuneService::status(const std::shared_ptr<const core::AudioClipBuffer>& buffer,
-                               double buffer_scale) const {
+                               double buffer_scale, const tune::DetectionSettings& detection) const {
     const std::scoped_lock lock(mutex_);
-    const Entry* e = buffer != nullptr ? find_locked(buffer, buffer_scale) : nullptr;
+    const Entry* e = buffer != nullptr ? find_locked(buffer, buffer_scale, detection) : nullptr;
     return e != nullptr ? status_of(*e->job) : TuneStatus{};
 }
 
 TuneStatus TuneService::request(const std::shared_ptr<const core::AudioClipBuffer>& buffer,
-                                double buffer_scale, bool force) {
+                                double buffer_scale, bool force, const tune::DetectionSettings& detection) {
     if (buffer == nullptr || buffer->frame_count() == 0 || !(buffer_scale > 0.0) || buffer->sample_rate < 1000) {
         TuneStatus s;
         s.state = TuneState::Failed;
@@ -278,7 +307,7 @@ TuneStatus TuneService::request(const std::shared_ptr<const core::AudioClipBuffe
     }
     std::unique_lock lock(mutex_);
     std::erase_if(entries_, [](const auto& kv) { return kv.second.buffer.expired(); });
-    if (const Entry* e = find_locked(buffer, buffer_scale); e != nullptr) {
+    if (const Entry* e = find_locked(buffer, buffer_scale, detection); e != nullptr) {
         const TuneState st = e->job->state;
         const bool busy = st == TuneState::Queued || st == TuneState::Running;
         if (busy || (st == TuneState::Ready && !force)) {
@@ -288,8 +317,9 @@ TuneStatus TuneService::request(const std::shared_ptr<const core::AudioClipBuffe
     auto job = std::make_shared<Job>();
     job->buffer = buffer;
     job->scale = buffer_scale;
+    job->detection = detection;
     job->force = force;
-    entries_[key_of(buffer.get(), buffer_scale)] = Entry{buffer, job};
+    entries_[key_of(buffer.get(), buffer_scale, detection)] = Entry{buffer, job};
     queue_.push_back(job);
     const TuneStatus s = status_of(*job);
     if (!thread_.joinable()) {
@@ -300,9 +330,10 @@ TuneStatus TuneService::request(const std::shared_ptr<const core::AudioClipBuffe
     return s;
 }
 
-bool TuneService::cancel(const std::shared_ptr<const core::AudioClipBuffer>& buffer, double buffer_scale) {
+bool TuneService::cancel(const std::shared_ptr<const core::AudioClipBuffer>& buffer, double buffer_scale,
+                         const tune::DetectionSettings& detection) {
     std::unique_lock lock(mutex_);
-    const Entry* e = buffer != nullptr ? find_locked(buffer, buffer_scale) : nullptr;
+    const Entry* e = buffer != nullptr ? find_locked(buffer, buffer_scale, detection) : nullptr;
     if (e == nullptr || (e->job->state != TuneState::Queued && e->job->state != TuneState::Running)) {
         return false;
     }
@@ -387,26 +418,28 @@ void TuneService::worker() {
 }
 
 TuneService::Outcome TuneService::compute(const core::AudioClipBuffer& buf, double scale, const Options& options,
-                                          bool force, const tune::AnalysisHooks& hooks) {
+                                          const tune::DetectionSettings& detection, bool force,
+                                          const tune::AnalysisHooks& hooks) {
+    const tune::AnalysisSettings settings = effective_settings(options.settings, detection);
     Outcome out;
     const auto cancelled = [&hooks] { return hooks.cancelled(); };
     try {
         fs::path file;
         if (options.disk_cache) {
             const fs::path dir = options.cache_dir.empty() ? core::cache_root() / "tune" : options.cache_dir;
-            file = dir / (content_key(buf, options.settings) + ".btune");
+            file = dir / (content_key(buf, settings) + ".btune");
             if (!force) {
                 if (auto cached = load_cache(file)) {
                     std::error_code ec;
                     fs::last_write_time(file, fs::file_time_type::clock::now(), ec); // keep it from the GC
-                    out.result = to_source_time(std::move(*cached), scale);
+                    out.result = to_source_time(std::move(*cached), scale, detection);
                     out.from_disk = true;
                     return out;
                 }
             }
         }
         tune::AnalysisResult r = tune::analyze_stereo(buf.samples_l.data(), buf.samples_r.data(), buf.frame_count(),
-                                                      static_cast<double>(buf.sample_rate), options.settings, hooks);
+                                                      static_cast<double>(buf.sample_rate), settings, hooks);
         if (r.cancelled || cancelled()) {
             return out;
         }
@@ -417,7 +450,7 @@ TuneService::Outcome TuneService::compute(const core::AudioClipBuffer& buf, doub
         if (!file.empty()) {
             save_cache(file, r);
         }
-        out.result = to_source_time(std::move(r), scale);
+        out.result = to_source_time(std::move(r), scale, detection);
     } catch (const std::exception& e) { // e.g. out of memory on a huge file
         out.error = e.what();
     }
@@ -426,13 +459,14 @@ TuneService::Outcome TuneService::compute(const core::AudioClipBuffer& buf, doub
 
 std::shared_ptr<const PitchAnalysis> TuneService::analyze_now(const core::AudioClipBuffer& buffer,
                                                               double buffer_scale, const Options& options,
-                                                              const std::atomic<bool>* cancel) {
+                                                              const std::atomic<bool>* cancel,
+                                                              const tune::DetectionSettings& detection) {
     if (buffer.frame_count() == 0 || !(buffer_scale > 0.0) || buffer.sample_rate < 1000) {
         return nullptr;
     }
     tune::AnalysisHooks hooks;
     hooks.cancel = cancel;
-    return compute(buffer, buffer_scale, options, false, hooks).result;
+    return compute(buffer, buffer_scale, options, detection, false, hooks).result;
 }
 
 void TuneService::run(Job& job, core::JobRegistry::Job& activity) {
@@ -440,7 +474,7 @@ void TuneService::run(Job& job, core::JobRegistry::Job& activity) {
     hooks.cancel = &job.cancel;
     activity.set_progress_source([&job] { return job.progress.load(); });
     hooks.on_progress = [&job](float p) { job.progress.store(p); };
-    Outcome outcome = compute(*job.buffer, job.scale, options_, job.force, hooks);
+    Outcome outcome = compute(*job.buffer, job.scale, options_, job.detection, job.force, hooks);
     const std::scoped_lock lock(mutex_);
     if (job.cancel.load()) {
         job.state = TuneState::Cancelled;

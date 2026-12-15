@@ -214,6 +214,9 @@ std::vector<HarmonyVoiceEdit> make_harmony_voices(const PitchEdit& lead, const H
     std::vector<int> taken;
     for (std::size_t i = 0; i < lead.notes.size(); ++i) {
         const EditNote& note = lead.notes[i];
+        if (note.unpitched) {
+            continue; // never re-pitched: it plays as it is in every voice
+        }
         const double sung = target_midi(note, lead.scale, context.transpose) + context.transpose;
         const std::uint16_t chord = chord_under(context.chords, note);
 

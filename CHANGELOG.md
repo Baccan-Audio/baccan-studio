@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- **Baccan Tune: missing notes and audio without a note.** Note detection per clip (**Detection**
+  in the Pitch Editor): Strict, Normal (unchanged) or Sensitive, and Advanced settings, analysed in
+  the background and applied in one undo step, keeping the edits that still match (Baccan asks before
+  losing any); saved with the project. Audible audio with no note shows as a hatched *no pitch*
+  block that can be selected, moved, split and changed in level, never re-pitched, or converted to a
+  note. New **Boundary** tool (move a note's start or end without moving audio) and **Add** tool
+  (drag to add a note). MCP `tune_analyze` `sensitivity` / `detection`, `tune_unpitched`,
+  `tune_edit_unpitched`, `tune_add_note`, `tune_set_boundary`; CLI `tune analyze --sensitivity`,
+  `tune unpitched`, `tune edit-unpitched`, `tune add-note`, `tune boundary`.
+
 - **Baccan Vocoder** (`baccan.vocoder`): a classic channel vocoder (8 to 32 bands, formant shift,
   consonants, stereo spread, dry voice). The voice comes from the sidechain or the track; the
   carrier from its own 8-voice synth played by the track's notes (MIDI clips, a live keyboard), from
@@ -53,6 +63,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   Cancel in the activity indicator. MCP tool and CLI: `export_video`. Needs FFmpeg with libswscale, like the Video panel.
 
 ### Changed
+
+- Baccan Tune's analysis cache is keyed on every analysis setting (some were missing), so cached notes made with other settings are not reused.
 
 - The website calls 0.1.0 an early release, as the README does, instead of alpha.
 - New screenshots of the current interface in the README and on the website (and its social card),

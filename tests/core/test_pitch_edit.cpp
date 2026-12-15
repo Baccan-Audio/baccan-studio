@@ -329,3 +329,153 @@ TEST_CASE("merging an untouched split restores the clip exactly", "[tune][clips]
     CHECK(g.edit()->notes.size() == 4);
     CHECK(g.edit()->find(3)->offset_cents == 100.0F);
 }
+
+namespace {
+
+/// A contour for `seed()`: the four notes are voiced at -20 dB; between notes 1 and 2 (0.9 .. 1.05 s)
+/// a spoken word, audible but with no pitch; silence elsewhere.
+tune::PitchContour seed_contour(double duration = 8.0) {
+    tune::PitchContour c;
+    c.hop_s = 0.005;
+    c.frames.resize(static_cast<std::size_t>(duration / c.hop_s));
+    for (std::size_t i = 0; i < c.frames.size(); ++i) {
+        tune::PitchFrame& f = c.frames[i];
+        f.time_s = static_cast<double>(i) * c.hop_s;
+        const double t = f.time_s;
+        for (int k = 0; k < 4; ++k) {
+            if (t >= 0.1 + k && t < 0.85 + k) {
+                f.voiced = true;
+                f.midi = static_cast<float>(60.0 + k * 2.0);
+                f.hz = static_cast<float>(440.0 * std::exp2((f.midi - 69.0) / 12.0));
+                f.rms_db = -20.0F;
+            }
+        }
+        if (t >= 0.9 && t < 1.05) {
+            f.rms_db = -26.0F;
+        }
+    }
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("unpitched blocks: stored on first touch, moved in one undo step, saved and loaded", "[tune][commands][io]") {
+    Fixture f;
+    const auto s = seed();
+    const tune::PitchContour contour = seed_contour();
+    const auto found = tune::unpitched_blocks(contour, *s);
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].source_start_s == Approx(0.9).margin(0.02));
+    CHECK_FALSE(found[0].stored);
+
+    // Clicking the found word and dragging it 30 ms earlier: one undo step, no note touched.
+    const std::size_t start = f.bus.undo_count();
+    const std::uint32_t id =
+        f.bus.store_unpitched_block(f.track, f.clip, s, contour, 0.95, CommandBus::PitchGesture::Notes);
+    REQUIRE(id != 0);
+    for (int i = 1; i <= 3; ++i) {
+        tune::EditNote moved = *f.edit()->find(id);
+        const double d = found[0].start_s - 0.01 * i - moved.start_s;
+        moved.start_s += d;
+        moved.end_s += d;
+        REQUIRE(f.bus.update_pitch_notes(f.track, f.clip, s, {moved}, true));
+    }
+    f.bus.break_coalescing();
+    CHECK(f.bus.undo_count() == start + 1);
+    CHECK(f.edit()->find(id)->start_s == Approx(found[0].start_s - 0.03));
+    CHECK(f.edit()->find(id)->source_start_s == Approx(found[0].source_start_s));
+    for (const tune::EditNote& n : s->notes) {
+        CHECK(*f.edit()->find(n.id) == n);
+    }
+    CHECK(f.bus.model().find_track(f.track)->clips.size() == 1); // the clip was not split
+    REQUIRE(f.bus.undo());
+    CHECK(f.edit() == nullptr);
+    REQUIRE(f.bus.redo());
+
+    // Its pitch cannot be set through the bus either.
+    tune::EditNote pitched = *f.edit()->find(id);
+    pitched.offset_cents = 300.0F;
+    pitched.correction = 1.0F;
+    (void)f.bus.update_pitch_notes(f.track, f.clip, s, {pitched});
+    CHECK(f.edit()->find(id)->offset_cents == 0.0F);
+    CHECK(f.edit()->find(id)->correction == 0.0F);
+
+    // Save and load keep the block; a Normal detection is not written.
+    const std::string text = project_to_json_string(f.bus.model());
+    CHECK(text.find("\"unpitched\"") != std::string::npos);
+    CHECK(text.find("\"detection\"") == std::string::npos);
+    const auto back = project_from_json_string(text, {});
+    REQUIRE(back.has_value());
+    REQUIRE(back->find_clip(f.track, f.clip)->pitch_edit != nullptr);
+    CHECK(*back->find_clip(f.track, f.clip)->pitch_edit == *f.edit());
+
+    // Clip split and merge keep it.
+    const auto right = f.bus.split_clip(f.track, f.clip, 6.0);
+    REQUIRE(right != 0);
+    CHECK(f.edit(right)->find(id)->unpitched);
+    REQUIRE(f.bus.merge_clips(f.track, {f.clip, right}) == f.clip);
+    REQUIRE(f.edit()->find(id) != nullptr);
+    CHECK(f.edit()->find(id)->unpitched);
+    CHECK(f.edit()->find(id)->start_s == Approx(found[0].start_s - 0.03));
+}
+
+TEST_CASE("note boundaries, added notes and detection settings are commands", "[tune][commands][io]") {
+    Fixture f;
+    const auto s = seed();
+    const tune::PitchContour contour = seed_contour();
+
+    // A boundary drag is one undo step and moves no audio.
+    const std::size_t start = f.bus.undo_count();
+    for (double t : {0.98, 0.95, 0.92}) {
+        REQUIRE(f.bus.set_pitch_note_boundary(f.track, f.clip, s, 2, tune::NoteEdge::Start, t, &contour, true));
+    }
+    f.bus.break_coalescing();
+    CHECK(f.bus.undo_count() == start + 1);
+    const tune::EditNote& n2 = *f.edit()->find(2);
+    CHECK(n2.start_s == Approx(0.92));
+    CHECK(n2.source_start_s == Approx(0.92));
+    CHECK(n2.end_s == s->notes[1].end_s);
+    CHECK(tune::unpitched_blocks(contour, *f.edit()).size() <= 1);
+    REQUIRE(f.bus.undo());
+
+    // "Add note" over the word: no pitch there, so an unpitched block that says so.
+    const tune::AddNoteResult added = f.bus.add_pitch_note(f.track, f.clip, s, contour, 0.9, 1.05, 70.0);
+    REQUIRE(added.id != 0);
+    CHECK_FALSE(added.pitched);
+    CHECK_FALSE(added.message.empty());
+    std::string why;
+    CHECK_FALSE(f.bus.convert_unpitched_block(f.track, f.clip, s, contour, added.id, 70.0, &why));
+    CHECK_FALSE(why.empty());
+    REQUIRE(f.bus.undo());
+    CHECK(f.edit() == nullptr);
+
+    // Detection settings: one undo step, saved with every value, old files open as Normal.
+    tune::PitchEdit sensitive = *s;
+    sensitive.detection = tune::detection_preset(tune::DetectionPreset::Sensitive);
+    REQUIRE(f.bus.set_pitch_detection(f.track, f.clip, std::make_shared<const tune::PitchEdit>(sensitive)));
+    CHECK(f.edit()->detection == sensitive.detection);
+    const std::string text = project_to_json_string(f.bus.model());
+    auto j = nlohmann::json::parse(text);
+    const auto& det = j["tracks"].back()["clips"][0]["pitch_edit"]["detection"];
+    REQUIRE(det.is_object());
+    CHECK(det["preset"] == "sensitive");
+    CHECK(det["unvoiced_bias"].get<double>() == Approx(sensitive.detection.unvoiced_bias));
+    CHECK(det.size() == 1 + tune::kDetectionFieldCount);
+    const auto back = project_from_json_string(text, {});
+    REQUIRE(back.has_value());
+    CHECK(back->find_clip(f.track, f.clip)->pitch_edit->detection == sensitive.detection);
+    // A file whose preset name later means other values keeps its own values.
+    j["tracks"].back()["clips"][0]["pitch_edit"]["detection"]["min_note_seconds"] = 0.045;
+    const auto custom = project_from_json_string(j.dump(), {});
+    REQUIRE(custom.has_value());
+    CHECK(custom->find_clip(f.track, f.clip)->pitch_edit->detection.min_note_seconds == Approx(0.045));
+    CHECK(custom->find_clip(f.track, f.clip)->pitch_edit->detection.unvoiced_bias ==
+          Approx(sensitive.detection.unvoiced_bias));
+    // Without "detection" (every project saved before it existed): Normal.
+    j["tracks"].back()["clips"][0]["pitch_edit"].erase("detection");
+    const auto old = project_from_json_string(j.dump(), {});
+    REQUIRE(old.has_value());
+    CHECK(old->find_clip(f.track, f.clip)->pitch_edit->detection.is_default());
+    REQUIRE(f.bus.undo());
+    CHECK(f.edit() == nullptr);
+}
