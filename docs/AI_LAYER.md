@@ -72,7 +72,9 @@ from nothing with every first-party plugin through these tools and is part of `c
 `call TOOL '{json}'`, `resources`, `read URI`, and `batch FILE` (one JSON step per line, later steps use
 earlier replies as `$id.field`). It talks to the running application; without one it stops, unless
 `--headless` (or `--binary`) asks for a separate session with a temporary configuration, which loses its
-project unless a step saves it.
+project unless a step saves it. That session runs `--binary`, `$BACCAN_BINARY`, the checkout's build, or
+`baccan-studio` on `PATH`; `--log FILE` keeps its stderr. Headless use on a server or a Raspberry Pi:
+[HEADLESS.md](HEADLESS.md).
 
 ```bash
 python3 tools/baccan_ctl.py do midi_update_notes --track-id 2 --clip-id 1 --transpose 12

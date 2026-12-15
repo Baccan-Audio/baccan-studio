@@ -206,6 +206,10 @@ if(BACCAN_PYTHON AND TARGET baccan-studio)
     add_test(NAME mcp_song COMMAND "${BACCAN_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/test_mcp_song.py"
                                    --binary "$<TARGET_FILE:baccan-studio>")
     set_tests_properties(mcp_song PROPERTIES TIMEOUT 600 LABELS "mcp")
+    # The headless workflow of docs/HEADLESS.md: a song made, saved and rendered with no window or sound card.
+    add_test(NAME headless_song COMMAND "${BACCAN_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/headless_song.py"
+                                        --binary "$<TARGET_FILE:baccan-studio>")
+    set_tests_properties(headless_song PROPERTIES TIMEOUT 300 LABELS "mcp;headless")
 endif()
 
 # ---- Baccan Tune (pitch analysis library): own small test binary, no engine / UI dependency ----

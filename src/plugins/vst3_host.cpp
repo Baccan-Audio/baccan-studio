@@ -428,8 +428,8 @@ std::filesystem::path Vst3Host::resolve_vst3_binary(const std::filesystem::path&
     if (std::filesystem::is_regular_file(bundle_or_so, ec)) {
         return bundle_or_so;
     }
-    if (std::filesystem::is_directory(bundle_or_so, ec)) {
-        const std::filesystem::path arch_dir = bundle_or_so / "Contents" / "x86_64-linux";
+    if (std::filesystem::is_directory(bundle_or_so, ec) && *kBundleArchDir != '\0') {
+        const std::filesystem::path arch_dir = bundle_or_so / "Contents" / kBundleArchDir;
         if (std::filesystem::is_directory(arch_dir, ec)) {
             for (const auto& entry : std::filesystem::directory_iterator(arch_dir, ec)) {
                 if (entry.is_regular_file(ec) && entry.path().extension() == ".so") {

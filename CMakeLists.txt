@@ -31,6 +31,14 @@ endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
+# The same floating-point results on every CPU: no fused multiply-add unless the code asks for one.
+# GCC fuses `a * b + c` by default where the CPU has FMA (always on aarch64, never on baseline x86_64),
+# which made ARM64 renders differ from x86_64 ones in the last bit (a -1 dB limiter ceiling came out
+# one float step higher). Set before any target, so the plugins and dependencies get it too.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-ffp-contract=off)
+endif()
+
 include(BaccanWarnings)
 include(BaccanDependencies)
 

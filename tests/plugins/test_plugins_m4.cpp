@@ -20,8 +20,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -76,6 +79,32 @@ TEST_CASE("VST3 Linux GUI interface IDs match the Steinberg SDK", "[plugins][m4]
           baccan::plugins::vst3::make_tuid(0x10BDD94F, 0x41424774, 0x821FAD8F, 0xECA72CA9));
     CHECK(baccan::plugins::vst3::kIRunLoopIid ==
           baccan::plugins::vst3::make_tuid(0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389));
+}
+
+TEST_CASE("A VST3 bundle resolves to the binary for this CPU only", "[plugins][m4][arm64]") {
+    namespace fs = std::filesystem;
+    using baccan::plugins::Vst3Host;
+    REQUIRE(*Vst3Host::kBundleArchDir != '\0'); // every CPU Baccan builds on has a VST3 folder name
+    const fs::path root = fs::temp_directory_path() / ("baccan-vst3-arch-" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    const fs::path native = root / "Native.vst3";
+    const fs::path foreign = root / "Foreign.vst3";
+    const std::string other = std::string_view(Vst3Host::kBundleArchDir) == "x86_64-linux" ? "aarch64-linux"
+                                                                                            : "x86_64-linux";
+    fs::create_directories(native / "Contents" / Vst3Host::kBundleArchDir);
+    fs::create_directories(foreign / "Contents" / other);
+    for (const fs::path& so : {native / "Contents" / Vst3Host::kBundleArchDir / "Native.so",
+                               foreign / "Contents" / other / "Foreign.so"}) {
+        std::FILE* f = std::fopen(so.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fclose(f);
+    }
+
+    CHECK(Vst3Host::resolve_vst3_binary(native) == native / "Contents" / Vst3Host::kBundleArchDir / "Native.so");
+    CHECK(Vst3Host::resolve_vst3_binary(foreign).empty()); // another CPU's binary is never loaded
+    const fs::path loose = native / "Contents" / Vst3Host::kBundleArchDir / "Native.so";
+    CHECK(Vst3Host::resolve_vst3_binary(loose) == loose); // a plain .so stays as given
+    fs::remove_all(root);
 }
 
 TEST_CASE("PluginEventLoop dispatches POSIX FDs and repeating timers", "[plugins][m4]") {

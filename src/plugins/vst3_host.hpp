@@ -21,7 +21,23 @@ public:
     static constexpr std::size_t kMaxParams = 128;
     static constexpr std::size_t kMaxBlockEvents = 128;
 
-    /// Resolves a `.vst3` bundle directory or `.so` file to its loadable ELF `.so` path.
+    /// The VST3 bundle folder (`Contents/<name>`) holding binaries for the CPU this build runs on:
+    /// `x86_64-linux`, `aarch64-linux`, ... (VST3 SDK "Plug-in Format Structure"). Empty when unknown.
+    static constexpr const char* kBundleArchDir =
+#if defined(__x86_64__)
+        "x86_64-linux";
+#elif defined(__aarch64__)
+        "aarch64-linux";
+#elif defined(__i386__)
+        "i386-linux";
+#elif defined(__arm__)
+        "armv7l-linux";
+#else
+        "";
+#endif
+
+    /// Resolves a `.vst3` bundle directory or `.so` file to its loadable ELF `.so` path (from the
+    /// bundle's `Contents/<kBundleArchDir>`; a bundle without binaries for this CPU gives an empty path).
     static std::filesystem::path resolve_vst3_binary(const std::filesystem::path& bundle_or_so);
 
     /// Loads a VST3 plugin `class_id_hex` (or the first Audio Module class if empty) from

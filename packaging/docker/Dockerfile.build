@@ -1,0 +1,18 @@
+# Build environment for Baccan Studio on Debian trixie (amd64 or arm64, e.g. Raspberry Pi 5).
+# Only the build dependencies documented in docs/DEVELOPMENT.md, plus python3 and ffmpeg for the
+# headless tests and the render checks. The source tree is bind-mounted, not copied:
+#
+#   docker build -t baccan-build -f packaging/docker/Dockerfile.build packaging/docker
+#   docker run --rm -v "$PWD":/src -w /src baccan-build \
+#       sh -c 'cmake --preset release && cmake --build --preset release -j3'
+#
+# See docs/HEADLESS.md.
+FROM debian:trixie
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build pkg-config git ca-certificates \
+        libsdl3-dev libgl-dev libvulkan-dev libjack-jackd2-dev libasound2-dev zlib1g-dev \
+        libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev \
+        nlohmann-json3-dev catch2 \
+        python3 ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
