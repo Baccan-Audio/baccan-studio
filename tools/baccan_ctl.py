@@ -61,6 +61,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -78,6 +79,20 @@ def default_socket_path() -> str:
     return str(base / "baccan-studio" / "mcp.sock")
 
 
+def headless_binary(binary_path: str | None) -> str:
+    """The `baccan-studio` a headless session runs: --binary, then $BACCAN_BINARY, then this checkout's
+    build/release and build/debug, then one installed on PATH (a server without a build tree)."""
+    if binary_path:
+        return binary_path
+    if os.environ.get("BACCAN_BINARY"):
+        return os.environ["BACCAN_BINARY"]
+    build = Path(__file__).resolve().parent.parent / "build"  # next to this script, never the current folder
+    for candidate in (build / "release" / "baccan-studio", build / "debug" / "baccan-studio"):
+        if candidate.exists():
+            return str(candidate)
+    return shutil.which("baccan-studio") or str(build / "release" / "baccan-studio")
+
+
 def _die_with_parent() -> None:
     """In the child, before exec: the kernel kills the headless application when this script ends, even
     when it is killed itself (a test timeout), so no `--mcp-stdio` process is left behind."""
@@ -92,10 +107,11 @@ class McpClient:
     one started for this command: that one works on its own throw-away project and configuration."""
 
     def __init__(self, socket_path: str | None, binary_path: str | None, headless: bool = False,
-                 project: str | None = None, config_dir: str | None = None) -> None:
+                 project: str | None = None, config_dir: str | None = None, log: str | None = None) -> None:
         self._sock: socket.socket | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._temp: tempfile.TemporaryDirectory[str] | None = None
+        self._log: Any = None
         self._req_id = 0
 
         headless = headless or binary_path is not None
@@ -113,22 +129,22 @@ class McpClient:
             self._sock = s
             self._sock_file = s.makefile("r", encoding="utf-8")
         else:
-            # Next to this script, never relative to the current folder.
-            build = Path(__file__).resolve().parent.parent / "build"
-            exe = binary_path or str(build / "release" / "baccan-studio")
-            if not Path(exe).exists() and (build / "debug" / "baccan-studio").exists():
-                exe = str(build / "debug" / "baccan-studio")
+            exe = headless_binary(binary_path)
+            if not Path(exe).exists():
+                raise RuntimeError(f"no baccan-studio at {exe}: build it, or give --binary or $BACCAN_BINARY")
             if not config_dir:
                 self._temp = tempfile.TemporaryDirectory(prefix="baccan-ctl-")
                 config_dir = self._temp.name
             command = [exe, "--mcp-stdio", f"--config-dir={config_dir}"]
             if project:
                 command.append(f"--project={os.path.abspath(os.path.expanduser(project))}")
+            if log:  # what the application says on stderr, for a session that fails on another machine
+                self._log = open(os.path.expanduser(log), "a", encoding="utf-8")  # noqa: SIM115
             self._proc = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,  # a full pipe would stall a long session
+                stderr=self._log or subprocess.DEVNULL,  # never a pipe: a full one would stall a long session
                 text=True,
                 preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None,
             )
@@ -157,6 +173,9 @@ class McpClient:
             raise RuntimeError("No active MCP transport")
 
         if not resp_line:
+            if self._proc is not None and self._proc.poll() is not None:
+                raise RuntimeError(f"the headless baccan-studio ended (exit status {self._proc.returncode}); "
+                                   "--log FILE keeps what it said")
             raise RuntimeError("Empty response from Baccan Studio MCP server")
         return json.loads(resp_line)
 
@@ -184,6 +203,8 @@ class McpClient:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
+        if self._log is not None:
+            self._log.close()
         if self._temp is not None:
             self._temp.cleanup()
 
@@ -1752,6 +1773,7 @@ def main() -> int:
                         help="Work in a separate headless session instead of the running application")
     parser.add_argument("--project", default=None, help="Project the headless session opens")
     parser.add_argument("--config-dir", default=None, help="Settings folder of the headless session (default: temporary)")
+    parser.add_argument("--log", default=None, help="Append the headless session's stderr to this file")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2150,7 +2172,7 @@ def main() -> int:
 
     args = parser.parse_args()
     try:
-        client = McpClient(args.socket, args.binary, args.headless, args.project, args.config_dir)
+        client = McpClient(args.socket, args.binary, args.headless, args.project, args.config_dir, args.log)
     except (RuntimeError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
