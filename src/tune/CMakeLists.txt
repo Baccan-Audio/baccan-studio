@@ -2,6 +2,7 @@
 # Pure C++20 - no SDL / ImGui / JACK / baccan_core dependency, so it can move to its own repository.
 add_library(baccan_tune STATIC
     analysis.cpp
+    detection.cpp
     edit.cpp
     fft.cpp
     harmony.cpp

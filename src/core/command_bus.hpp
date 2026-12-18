@@ -276,6 +276,27 @@ public:
                        std::uint32_t color_rgba, bool coalesce = false);
     bool delete_marker(std::uint32_t marker_id);
 
+    /// 0.2: sets the project's video (path, Timeline start, offset into the file, opacity).
+    /// Refused when the path is empty or nothing changes. `coalesce` merges a drag into one step.
+    bool set_video(VideoModel video, bool coalesce = false);
+    /// Removes the project's video; false if there is none.
+    bool clear_video();
+
+    /// 0.2 Teleprompter (docs/LYRICS.md). Replaces the song text: one line per non-empty line of
+    /// `text`. Lines that stay keep their timing; new ones go after the line before them (at
+    /// `start_beat` when the song had no lyrics), `line_beats` long. Empty text removes them all.
+    bool set_lyrics_text(std::string_view text, double start_beat, double line_beats = 4.0);
+    /// Adds one line; returns its id (0 on failure: empty text).
+    std::uint32_t add_lyric_line(double start_beat, double length_beats, std::string text);
+    /// Moves, resizes or rewrites a line (empty `text` keeps it). `coalesce` merges a drag.
+    bool update_lyric_line(std::uint32_t line_id, double start_beat, double length_beats, std::string text,
+                           bool coalesce = false);
+    /// Tap sync: starts line `line_id` at `beat` and, when `end_line_id` is set (the line tapped
+    /// before it), ends that line there, so each line lasts until the next is tapped. One undo step.
+    bool tap_lyric_line(std::uint32_t line_id, double beat, std::uint32_t end_line_id = 0);
+    bool delete_lyric_line(std::uint32_t line_id);
+    bool clear_lyrics();
+
     std::uint32_t create_midi_clip(std::uint32_t track_id, std::string name, double start_beat,
                                    double length_beats, std::vector<MidiNote> initial_notes = {},
                                    std::vector<ControllerLane> initial_controllers = {});
@@ -312,6 +333,23 @@ public:
     HarmonyTracksResult create_harmony_tracks(std::uint32_t track_id, std::uint32_t clip_id,
                                               const std::vector<HarmonyTrackSpec>& specs,
                                               const std::string& group_name = {});
+    /// Where Baccan Tune's notes went (see `vocoder_notes_track`).
+    struct VocoderTrackResult {
+        std::uint32_t track_id = 0;    ///< the vocoder's Instrument track
+        std::uint32_t clip_id = 0;     ///< its MIDI clip with the notes
+        std::uint32_t instance_id = 0; ///< the Baccan Vocoder insert
+        bool created = false;          ///< false: an earlier vocoder track of this clip was updated
+    };
+    /// Baccan Tune "Send notes to vocoder": the notes of audio clip `clip_id` (`notes`, clip-relative
+    /// beats) become a MIDI clip named `clip_name` at the clip's position on an Instrument track that
+    /// carries a Baccan Vocoder (synth carrier) keyed from `track_id`, so the vocoder sings the
+    /// corrected notes with that voice. A track made earlier for the same clip (an Instrument track
+    /// with a vocoder keyed from `track_id` and a MIDI clip of that name) gets the new notes instead
+    /// of a second track. `mute_voice` mutes the voice track (the vocoder still hears it). One undo
+    /// step. Nothing changes (track_id 0 in the result) when there is no such audio clip.
+    VocoderTrackResult vocoder_notes_track(std::uint32_t track_id, std::uint32_t clip_id, std::vector<MidiNote> notes,
+                                           const std::string& track_name, const std::string& clip_name,
+                                           bool mute_voice);
     bool move_resize_clip(std::uint32_t track_id, std::uint32_t clip_id, double new_start_beat,
                           double new_length_beats, bool coalesce = false);
     bool delete_clip(std::uint32_t track_id, std::uint32_t clip_id);
@@ -481,7 +519,7 @@ public:
     // one clip merge into one undo step (drags and sliders; call `break_coalescing` on release).
     using PitchSeed = std::shared_ptr<const tune::PitchEdit>;
     using PitchMutation = std::function<bool(tune::PitchEdit&)>;
-    enum class PitchGesture : std::uint8_t { None = 0, Notes, Scale, Correct };
+    enum class PitchGesture : std::uint8_t { None = 0, Notes, Scale, Correct, Boundary };
     bool edit_pitch(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
                     std::string description, const PitchMutation& mutate,
                     PitchGesture coalesce = PitchGesture::None);
@@ -507,8 +545,31 @@ public:
     /// Puts `note_ids` (empty = all) back to the detected pitch and timing.
     bool reset_pitch_notes(std::uint32_t track_id, std::uint32_t clip_id,
                            const std::vector<std::uint32_t>& note_ids);
-    /// Removes the clip's pitch edit altogether (notes are taken from the analysis again).
+    /// Removes the clip's pitch edit altogether (notes are taken from the analysis again, with the
+    /// Normal detection settings).
     bool clear_pitch_edit(std::uint32_t track_id, std::uint32_t clip_id);
+    /// Replaces the clip's edit by `edit`: the result of analysing it again with other detection
+    /// settings (`tune::rebase_edit`), which carries those settings. "Change Note Detection".
+    bool set_pitch_detection(std::uint32_t track_id, std::uint32_t clip_id,
+                             std::shared_ptr<const tune::PitchEdit> edit);
+    /// Stores the audio without a note at `source_s` as an unpitched block, so it can be edited;
+    /// returns its id (also when it was stored already; 0 = no such audio). With `coalesce` it joins
+    /// the undo step of the drag that follows.
+    std::uint32_t store_unpitched_block(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                        const tune::PitchContour& contour, double source_s,
+                                        PitchGesture coalesce = PitchGesture::None);
+    /// "Add note" over the output span [from_s, to_s) (tune::add_note); `result.id` 0 = refused.
+    tune::AddNoteResult add_pitch_note(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                       const tune::PitchContour& contour, double from_s, double to_s,
+                                       std::optional<double> midi = std::nullopt);
+    /// Turns an unpitched block into a note (tune::convert_to_note); `why` says why not.
+    bool convert_unpitched_block(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                 const tune::PitchContour& contour, std::uint32_t block_id,
+                                 std::optional<double> midi = std::nullopt, std::string* why = nullptr);
+    /// Moves a note's start or end without moving audio (tune::set_note_boundary).
+    bool set_pitch_note_boundary(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                 std::uint32_t note_id, tune::NoteEdge edge, double t,
+                                 const tune::PitchContour* contour = nullptr, bool coalesce = false);
 
     // ---- Automation Lanes (M6) ----------------------------------------------------------------
     std::uint32_t create_automation_lane(std::uint32_t track_id, AutomationTargetKind target_kind,

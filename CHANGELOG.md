@@ -6,8 +6,74 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+The second early release for Linux x86_64: singing and video. Baccan Tune finds more of the voice,
+a vocoder and a live autotune join the effects, a teleprompter shows the lyrics while you record, a
+video panel plays picture in sync, and the music visualizer exports the song as an MP4. Every command
+can now be searched from the Help menu.
+
+### Added
+
+- **Baccan Tune: missing notes and audio without a note.** Note detection per clip (**Detection**
+  in the Pitch Editor): Strict, Normal (unchanged) or Sensitive, and Advanced settings, analysed in
+  the background and applied in one undo step, keeping the edits that still match (Baccan asks before
+  losing any); saved with the project. Audible audio with no note shows as a hatched *no pitch*
+  block that can be selected, moved, split and changed in level, never re-pitched, or converted to a
+  note. New **Boundary** tool (move a note's start or end without moving audio) and **Add** tool
+  (drag to add a note). MCP `tune_analyze` `sensitivity` / `detection`, `tune_unpitched`,
+  `tune_edit_unpitched`, `tune_add_note`, `tune_set_boundary`; CLI `tune analyze --sensitivity`,
+  `tune unpitched`, `tune edit-unpitched`, `tune add-note`, `tune boundary`.
+
+- **Baccan Vocoder** (`baccan.vocoder`): a classic channel vocoder (8 to 32 bands, formant shift,
+  consonants, stereo spread, dry voice). The voice comes from the sidechain or the track; the
+  carrier from its own 8-voice synth played by the track's notes (MIDI clips, a live keyboard), from
+  the track (e.g. its instrument) or from the sidechain. Ten factory presets; also in the
+  `baccan-fx.clap` bundle (with a note input). Effects can now receive their track's notes
+  (`AudioDevice::accepts_notes`). Tests: `tests/audio/test_vocoder_dsp.cpp`.
+- **Baccan Tune → Vocoder...**: *Send notes to vocoder* turns the corrected notes of a clip into a
+  MIDI clip on a new track with a Baccan Vocoder keyed from the voice, so the vocoder sings the
+  corrected melody with that voice, no keyboard needed; sending again updates the same track. One
+  undo step. MCP `tune_send_to_vocoder`, CLI `tune vocoder`.
+- **Baccan Live Tune** (`baccan.livetune`): real-time pitch correction for live singing. Key and scale
+  (nine scales), retune speed down to instant (the robot effect), humanize for held notes, amount,
+  transpose, four voice ranges, mix. Pitch-synchronous resynthesis keeps the formants; latency
+  (about 20 ms on the *Mid* range) is reported for delay compensation. Six presets; also in the
+  `baccan-fx.clap` bundle. Tests: `tests/audio/test_livetune_dsp.cpp`.
+- **Teleprompter** for singing and recording vocals (View → Teleprompter,
+  [docs/LYRICS.md](docs/LYRICS.md)): paste the song's lyrics and each line becomes a block in a new
+  Lyrics lane of the Timeline, placed like subtitles in a video editor (drag, resize, retype) or by
+  tapping `Enter` along with the song. The panel shows the line being sung in big type with a
+  progress bar, the next line and a count-in. Saved in the project; MCP `lyrics_*` tools, CLI
+  `lyrics`.
+- **Help → Search commands** (`Ctrl+Shift+P`, or type in the Help menu): find any command by name, by
+  what it does or by shortcut, see where it lives and its shortcut, and run it; commands that live
+  in a panel bring that panel forward and say where to click. Every panel and extension action can
+  be found too.
+- **Help → Command Reference** and [docs/COMMANDS.md](docs/COMMANDS.md), generated from the new
+  command catalogue; **Help → Keyboard Shortcuts** now lists every shortcut, by where it works.
+- The user guide has pictures of the interface (`docs/images/`, retaken by
+  `tools/take_screenshots.py`) and a section on finding commands.
+- MCP tool `help_search_commands` and `baccan_ctl.py commands`: the same search for an AI assistant
+  and the command line.
+- **Video panel** for scoring to picture (View → Video, [docs/VIDEO.md](docs/VIDEO.md)): plays a
+  video file (MP4/H.264; MOV, MKV, WebM too) in sync with the Timeline playhead. Set where it starts
+  on the Timeline and how far into the file playback starts, dim it, and import its sound onto a new
+  audio track lined up with the picture. Saved in the project; MCP `video_set`, `video_clear`,
+  `video_import_sound`, CLI `video`. Building it needs `libswscale` (optional: without it the panel
+  says video is not supported).
+- **Baccan Visualizer** (`baccan.visualizer`), the classic music visualizer as an effect that leaves
+  the sound untouched: Bars, Mirror, Radial and Wave styles, six palettes, four backgrounds (one a
+  star field), a beat pulse that follows the kick, glow, and a 16:9 live preview in its editor.
+- **File → Export Video…**: the song as an MP4 (H.264 + AAC) with the visualizer's picture, rendered
+  offline frame by frame (720p, 1080p, 4K, square or vertical; 24 / 30 / 60 fps), with progress and
+  Cancel in the activity indicator. MCP tool and CLI: `export_video`. Needs FFmpeg with libswscale, like the Video panel.
+
 ### Changed
 
+- Baccan Tune's analysis cache is keyed on every analysis setting (some were missing), so cached notes made with other settings are not reused.
+- The first-party plugin bundle `baccan-fx` is now 0.2.0 (Visualizer, Vocoder, Live Tune); `baccan-synth`
+  and `baccan-drums` are unchanged at 0.1.0.
 - The website calls 0.1.0 an early release, as the README does, instead of alpha.
 - New screenshots of the current interface in the README and on the website (and its social card),
   taken from the Scrapyard Orbit demo song by `tools/take_screenshots.py`, offscreen and silent.

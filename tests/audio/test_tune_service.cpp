@@ -222,3 +222,48 @@ TEST_CASE("tune service: destruction while analysing, and bad input", "[tune][se
     CHECK_FALSE(service.cancel(nullptr, 1.0));
     CHECK(service.wait_idle(1s));
 }
+
+TEST_CASE("tune service keeps one analysis per detection setting, in memory and on disk", "[tune][service]") {
+    TempDir dir("baccan_tune_service_detection_test");
+    const auto buf = melody();
+    baccan::tune::DetectionSettings strict = baccan::tune::detection_preset(baccan::tune::DetectionPreset::Strict);
+    baccan::tune::DetectionSettings custom;
+    custom.min_note_seconds = 0.8F; // longer than the first note (0.7 s)
+    {
+        TuneService service(options(dir.path));
+        (void)service.request(buf, 1.0);
+        REQUIRE(service.wait_idle(20s));
+        CHECK(service.status(buf, 1.0, strict).state == TuneState::None); // not mixed up with Normal
+        (void)service.request(buf, 1.0, false, strict);
+        (void)service.request(buf, 1.0, false, custom);
+        REQUIRE(service.wait_idle(20s));
+        const TuneStatus normal = service.status(buf, 1.0);
+        const TuneStatus s = service.status(buf, 1.0, strict);
+        const TuneStatus c = service.status(buf, 1.0, custom);
+        REQUIRE(normal.state == TuneState::Ready);
+        REQUIRE(s.state == TuneState::Ready);
+        REQUIRE(c.state == TuneState::Ready);
+        CHECK(normal.result != s.result);
+        CHECK(normal.result->seed->detection.is_default());
+        CHECK(s.result->seed->detection == strict);
+        CHECK(c.result->seed->detection == custom);
+        // The setting reached the analysis: the 0.7 s note is too short for it.
+        CHECK(normal.result->seed->notes.size() == 2);
+        CHECK(c.result->seed->notes.size() == 1);
+        CHECK(file_count(dir.path) == 3);
+        // Normal is exactly the analysis without settings.
+        CHECK(TuneService::effective_settings(TuneService::Options{}.settings, {}).notes.edge_extend_seconds ==
+              TuneService::Options{}.settings.notes.edge_extend_seconds);
+    }
+    {
+        TuneService service(options(dir.path));
+        const auto copy = std::make_shared<AudioClipBuffer>(*buf);
+        (void)service.request(copy, 1.0, false, strict);
+        REQUIRE(service.wait_idle(20s));
+        const TuneStatus s = service.status(copy, 1.0, strict);
+        REQUIRE(s.state == TuneState::Ready);
+        CHECK(s.from_disk_cache);
+        CHECK(s.result->seed->detection == strict);
+        CHECK(service.status(copy, 1.0).state == TuneState::None);
+    }
+}

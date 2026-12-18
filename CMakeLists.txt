@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-studio
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Open-source Linux DAW"
     HOMEPAGE_URL "https://github.com/Baccan-Audio/baccan-studio"
     LANGUAGES C CXX)
@@ -55,8 +55,13 @@ add_library(baccan_core STATIC
     src/core/sample_processing.cpp
     src/core/paths.cpp
     src/core/video_driver.cpp
+    src/core/video_decoder.cpp
+    src/core/video_project.cpp
+    src/core/lyrics.cpp
     src/core/window_state.cpp
     src/core/layout_store.cpp
+    src/core/command_catalog.cpp
+    src/core/command_registry.cpp
     src/core/project_model.cpp
     src/core/command_bus.cpp
     src/core/command_bus_edit.cpp
@@ -94,6 +99,7 @@ add_library(baccan_core STATIC
     src/core/background_tasks.cpp
     src/core/asset_cache.cpp
     src/core/audio_codecs.cpp
+    src/core/video_encoder.cpp
     src/core/base64.cpp
     src/core/audio_stretch.cpp
     src/core/clip_tempo.cpp
@@ -120,6 +126,10 @@ set_source_files_properties(src/core/sound_setup.cpp PROPERTIES COMPILE_DEFINITI
 if(BACCAN_WITH_FFMPEG)
     target_link_libraries(baccan_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(baccan_core PUBLIC BACCAN_HAVE_FFMPEG=1)
+    if(SWSCALE_FOUND)
+        target_link_libraries(baccan_core PRIVATE PkgConfig::SWSCALE)
+        target_compile_definitions(baccan_core PRIVATE BACCAN_HAVE_SWSCALE=1)
+    endif()
 endif()
 
 # --------------------------------------------------------------------------------------------
@@ -153,6 +163,7 @@ add_library(baccan_audio STATIC
     src/plugins/sandbox_host.cpp
     src/audio/recording_session.cpp
     src/audio/track_render.cpp
+    src/audio/visualizer_export.cpp
     src/audio/tune_service.cpp
     src/audio/tune_render.cpp
     src/audio/audio_edit_service.cpp
@@ -177,6 +188,7 @@ add_library(baccan_audio STATIC
     src/ai/mcp_listen.cpp
     src/ai/mcp_app.cpp
     src/ai/mcp_layouts.cpp
+    src/ai/mcp_help.cpp
     src/ai/mcp_activity.cpp
     src/ai/mcp_drums.cpp
     src/ai/mcp_sampler.cpp
@@ -186,6 +198,7 @@ add_library(baccan_audio STATIC
     src/ai/mcp_http.cpp
     src/ai/mcp_tune.cpp
     src/ai/tune_harmony.cpp
+    src/ai/tune_vocoder.cpp
     src/ai/ai_dsp_worker_pool.cpp
     src/extensions/extension_manager.cpp
 )
@@ -210,6 +223,7 @@ add_library(baccan_ui STATIC
     src/ui/layout_rules.cpp
     src/ui/panels/routing_controls.cpp
     src/ui/panel_host.cpp
+    src/ui/command_palette.cpp
     src/ui/instrument_windows.cpp
     src/ui/widgets.cpp
     src/ui/param_widgets.cpp
@@ -218,6 +232,10 @@ add_library(baccan_ui STATIC
     src/ui/panels/timeline_tempo.cpp
     src/ui/panels/mixer_view.cpp
     src/ui/panels/loudness_panel.cpp
+    src/ui/panels/video_view.cpp
+    src/ui/panels/lyrics_view.cpp
+    src/ui/panels/timeline_lyrics.cpp
+    src/ui/video_playback.cpp
     src/ui/panels/device_panel.cpp
     src/ui/panels/drum_pad_view.cpp
     src/ui/panels/piano_roll_view.cpp
@@ -316,9 +334,10 @@ install(FILES packaging/${BACCAN_APP_ID}.mime.xml
 
 # Documentation (Help → User Guide looks in <prefix>/share/doc/baccan-studio) and the demo project.
 install(FILES README.md LICENSE CHANGELOG.md
-        docs/USER_GUIDE.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
+        docs/USER_GUIDE.md docs/COMMANDS.md docs/RECORDING.md docs/PLUGIN_HOSTING.md docs/SETTINGS.md
         docs/FLP_IMPORT.md docs/AI_LAYER.md docs/UI_WINDOWING.md docs/VOICE_AND_EQ.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY docs/images DESTINATION ${CMAKE_INSTALL_DOCDIR}) # the user guide's pictures
 install(DIRECTORY assets/demo DESTINATION ${CMAKE_INSTALL_DATADIR}/baccan-studio)
 # The UI fonts are compiled into the binary; their licences ship with the documentation.
 install(FILES assets/fonts/README.md assets/fonts/Inter-LICENSE.txt assets/fonts/Lucide-LICENSE.txt

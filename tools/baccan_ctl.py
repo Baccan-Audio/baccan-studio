@@ -46,7 +46,12 @@ Examples:
 
   # Baccan Tune: harmony tracks from audio clip 1 on track 3, waiting until they are rendered:
   python3 tools/baccan_ctl.py tune analyze 3 1 --wait
+  python3 tools/baccan_ctl.py tune analyze 3 1 --sensitivity sensitive --wait
+  python3 tools/baccan_ctl.py tune unpitched 3 1
+  python3 tools/baccan_ctl.py tune edit-unpitched 3 1 --at 12.40 --move -0.03
   python3 tools/baccan_ctl.py tune harmony 3 1 --preset third_and_fifth --wait
+  # Baccan Tune: the corrected notes of that clip sung by a Baccan Vocoder with the same voice:
+  python3 tools/baccan_ctl.py tune vocoder 3 1
 """
 
 from __future__ import annotations
@@ -414,6 +419,13 @@ def add_tune_parser(sub: Any) -> None:
     p.add_argument("--wait", action="store_true", help="Wait until it finishes")
     p.add_argument("--force", action="store_true", help="Analyse again even if cached")
     p.add_argument("--timeout", type=float, default=600.0)
+    p.add_argument("--sensitivity", choices=["strict", "normal", "sensitive"],
+                   help="Note detection preset (normal = the default); applied once the analysis is ready")
+    p.add_argument("--detection", action="append", metavar="KEY=VALUE",
+                   help="Advanced detection setting: min_note_seconds, unvoiced_bias, min_level_db, split_cents, "
+                        "merge_cents, edge_extend_seconds, edge_level_db (repeat for more)")
+    p.add_argument("--discard-lost", action="store_true",
+                   help="Apply new detection settings even if some edited notes have no match (undoable)")
     p = command("notes", "List the clip's notes")
     p.add_argument("--all", action="store_true", help="Also notes outside the part the clip plays")
     p = command("set", "Edit notes (one undo step)")
@@ -438,6 +450,28 @@ def add_tune_parser(sub: Any) -> None:
     where = p.add_mutually_exclusive_group(required=True)
     where.add_argument("--at", type=float, help="Source seconds")
     where.add_argument("--beat", type=float, help="Timeline beat")
+    p = command("add-note", "Add a note (or an unpitched block where there is no reliable pitch) over a time span")
+    span = p.add_mutually_exclusive_group(required=True)
+    span.add_argument("--span", type=float, nargs=2, metavar=("START", "END"), help="Source seconds")
+    span.add_argument("--beats", type=float, nargs=2, metavar=("START", "END"), help="Timeline beats")
+    p.add_argument("--pitch", help="Pitch as heard: A4, C#3 or a MIDI number (default: the detected pitch)")
+    p = command("boundary", "Move a note's start or end without moving audio (the note takes or gives audio)")
+    p.add_argument("note_id", type=int)
+    p.add_argument("edge", choices=["start", "end"])
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument("--at", type=float, help="Source seconds")
+    where.add_argument("--beat", type=float, help="Timeline beat")
+    p = command("unpitched", "List audible audio that has no note (unpitched blocks)")
+    p.add_argument("--all", action="store_true", help="Also blocks outside the part the clip plays")
+    p = command("edit-unpitched", "Move, split, change the level of or convert an unpitched block (one undo step)")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--block", type=int, help="Stored block id")
+    which.add_argument("--at", type=float, help="A time inside the block, source seconds")
+    p.add_argument("--move", type=float, help="Move in time, seconds")
+    p.add_argument("--gain", type=float, help="Level, dB")
+    p.add_argument("--split-at", type=float, help="Split at this source time")
+    p.add_argument("--convert", action="store_true", help="Turn it into a note")
+    p.add_argument("--pitch", help="With --convert: pitch as heard (default: the detected pitch)")
     p = command("merge", "Merge neighbouring notes")
     p.add_argument("note_ids", type=int, nargs="+")
     p = command("correct", "Correct pitch (all notes unless --notes)")
@@ -472,6 +506,9 @@ def add_tune_parser(sub: Any) -> None:
     p.add_argument("--group", action="store_true", help="Route the voices into a new group track")
     p.add_argument("--wait", action="store_true", help="Wait until every voice is rendered")
     p.add_argument("--timeout", type=float, default=600.0)
+    p = command("vocoder", "Send the corrected notes to a Baccan Vocoder keyed from this voice (one undo step)")
+    p.add_argument("--octave", type=int, choices=[-2, -1, 0, 1, 2], help="Move the notes by octaves")
+    p.add_argument("--keep-voice", action="store_true", help="Do not mute the voice track")
 
 
 def _render_text(render: dict[str, Any]) -> str:
@@ -498,6 +535,73 @@ def _print_tune_notes(data: dict[str, Any]) -> None:
               f"{n['drift']:4.2f}  {n['vibrato']:4.2f}  {n['start_s']:8.3f} {n['end_s']:8.3f}")
     if data.get("hint"):
         print(data["hint"])
+
+
+def _print_unpitched(data: dict[str, Any]) -> None:
+    blocks = data.get("unpitched", [])
+    if not blocks:
+        print("No unpitched blocks.")
+    else:
+        print("  id  start s    end s   gain dB")
+    for b in blocks:
+        ident = str(b["block_id"]) if b.get("stored") else "-"
+        print(f"{ident:>4}  {b['start_s']:8.3f} {b['end_s']:8.3f}  {b['gain_db']:+6.1f}")
+    if data.get("hint"):
+        print(data["hint"])
+
+
+def _detection_settings(specs: list[str]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for spec in specs:
+        key, sep, text = spec.partition("=")
+        if not sep:
+            raise RuntimeError(f"--detection {spec}: expected KEY=VALUE")
+        try:
+            out[key.strip()] = float(text)
+        except ValueError as exc:
+            raise RuntimeError(f"--detection {spec}: {text!r} is not a number") from exc
+    return out
+
+
+def run_tune_detection(client: "McpClient", args: argparse.Namespace) -> int:
+    """tune analyze with --sensitivity / --detection: analyses in the background, then applies (second call)."""
+    import time
+
+    call: dict[str, Any] = {"track_id": args.track_id, "clip_id": args.clip_id, "force": args.force}
+    if args.sensitivity:
+        call["sensitivity"] = args.sensitivity
+    if args.detection:
+        call["detection"] = _detection_settings(args.detection)
+    if args.discard_lost:
+        call["discard_lost"] = True
+    deadline = time.time() + args.timeout
+    while True:
+        res = client.call_tool("tune_analyze", call)
+        if not res.get("ok"):
+            if res.get("error", {}).get("code") == "edits_lost":
+                print(f"Edited notes that would be lost: {res.get('lost_note_ids')}", file=sys.stderr)
+            return _refused(res)
+        call["force"] = False
+        if res.get("applied", True) or not args.wait:
+            break
+        if time.time() > deadline:
+            raise RuntimeError("timed out waiting for the analysis")
+        if not args.json:
+            a = res.get("analysis", {})
+            print(f"{a.get('state')} {100.0 * a.get('progress', 0.0):5.1f}%", flush=True)
+        time.sleep(0.25)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("applied"):
+        print(f"Applied: {res.get('note_count')} note(s) (was {res.get('notes_before')}), "
+              f"{res.get('kept', 0)} edited note(s) kept"
+              + (f", lost {res['lost_note_ids']}" if res.get("lost_note_ids") else ""))
+    elif "applied" in res:
+        print("Analysing with these settings in the background; run the same command again (or add --wait) "
+              "to apply them.")
+    else:
+        print("These are already the clip's detection settings.")
+    return 0
 
 
 def _harmony_voice(spec: str) -> dict[str, Any]:
@@ -617,11 +721,33 @@ def run_tune_harmony(client: "McpClient", args: argparse.Namespace) -> int:
     return 0
 
 
+def run_tune_vocoder(client: "McpClient", args: argparse.Namespace) -> int:
+    call: dict[str, Any] = {"track_id": args.track_id, "clip_id": args.clip_id, "mute_voice": not args.keep_voice}
+    if args.octave is not None:
+        call["octave"] = args.octave
+    res = client.call_tool("tune_send_to_vocoder", call)
+    if not res.get("ok"):
+        return _refused(res)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        v = res["vocoder"]
+        what = "Created" if v["created"] else "Updated"
+        print(f"{what} vocoder track {v['track_id']} \"{v['track_name']}\": {v['notes']} note(s) in clip "
+              f"{v['clip_id']}, Baccan Vocoder instance {v['instance_id']}"
+              f"{', voice muted' if v['voice_muted'] else ''}")
+    return 0
+
+
 def run_tune(client: "McpClient", args: argparse.Namespace) -> int:
     import time
 
     if args.tune_cmd.startswith("harmony"):
         return run_tune_harmony(client, args)
+    if args.tune_cmd == "vocoder":
+        return run_tune_vocoder(client, args)
+    if args.tune_cmd == "analyze" and (args.sensitivity or args.detection):
+        return run_tune_detection(client, args)
 
     cmd = args.tune_cmd
     call: dict[str, Any] = {"track_id": args.track_id, "clip_id": args.clip_id}
@@ -645,6 +771,27 @@ def run_tune(client: "McpClient", args: argparse.Namespace) -> int:
         name = "tune_split_note"
         call["note_id"] = args.note_id
         optional = {"at": "at_s", "beat": "at_beat"}
+    elif cmd == "add-note":
+        name = "tune_add_note"
+        if args.span:
+            call["start_s"], call["end_s"] = args.span
+        else:
+            call["start_beat"], call["end_beat"] = args.beats
+        optional = {"pitch": "pitch"}
+    elif cmd == "boundary":
+        name = "tune_set_boundary"
+        call["note_id"] = args.note_id
+        call["edge"] = args.edge
+        optional = {"at": "at_s", "beat": "at_beat"}
+    elif cmd == "unpitched":
+        name = "tune_unpitched"
+        call["all"] = args.all
+    elif cmd == "edit-unpitched":
+        name = "tune_edit_unpitched"
+        optional = {"block": "block_id", "at": "at_s", "move": "move_s", "gain": "gain_db",
+                    "split_at": "split_at_s", "pitch": "pitch"}
+        if args.convert:
+            call["convert"] = True
     elif cmd == "merge":
         name = "tune_merge_notes"
         call["note_ids"] = args.note_ids
@@ -711,6 +858,10 @@ def run_tune(client: "McpClient", args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
     elif "notes" in res:
         _print_tune_notes(res)
+        if res.get("message"):
+            print(res["message"])
+    elif "unpitched" in res:
+        _print_unpitched(res)
     else:
         print(json.dumps(res, indent=2))
     return 0
@@ -1134,6 +1285,39 @@ def run_layout(client: "McpClient", args: Any) -> int:
     else:
         print(f"{cmd.capitalize()}: {res['name']} ({res['file']})")
     return 0 if res.get("ok") else 1
+
+
+def add_commands_parser(sub: Any) -> None:
+    p = sub.add_parser("commands", help="Find a command of the application: where it is, its shortcut, the tool "
+                                        "that does the same (Help > Search commands)")
+    p.add_argument("query", nargs="*", help="Words to look for (none: every command)")
+    p.add_argument("--category", help="Only this category (File, Timeline, Piano Roll...)")
+    p.add_argument("--limit", type=int, help="Most results (1-200)")
+    p.add_argument("--json", action="store_true", help="Print the reply as JSON")
+
+
+def run_commands(client: "McpClient", args: Any) -> int:
+    request: dict[str, Any] = {"query": " ".join(args.query)}
+    if args.category:
+        request["category"] = args.category
+    if args.limit is not None:
+        request["limit"] = args.limit
+    res = client.call_tool("help_search_commands", request)
+    if args.json or "error" in res:
+        print(json.dumps(res, indent=2))
+        return 1 if "error" in res else 0
+    for c in res["commands"]:
+        keys = f"  [{c['shortcut']}]" if c.get("shortcut") else ""
+        print(f"{c['title']}{keys}")
+        print(f"    where: {c['where']}")
+        print(f"    {c['description']}")
+        if c.get("mcp_tool"):
+            print(f"    tool: {c['mcp_tool']}")
+    if not res["commands"]:
+        print(res.get("hint", "Nothing matches"))
+    elif res["total_matches"] > res["count"]:
+        print(f"... {res['total_matches'] - res['count']} more (--limit)")
+    return 0
 
 
 def add_instrument_parser(sub: Any) -> None:
@@ -1765,6 +1949,26 @@ def main() -> int:
     p_markers.add_argument("args", nargs="*",
                            help="add BEAT [NAME] | rename ID NAME | move ID BEAT | rm ID")
 
+    p_video = sub.add_parser(
+        "video", help="The project's video for scoring to picture: show | set | clear | import-sound")
+    p_video.add_argument("action", nargs="?", default="show",
+                         choices=["show", "set", "clear", "import-sound"])
+    p_video.add_argument("--path", help="set: the video file (MP4/H.264, MOV, MKV, WebM)")
+    p_video.add_argument("--start-beat", type=float, help="set: Timeline beat where the video starts")
+    p_video.add_argument("--offset", type=float, help="set: seconds into the file where playback starts")
+    p_video.add_argument("--opacity", type=float, help="set: 0..1")
+
+    p_lyrics = sub.add_parser(
+        "lyrics", help="The song's lyrics for the Teleprompter: show | set | add | move | length | text | rm | clear")
+    p_lyrics.add_argument("action", nargs="?", default="show",
+                          choices=["show", "set", "add", "move", "length", "text", "rm", "clear"])
+    p_lyrics.add_argument("args", nargs="*",
+                          help="add BEAT TEXT | move ID BEAT | length ID BEATS | text ID TEXT | rm ID")
+    p_lyrics.add_argument("--file", help="set: read the text from this file ('-' = standard input)")
+    p_lyrics.add_argument("--text", help="set: the text itself (one line per line)")
+    p_lyrics.add_argument("--start-beat", type=float, help="set: where the first line goes (song without lyrics)")
+    p_lyrics.add_argument("--line-beats", type=float, help="set/add: length of a new line in beats (default 4)")
+
     p_clip = sub.add_parser(
         "clip",
         help="Edit clips: split | merge | merge-all | duplicate | paste | rename | trim | params | "
@@ -1936,6 +2140,7 @@ def main() -> int:
     add_player_parser(sub)
     add_preset_parser(sub)
     add_layout_parser(sub)
+    add_commands_parser(sub)
     add_instrument_parser(sub)
 
     sub.add_parser("undo", help="Undo the last CommandBus action")
@@ -2342,6 +2547,73 @@ def main() -> int:
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
 
+        if args.cmd == "video":
+            if args.action == "show":
+                video = client.read_resource("baccan://project/summary").get("video")
+                print(json.dumps(video, indent=2) if video else "No video")
+                return 0
+            if args.action == "set":
+                payload = {}
+                if args.path is not None:
+                    payload["path"] = os.path.abspath(args.path)
+                if args.start_beat is not None:
+                    payload["start_beat"] = args.start_beat
+                if args.offset is not None:
+                    payload["offset_seconds"] = args.offset
+                if args.opacity is not None:
+                    payload["opacity"] = args.opacity
+                res = client.call_tool("video_set", payload)
+            elif args.action == "clear":
+                res = client.call_tool("video_clear", {})
+            else:
+                res = client.call_tool("video_import_sound", {})
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "lyrics":
+            a = args.args
+            if args.action == "show":
+                lines = client.read_resource("baccan://project/summary").get("lyrics") or []
+                if not lines:
+                    print("No lyrics")
+                for line in lines:
+                    print(f"{line['line_id']:>4}  beat {line['start_beat']:>8.2f}  +{line['length_beats']:<6.2f} "
+                          f"{line['text']}")
+                return 0
+            if args.action == "set":
+                if args.file is not None:
+                    text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+                elif args.text is not None:
+                    text = args.text
+                else:
+                    print("lyrics set needs --file or --text", file=sys.stderr)
+                    return 2
+                payload = {"text": text}
+                if args.start_beat is not None:
+                    payload["start_beat"] = args.start_beat
+                if args.line_beats is not None:
+                    payload["line_beats"] = args.line_beats
+                res = client.call_tool("lyrics_set_text", payload)
+            elif args.action == "clear":
+                res = client.call_tool("lyrics_clear", {})
+            elif args.action == "add" and len(a) >= 2:
+                payload = {"start_beat": float(a[0]), "text": " ".join(a[1:])}
+                if args.line_beats is not None:
+                    payload["length_beats"] = args.line_beats
+                res = client.call_tool("lyrics_line_add", payload)
+            elif args.action == "rm" and len(a) == 1:
+                res = client.call_tool("lyrics_line_delete", {"line_id": int(a[0])})
+            elif args.action in ("move", "length", "text") and len(a) >= 2:
+                key = {"move": "start_beat", "length": "length_beats", "text": "text"}[args.action]
+                value = " ".join(a[1:]) if key == "text" else float(a[1])
+                res = client.call_tool("lyrics_line_update", {"line_id": int(a[0]), key: value})
+            else:
+                print("usage: lyrics add BEAT TEXT | move ID BEAT | length ID BEATS | text ID TEXT | rm ID",
+                      file=sys.stderr)
+                return 2
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
         if args.cmd == "clip":
             a = args.args
             ref = lambda s: {"track_id": int(s.split(":")[0]), "clip_id": int(s.split(":")[1])}
@@ -2570,6 +2842,9 @@ def main() -> int:
 
         if args.cmd == "layout":
             return run_layout(client, args)
+
+        if args.cmd == "commands":
+            return run_commands(client, args)
 
         if args.cmd == "instrument":
             return run_instrument(client, args)

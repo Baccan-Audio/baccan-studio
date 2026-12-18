@@ -1,9 +1,14 @@
 # Baccan Studio — user guide
 
 This guide gets you from a fresh install to a finished song. Technical details live in the
-linked documents.
+linked documents. Every command, with its shortcut and where it lives, is listed in the
+[command reference](COMMANDS.md); in the application, **Help → Search commands** (`Ctrl+Shift+P`)
+finds it for you.
+
+![Baccan Studio with the welcome song](images/main-window.png)
 
 - [Quick start](#quick-start)
+- [Finding a command: Help and search](#finding-a-command-help-and-search)
 - [1. First start](#1-first-start)
 - [2. Projects: new, open, save, recover](#2-projects-new-open-save-recover)
 - [3. Making music](#3-making-music)
@@ -23,6 +28,41 @@ linked documents.
 3. Change the sound in the **Inspector** (right), balance it in the **Mixer**.
 4. `Ctrl+S` saves everything into one `.baccan` file; **File → Export Audio…** (`Ctrl+E`) renders
    WAV, FLAC, MP3 and more.
+
+## Finding a command: Help and search
+
+You do not need to know where a command is, or its shortcut:
+
+1. Press `Ctrl+Shift+P`, or open **Help** in the menu bar and type in the search field at its top.
+2. Type what you want to do, in your own words: *save*, *split*, *export mp3*, *autotune*,
+   *where is the mixer*, or a shortcut such as *ctrl+b*.
+3. The list shows each command with its **shortcut** (on the right) and **where it lives** (under
+   its name: a menu, a button, or *right-click a clip*). Move with `Up` / `Down`; the bottom of the
+   window explains the selected command.
+4. Press `Enter` (or click it):
+   - a command that works from anywhere **runs**: *Save*, *Export Audio...*, *Toggle loop*;
+   - a command that lives in a panel (*Split clips at the playhead* in the Timeline, *Quantize* in the
+     Piano Roll) **brings that panel to the front** and the menu bar says the shortcut and where to
+     click. Panel shortcuts work while that panel has the keyboard focus: click inside it first.
+   - **Read in the guide** opens the section of this guide that explains it.
+
+![Help → Search commands, looking for "split"](images/help-search.png)
+
+The **Help** menu also has:
+
+| Item | What it does |
+|------|--------------|
+| **Search commands...** (`Ctrl+Shift+P`) | The window above |
+| **User Guide** (`F1`) | This guide |
+| **Command Reference** | Every command, its shortcut, where it lives and the AI tool that does the same ([COMMANDS.md](COMMANDS.md)) |
+| **Keyboard Shortcuts** | The shortcuts, grouped by where they work |
+| **About Baccan Studio** | Version and licence |
+
+Every panel can be found the same way: search *mixer*, *loudness* or *sampler* and press `Enter`
+to bring it to the front, even if you closed it. Commands added by extensions appear too.
+
+An AI assistant asks the same question with the `help_search_commands` tool, and the command line
+with `python3 tools/baccan_ctl.py commands export mp3`.
 
 ## 1. First start
 
@@ -51,6 +91,8 @@ panels that way again; the window keeps its size and the panels keep their propo
 first). Up to 50 layouts, names up to 64 characters (no `/` or `\`). **Reset to the default layout**
 in the same menu (or **View → Reset layout**) gives the arrangement for the window's size; your saved
 layouts stay.
+
+![The Transport](images/transport.png)
 
 | Panel | Use |
 |-------|-----|
@@ -127,6 +169,8 @@ Quitting while a project is being written waits for it to finish. Details: [ACTI
 
 ### 3.1 Tracks and notes
 
+![The Timeline with the welcome song](images/timeline.png)
+
 1. **Add a track:** the Timeline's **+** menu: *Instrument track* creates one with the built-in
    **Baccan Multi-Wave Synth**; *Audio track* an Audio track; *Aux return* a return track for shared
    effects; *Group track* a bus that sums other tracks.
@@ -148,10 +192,14 @@ Quitting while a project is being written waits for it to finish. Details: [ACTI
    bottom of the Inspector names the track that plays (the active instrument track) and has the octave
    arrows and **Panic** (stop every note). USB/MIDI keyboards are connected automatically
    (Settings → MIDI).
+![The Piano Roll](images/piano-roll.png)
+
 4. **Loop and sections:** `Ctrl+L` toggles the loop region; `Ctrl+M` drops a named marker at the
    playhead; `Ctrl+Left/Right` jump between markers.
 
 ### 3.2 Sounds and presets
+
+![The Inspector](images/inspector.png) ![The Browser](images/browser.png)
 
 The Inspector shows the track's instrument and four effect slots (click one to edit it, or **Add
 effect** for the first free slot), then the chosen device; the built-in effects include EQ,
@@ -292,6 +340,8 @@ python3 tools/baccan_ctl.py drums clear-pad 1 kick
 
 ### 3.3 Mixing
 
+![The Mixer](images/mixer.png)
+
 - **Strips:** faders, pan and mute/solo per track. Every Source track has exactly one strip in the
   Mixer, in the same order as the Timeline.
 - **Sends:** the sends on a Source track feed the Aux tracks (pre- or post-fader).
@@ -310,6 +360,8 @@ python3 tools/baccan_ctl.py drums clear-pad 1 kick
 Everything is undoable with `Ctrl+Z`.
 
 ### 3.4 Loudness, freeze, render in place and stems
+
+![The Loudness panel](images/loudness.png)
 
 - **Loudness:** the *Loudness* panel (under the Browser) shows momentary, short-term and integrated
   LUFS, loudness range, true peak, a history graph with the -23 LUFS EBU target and a spectrum of
@@ -397,6 +449,48 @@ button for its name. Every change is one undo step.
   the wheel for Q, double-click to add or switch off a band, over a live spectrum.
 
 Details, presets and measured results: [VOICE_AND_EQ.md](VOICE_AND_EQ.md).
+
+### Vocoder (Baccan Vocoder)
+
+The **Baccan Vocoder** makes a voice sing the notes of a synth: the words and the vowels come from
+the voice, the notes and the tone from the *carrier*. It is an effect; where you put it decides what
+it listens to.
+
+- **Play it from MIDI (the usual way).** Make an instrument track (no instrument is needed), load
+  *Baccan Vocoder* in one of its effect slots and, under *Sidechain* in the Inspector, choose the
+  **voice track** as the key. Play notes on that track (a MIDI clip or a live keyboard) while the
+  voice plays: the vocoder's own synth sings them with the voice. Mute the voice track to hear only
+  the vocoder; it still hears the voice.
+- **Your own synth as the carrier.** On a track with an instrument (Baccan Synth, a plugin...), set
+  *Carrier* to **Track**: the instrument's sound is what the voice shapes.
+- **Vocoder on the voice track.** Put it on the voice track, set *Voice* to **Track** and *Carrier* to
+  **Sidechain**, and key it from the synth track.
+- **From the Pitch Editor**, without a keyboard: see [Sending the notes to a vocoder](#sending-the-notes-to-a-vocoder).
+
+The controls: *Bands* (8 to 32: fewer sound retro, more sound clearer), *Low* / *High* (the range of
+the bands), *Width*, *Formant* (moves the voice's resonances down for a giant, up for a small voice,
+without changing the notes), *Attack* / *Release* (how fast the bands follow the voice), *Consonants*
+(the voice's own "s" and "t" mixed back in), the synth's *Wave* (saw to pulse), *Noise* (all the way
+for a whisper), *Detune* and *Octave*, *Stereo* (alternate bands left and right), *Dry Voice* and
+*Output*. Ten factory presets, from *Classic Robot* to *Choir Pad* and *Whisper (Noise Carrier)*.
+
+### Live pitch correction (Baccan Live Tune)
+
+**Baccan Live Tune** corrects the pitch of a voice while it plays, for singing live into a microphone
+or on a vocal track you don't want to edit note by note. Put it in an effect slot of the voice track.
+
+- **Key** and **Scale**: the notes the voice is pulled to (*Chromatic* uses all twelve).
+- **Speed**: how fast it gets there. Around 50 ms sounds natural; **0** jumps at once, the hard
+  "robot" effect.
+- **Humanize**: the longer a note is held, the more gently it is corrected, so vibrato and slides
+  stay. **Amount** pulls only part of the way; **Transpose** moves everything by semitones.
+- **Range**: pick the one that fits the singer (*Bass*, *Low*, *Mid*, *High*). A lower range delays
+  the sound a little more (about 20 ms on *Mid*); Baccan Studio compensates for it on playback.
+- **Mix** blends the corrected voice with the original (*Doubled (Half Wet)*), **Output** sets the level.
+
+Presets: *Natural*, *Tight Pop*, *Hard Tune (Robot)*, *Gentle Guide*, *Live Safety Net* and
+*Doubled (Half Wet)*. To fix single notes of a recording by hand, use
+[Baccan Tune](#39-editing-pitch-baccan-tune) instead; both can be used on the same track.
 
 ### 3.6 Tempo and time signature
 
@@ -516,6 +610,11 @@ freeze, bounce, stem and *Save as sample*. They never change the original audio.
   you picked, or free; `Shift` is fine adjustment, `Alt` free. Double-click a note to put it on the
   scale. **Time** (`Ctrl+2`): drag notes sideways. In both, drag a note's **edges** to change where it
   starts or ends (a touching neighbour follows). **Split** (`Ctrl+3`): click to cut a note.
+- **Boundary** (`Ctrl+4`): drag where a note starts or ends **without moving audio**: the note takes in
+  (or gives back) the audio next to it, for example the "s" before a syllable, so it moves and changes
+  pitch with it. A note that shares the edge gives that audio up. (Dragging an edge with Pitch or Time
+  stretches the audio instead.) **Add** (`Ctrl+5`): drag over audio that has no note to add one, at
+  the pitch where you start.
 - Select with a click, `Ctrl` / `Shift`+click or a box on empty space.
 - **Preview** (top bar): clicking a note, or dragging it up and down, plays it. *Voice* plays the note
   itself at its new pitch, *tone* a plain reference tone at the target pitch, *off* nothing. While the
@@ -535,11 +634,29 @@ freeze, bounce, stem and *Save as sample*. They never change the original audio.
 - Wheel: scroll; `Shift`+wheel: sideways; `Ctrl`+wheel: zoom in time; `Ctrl+Shift` (or `Alt`)+wheel:
   zoom in pitch; middle-drag: pan; `Ctrl+0`: show the whole clip.
 
+#### Missing notes and audio without a note
+
+Short, quiet or half-spoken words can come out with **no note**. They are not lost:
+
+- Audible audio without a note is drawn as a **hatched block** marked *no pitch*. Click it to select
+  it, drag it to move it in time (for example a little earlier), split it with the Split tool, set its
+  level in the inspector. It is never re-pitched: correction, styles and harmony leave it alone.
+  *Convert to note* (right-click or inspector) turns it into a note when it has a clear pitch.
+- **Detection: Normal** (top bar) sets how eagerly this clip's notes are found: **Strict** (fewer,
+  safer notes), **Normal** (as always) or **Sensitive** (short, quiet and half-spoken words too), and
+  under **Advanced** the minimum note length, how easily audio counts as sung, the quietest level,
+  where notes split and merge, and how far a note reaches into the audio around it (each with a tip;
+  *Reset* goes back to Normal). The clip is analysed again in the background (progress bar,
+  *Cancel*), then the new notes replace the old ones in one undo step. Your edits stay on the notes
+  that still match; if some would be lost, Baccan asks first and lists them. The setting is saved with
+  the project; projects saved before open as Normal and sound the same.
+
 | In the Pitch Editor | Action |
 |---------------------|--------|
 | `Up` / `Down` (`Shift`: 10 cents) | Move the selected notes by a step |
 | `Left` / `Right` | Previous / next note |
 | `Alt+Left` / `Alt+Right` | Move in time by 10 ms |
+| `Ctrl+1` ... `Ctrl+5` | Pitch, Time, Split, Boundary, Add tool |
 | `Ctrl+B` / `Ctrl+J` | Split at the playhead / merge neighbouring notes |
 | `Ctrl+U` | Correct to the scale (100 %) |
 | `Delete` | Reset the selected notes |
@@ -548,7 +665,8 @@ freeze, bounce, stem and *Save as sample*. They never change the original audio.
 
 Every change is one undo step, and an assistant or the terminal can do the same
 (`baccan_ctl.py tune analyze|notes|set|split|merge|correct|reset|wait|open`, with `set --hard` and
-`correct --style robot`; `wait` returns once playback has your latest edit). Details: [PITCH_EDITOR.md](PITCH_EDITOR.md#stage-4-clip-integration).
+`correct --style robot`; `wait` returns once playback has your latest edit; `analyze --sensitivity
+sensitive --wait`, `unpitched`, `edit-unpitched --at 12.4 --move -0.03`, `add-note`, `boundary`). Details: [PITCH_EDITOR.md](PITCH_EDITOR.md#stage-4-clip-integration).
 
 #### Harmony voices
 
@@ -579,6 +697,22 @@ Turn one sung or played melody into several voices: press **Harmony...** in the 
 - From the terminal: `baccan_ctl.py tune harmony-suggest T C`, then for example
   `baccan_ctl.py tune harmony T C --preset third_and_fifth --wait` or
   `--voice third_up:-6:-0.3 --voice octave_down:-9 --key D --scale natural_minor`.
+
+#### Sending the notes to a vocoder
+
+Press **Vocoder...** in the Pitch Editor, then **Send notes to vocoder**: the notes as you corrected
+them become a MIDI clip on a new track under yours, with a [Baccan Vocoder](#vocoder-baccan-vocoder)
+whose synth plays them and whose sidechain is your voice. The vocoder sings exactly your corrected
+melody with your voice: a robot or choir version of the take, no MIDI keyboard needed.
+
+- *Mute this voice* (on by default) mutes your track, so only the vocoder is heard; the vocoder
+  still hears it. *Octave* moves the notes up or down.
+- Each note is sent at its corrected pitch, rounded to the nearest semitone, with its timing.
+- After more corrections press **Send notes to vocoder** again: the same track gets the new notes.
+  One **Undo** takes a send back.
+- The notes are a normal MIDI clip: edit them in the Piano Roll, or play the vocoder track from a
+  keyboard instead.
+- From the terminal: `baccan_ctl.py tune vocoder T C` (`--octave -1`, `--keep-voice`).
 
 ### 3.10 Editing audio (Audio Editor)
 
@@ -672,6 +806,53 @@ The `.baccan` project holds a copy of every sample the sampler uses. Technical d
 - Your project saves the samples it uses, so it opens even without the library.
 
 Large instruments use a lot of memory (a full drum kit here: 2 GB). Details and limits: [PLAYER.md](PLAYER.md).
+
+### 3.13 Scoring to picture (Video)
+
+The **Video** panel (**View → Video**, or search *video*) plays a video file in sync with the
+Timeline, so you can write music against picture. One video per project; it is saved with the
+project as a reference to the file.
+
+1. **Open video...** (or the folder button in the panel's toolbar): MP4 with H.264 works everywhere;
+   MOV, MKV and WebM too.
+2. **Timeline start** is the beat where the video's first frame plays (drag, double-click to type, or
+   **At playhead**). A blue *Video* tag marks it in the Timeline's marker row.
+3. **Start in file** skips the head of the file; **Use current frame** makes the frame on screen the
+   one at the Timeline start.
+4. **Opacity** dims the picture. **Import sound** puts the file's sound on a new audio track, lined
+   up with the picture. The **×** button removes the video from the project.
+
+Every change is one undo step. Technical details: [VIDEO.md](VIDEO.md).
+
+### Singing with the lyrics (Teleprompter)
+
+The **Teleprompter** panel (**View → Teleprompter**, or search *lyrics*) shows the song's words in
+big type while you sing or record, so you don't have to read them from your phone or a sheet of
+paper. It works like subtitles in a video editor: each line of the text is a block on the Timeline.
+
+![The Lyrics lane in the Timeline and the Teleprompter counting in to the next line](images/teleprompter.png)
+
+1. **Paste the text**: in the panel's **Edit** tab, paste the lyrics (one line per line; blank
+   lines between verses are skipped), put the playhead where the singing starts and press
+   **Place on the Timeline**. The lines go one after the other, each *bars per new line* long.
+2. **Place the lines**, in whichever way is quicker:
+   - **Tap sync** (the timer button): play the song and press `Enter` as each line begins. The line
+     starts there and the one before it ends there. `Backspace` ends a line without starting the
+     next (an instrumental break), `Esc` stops. Start the playback from the verse you want to redo:
+     syncing begins with the line under the playhead.
+   - The **Lyrics lane** in the Timeline, under the bar numbers (it appears once the song has
+     lyrics): drag a line to move it, drag its left or right edge to change where it starts or
+     ends, double-click it to retype it, double-click an empty spot to add a line. Right-click a
+     line to start or end it at the playhead or delete it. Lines snap to the grid (`Alt` = free).
+3. **Read**: the **Prompt** tab shows the line being sung in large white letters with a bar that
+   fills up as the line goes by, the line just sung above it and the next one under it. Between
+   lines it shows the next one dimmed with a count-in (*3, 2, 1*). Make the text bigger or smaller
+   with the zoom buttons or `Ctrl`+mouse wheel; pop the panel out to put it on another screen.
+
+To fix a word, edit the text in the **Edit** tab and press **Apply changes**: the lines you keep stay
+where they are, a retyped line keeps its place, and added lines go right after the line before them.
+The **Lines** list under the text shows where each line starts (click: go there). The lyrics are
+saved in the project and every change is one undo step. Technical details: [LYRICS.md](LYRICS.md).
 
 ### Editing clips and tracks
 
@@ -791,6 +972,26 @@ AIFF, WavPack, APE, AC-3 and the audio track of video files (MP4, MKV, WebM, …
 them from the Browser into the Timeline like any sample. The format is recognised from the file
 contents, so a misnamed file still opens.
 
+### Exporting a video with the visualizer
+
+**File → Export Video…** writes the song as an **MP4** (H.264 picture, AAC sound) with a music
+visualizer as the picture, ready for YouTube or social media.
+
+1. Load **Baccan Visualizer** in an effect slot: on the **Master** it follows the whole mix, on a
+   track it follows that track (the video's sound is always the Master mix).
+2. *Open editor* shows the live preview while the song plays. Choose the *Style* (Bars, Mirror,
+   Radial, Wave), the *Palette*, the *Background* (Black, Gradient, Pulse, Stars), the number of
+   *Bands*, *Sensitivity*, *Smoothing*, *Glow* and *Beat Pulse* (how much the picture jumps with the
+   kick), or start from a preset.
+3. **File → Export Video…**: choose the range (whole project or loop region), the size (1280 x 720,
+   1920 x 1080, 4K, square 1080 x 1080 or vertical 1080 x 1920) and the frame rate (24, 30 or 60),
+   then the file name.
+
+The video is rendered offline, so every frame matches the music exactly whatever your computer's
+speed. The activity indicator shows the progress and can cancel it. Without a visualizer in the
+project, the video uses the default look on the Master. From an AI assistant or the CLI:
+`python3 tools/baccan_ctl.py do export_video --path /home/me/song.mp4`.
+
 ### Sample libraries
 
 **Settings → Library** (or **Libraries...** in the Browser's *Samples* tab):
@@ -843,10 +1044,14 @@ terminal tool stops and says so; `--headless` works in a separate, temporary ses
 
 ## 9. Keyboard shortcuts
 
-**Help → Keyboard Shortcuts** lists them in the application.
+**Help → Keyboard Shortcuts** lists them in the application, grouped by where they work; the
+[command reference](COMMANDS.md) has every command with its shortcut. The ones you use most:
+
+![Help → Keyboard Shortcuts](images/keyboard-shortcuts.png)
 
 | Shortcut | Action |
 |----------|--------|
+| `Ctrl+Shift+P` | **Search commands**: find anything, see its shortcut, run it |
 | `Ctrl+N` / `Ctrl+O` | New / Open |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+E` | Export audio |

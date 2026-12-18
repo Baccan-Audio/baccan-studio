@@ -62,6 +62,11 @@ struct ClipTuneMap {
 
 /// The `"pitch_edit"` object of an audio clip in the project file (defaults are not written).
 [[nodiscard]] nlohmann::json pitch_edit_to_json(const tune::PitchEdit& edit);
+/// Detection settings as JSON (`preset` plus every value) and back: a named preset (not "custom")
+/// sets the values first, the values given override it; everything is clamped. Shared by the project
+/// file and the MCP tools.
+[[nodiscard]] nlohmann::json detection_to_json(const tune::DetectionSettings& settings);
+[[nodiscard]] tune::DetectionSettings detection_from_json(const nlohmann::json& json, tune::DetectionSettings base);
 /// Reads it back (values are clamped and repaired); null when `json` is not an object.
 [[nodiscard]] std::shared_ptr<const tune::PitchEdit> pitch_edit_from_json(const nlohmann::json& json);
 

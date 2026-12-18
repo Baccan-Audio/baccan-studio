@@ -1,5 +1,7 @@
 #include "ui/panels/pitch_editor_view.hpp"
 
+#include "ai/tune_vocoder.hpp"
+
 #include "ui/theme.hpp"
 #include "ui/widgets.hpp"
 
@@ -52,11 +54,42 @@ struct PitchEditorView::Context {
     std::shared_ptr<const tune::PitchEdit> seed; ///< unedited notes from the analysis (may be null)
     std::shared_ptr<const tune::PitchEdit> edit; ///< what is shown: the clip's edit, else the seed
     double length_s = 0.0;                       ///< clip length on the timeline, seconds
+    tune::DetectionSettings detection;           ///< the clip's (Normal without an edit)
+    std::vector<tune::UnpitchedBlock> blocks;    ///< audio without a note (stored and found)
 
     [[nodiscard]] const tune::PitchContour* contour() const {
         return status.result != nullptr ? &status.result->contour : nullptr;
     }
+    /// Where audio without a pitch is drawn at output time `t`: between the pitched notes around it.
+    [[nodiscard]] double lane_midi(double t) const {
+        const tune::EditNote* before = nullptr;
+        const tune::EditNote* after = nullptr;
+        for (const tune::EditNote& n : edit->notes) {
+            if (n.unpitched) {
+                continue;
+            }
+            if (n.end_s <= t) {
+                before = &n;
+            } else if (n.start_s >= t && after == nullptr) {
+                after = &n;
+            }
+        }
+        const auto pitch = [&](const tune::EditNote& n) {
+            return tune::target_midi(n, edit->scale, map.transpose_semitones) + map.transpose_semitones;
+        };
+        if (before != nullptr && after != nullptr) {
+            return 0.5 * (pitch(*before) + pitch(*after));
+        }
+        if (before != nullptr || after != nullptr) {
+            return pitch(before != nullptr ? *before : *after);
+        }
+        return 60.0;
+    }
+    /// The pitch a note is drawn at (heard; for an unpitched block its lane).
     [[nodiscard]] double heard(const tune::EditNote& n) const {
+        if (n.unpitched) {
+            return lane_midi(0.5 * (n.start_s + n.end_s));
+        }
         return tune::target_midi(n, edit->scale, map.transpose_semitones) + map.transpose_semitones;
     }
     [[nodiscard]] bool in_clip(const tune::EditNote& n) const {
@@ -132,6 +165,7 @@ BlobColors blob_colors(ImU32 base, int alpha, int rim_alpha) {
 BlobColors kBlobNormal() { return blob_colors(tokens().accent, 235, 255); }
 BlobColors kBlobSelected() { return blob_colors(tokens().info, 245, 255); }
 BlobColors kBlobMuted() { return blob_colors(tokens().text_faint, 150, 200); }
+BlobColors kBlobUnpitched() { return blob_colors(tokens().text_dim, 120, 190); }
 ImU32 kGhostFill() { return ink(16); }
 ImU32 kGhostRim() { return ink(62); }
 ImU32 kCurveEdited() { return with_alpha(mix(tokens().text, tokens().accent_hi, 0.12F), 245); }
@@ -195,6 +229,16 @@ void stroke_blob(ImDrawList* dl, const std::vector<float>& x, const std::vector<
         outline.emplace_back(x[i], cy + half[i]);
     }
     dl->AddPolyline(outline.data(), static_cast<int>(outline.size()), col, thickness, ImDrawFlags_Closed);
+}
+
+/// Diagonal lines over x0..x1 around cy: the mark of audio without a pitch.
+void hatch(ImDrawList* dl, float x0, float x1, float cy, float half, ImU32 col, float scale) {
+    const float step = 7.0F * scale;
+    dl->PushClipRect(ImVec2(x0, cy - half), ImVec2(x1, cy + half), true);
+    for (float x = x0 - 2.0F * half; x < x1; x += step) {
+        dl->AddLine(ImVec2(x, cy + half), ImVec2(x + 2.0F * half, cy - half), col, 1.0F * scale);
+    }
+    dl->PopClipRect();
 }
 
 /// Buttons joined into one control; returns true when the choice changed.
@@ -335,11 +379,12 @@ bool PitchEditorView::build_context(Context& ctx) {
     ctx.tempo = proj.transport.tempo_map();
     ctx.map = core::clip_tune_map(ctx.clip, ctx.tempo);
     ctx.length_s = std::max(0.05, ctx.map.clip_length_s);
-    ctx.status = service_.status(ctx.clip.audio_buffer, ctx.map.buffer_scale);
+    ctx.detection = ctx.clip.pitch_edit != nullptr ? ctx.clip.pitch_edit->detection : tune::DetectionSettings{};
+    ctx.status = service_.status(ctx.clip.audio_buffer, ctx.map.buffer_scale, ctx.detection);
     // Opening a clip starts its analysis once; a cancelled one waits to be asked for again.
     if (!analysis_requested_ && (ctx.status.state == audio::TuneState::None ||
                                  ctx.status.state == audio::TuneState::Cancelled)) {
-        ctx.status = service_.request(ctx.clip.audio_buffer, ctx.map.buffer_scale);
+        ctx.status = service_.request(ctx.clip.audio_buffer, ctx.map.buffer_scale, false, ctx.detection);
     }
     analysis_requested_ = true;
     ctx.seed = ctx.status.result != nullptr ? ctx.status.result->seed : nullptr;
@@ -349,6 +394,17 @@ bool PitchEditorView::build_context(Context& ctx) {
     if (ctx.edit != nullptr) {
         std::erase_if(selected_, [&](std::uint32_t id) { return ctx.edit->find(id) == nullptr; });
     }
+    // Audio without a note: recomputed when the edit or the analysis changes.
+    if (ctx.edit != blocks_edit_ || ctx.status.result != blocks_analysis_) {
+        blocks_edit_ = ctx.edit;
+        blocks_analysis_ = ctx.status.result;
+        blocks_.clear();
+        if (ctx.edit != nullptr && ctx.contour() != nullptr) {
+            blocks_ = tune::unpitched_blocks(*ctx.contour(), *ctx.edit);
+        }
+    }
+    ctx.blocks = blocks_;
+    update_detection(ctx);
 
     // Derived data: waveform peaks and the edited pitch curve.
     if (peaks_.buffer != ctx.clip.audio_buffer) {
@@ -496,6 +552,260 @@ void PitchEditorView::edit_selected(Context& ctx, const Fn& change) {
             return true;
         },
         core::CommandBus::PitchGesture::Notes);
+}
+
+// ---- Audio without a note, added notes, detection settings ---------------------------------------
+
+int PitchEditorView::hit_block(const Context& ctx, const Layout& l, ImVec2 mouse) const {
+    if (ctx.edit == nullptr || !l.grid.contains(mouse)) {
+        return -1;
+    }
+    const float half = std::max(blob_half_height(l), 8.0F * l.scale);
+    for (std::size_t i = 0; i < ctx.blocks.size(); ++i) {
+        const tune::UnpitchedBlock& b = ctx.blocks[i];
+        if (b.stored) {
+            continue; // a stored block is a note of the edit (hit_note)
+        }
+        const float x0 = x_of_source(ctx, l, b.start_s);
+        const float x1 = std::max(x0 + 4.0F * l.scale, x_of_source(ctx, l, b.end_s));
+        const float cy = y_of_midi(l, ctx.lane_midi(0.5 * (b.start_s + b.end_s)));
+        if (mouse.x >= x0 && mouse.x < x1 && std::fabs(mouse.y - cy) <= half) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::uint32_t PitchEditorView::store_block(Context& ctx, int index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= ctx.blocks.size() || ctx.contour() == nullptr) {
+        return 0;
+    }
+    const tune::UnpitchedBlock& b = ctx.blocks[static_cast<std::size_t>(index)];
+    const std::uint32_t id = bus_.store_unpitched_block(track_id_, clip_id_, ctx.seed, *ctx.contour(),
+                                                        0.5 * (b.source_start_s + b.source_end_s),
+                                                        core::CommandBus::PitchGesture::Notes);
+    if (id != 0) {
+        if (const core::ClipModel* clip = bus_.model().find_clip(track_id_, clip_id_); clip != nullptr) {
+            ctx.edit = clip->pitch_edit; // this frame goes on with the stored block
+            ctx.clip.pitch_edit = clip->pitch_edit;
+        }
+    }
+    return id;
+}
+
+void PitchEditorView::add_note_over(Context& ctx, double from_s, double to_s, double heard_midi) {
+    if (ctx.contour() == nullptr || ctx.frozen) {
+        return;
+    }
+    const double midi = (snap_ == tune::SnapMode::Off ? heard_midi : std::round(heard_midi)) - ctx.map.transpose_semitones;
+    const tune::AddNoteResult r =
+        bus_.add_pitch_note(track_id_, clip_id_, ctx.seed, *ctx.contour(), std::min(from_s, to_s),
+                            std::max(from_s, to_s), midi);
+    if (r.id != 0) {
+        selected_ = {r.id};
+    }
+    set_notice(r.message);
+}
+
+void PitchEditorView::convert_selection(Context& ctx) {
+    if (ctx.contour() == nullptr || ctx.edit == nullptr) {
+        return;
+    }
+    std::string why;
+    for (const std::uint32_t id : selected_) {
+        const tune::EditNote* n = ctx.edit->find(id);
+        if (n == nullptr || !n->unpitched) {
+            continue;
+        }
+        std::string reason;
+        if (!bus_.convert_unpitched_block(track_id_, clip_id_, ctx.seed, *ctx.contour(), id, std::nullopt, &reason)) {
+            why = reason;
+        }
+    }
+    set_notice(why);
+}
+
+void PitchEditorView::set_notice(std::string text) {
+    notice_ = std::move(text);
+    notice_since_ = std::chrono::steady_clock::now();
+}
+
+void PitchEditorView::update_detection(Context& ctx) {
+    if (!pending_detection_.has_value()) {
+        return;
+    }
+    if (*pending_detection_ == ctx.detection) {
+        pending_detection_.reset();
+        return;
+    }
+    const audio::TuneStatus s = service_.request(ctx.clip.audio_buffer, ctx.map.buffer_scale, false, *pending_detection_);
+    if (s.state == audio::TuneState::Failed || s.state == audio::TuneState::Cancelled) {
+        set_notice(s.state == audio::TuneState::Failed ? "The analysis with these settings failed: " + s.error
+                                                       : std::string("Analysis cancelled: the settings were not changed."));
+        pending_detection_.reset();
+        return;
+    }
+    if (s.state != audio::TuneState::Ready || s.result == nullptr || confirm_open_) {
+        return;
+    }
+    tune::RebaseResult r;
+    if (ctx.clip.pitch_edit != nullptr) {
+        r = tune::rebase_edit(*ctx.clip.pitch_edit, *s.result->seed);
+    } else {
+        r.edit = *s.result->seed;
+    }
+    if (r.lost.empty()) {
+        apply_detection(ctx, r);
+        return;
+    }
+    confirm_ = std::move(r);
+    confirm_open_ = true; // never discard edits silently: ask first
+}
+
+void PitchEditorView::apply_detection(Context& ctx, const tune::RebaseResult& result) {
+    const std::size_t before = ctx.edit != nullptr ? ctx.edit->notes.size() : 0;
+    if (ctx.frozen) {
+        set_notice("The track is frozen: unfreeze it to change the detection.");
+    } else if (bus_.set_pitch_detection(track_id_, clip_id_, std::make_shared<const tune::PitchEdit>(result.edit))) {
+        char text[160];
+        std::snprintf(text, sizeof text, "%s detection: %zu notes (were %zu)%s",
+                      tune::detection_preset_name(tune::preset_of(result.edit.detection)), result.edit.notes.size(),
+                      before, result.kept > 0 ? ", your edits were kept" : "");
+        set_notice(text);
+        selected_.clear();
+    }
+    pending_detection_.reset();
+    confirm_open_ = false;
+}
+
+void PitchEditorView::draw_detection_confirm(Context& ctx) {
+    if (confirm_open_ && !ImGui::IsPopupOpen("Change note detection?")) {
+        ImGui::OpenPopup("Change note detection?");
+    }
+    if (!ImGui::BeginPopupModal("Change note detection?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    ImGui::TextUnformatted("With these settings some of your edits have no matching note any more.");
+    ImGui::Text("Kept: %zu edited notes.   Lost: %zu.", confirm_.kept, confirm_.lost.size());
+    if (ctx.edit != nullptr) {
+        std::string list;
+        for (std::size_t i = 0; i < confirm_.lost.size() && i < 12; ++i) {
+            if (const tune::EditNote* n = ctx.edit->find(confirm_.lost[i]); n != nullptr) {
+                char item[64];
+                std::snprintf(item, sizeof item, "%s%s at %.2f s", list.empty() ? "" : ", ",
+                              n->unpitched ? "block" : tune::note_name(ctx.heard(*n)).c_str(),
+                              (n->start_s - ctx.map.offset_s) / ctx.map.rate);
+                list += item;
+            }
+        }
+        if (confirm_.lost.size() > 12) {
+            list += ", ...";
+        }
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0F);
+        ImGui::TextDisabled("Lost: %s", list.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Apply and lose them")) {
+        apply_detection(ctx, confirm_);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Keep the current notes") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        pending_detection_.reset();
+        confirm_open_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void PitchEditorView::draw_detection_popup(Context& ctx) {
+    if (!ImGui::BeginPopup("##detection")) {
+        return;
+    }
+    const float scale = ImGui::GetStyle().FontScaleDpi;
+    const tune::DetectionSettings& shown = pending_detection_.value_or(ctx.detection);
+    ImGui::TextUnformatted("Note detection of this clip");
+    ImGui::TextDisabled("Changing it analyses the clip again; your edits are kept where the notes still match.");
+    ImGui::Spacing();
+    {
+        static const char* const kNames[] = {"Strict", "Normal", "Sensitive"};
+        static const char* const kTips[] = {tune::detection_preset_help(tune::DetectionPreset::Strict),
+                                            tune::detection_preset_help(tune::DetectionPreset::Normal),
+                                            tune::detection_preset_help(tune::DetectionPreset::Sensitive)};
+        const tune::DetectionPreset current = tune::preset_of(shown);
+        int value = current == tune::DetectionPreset::Custom ? -1 : static_cast<int>(current);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Sensitivity");
+        ImGui::SameLine(0.0F, 6.0F * scale);
+        if (segmented("sensitivity", kNames, kTips, 3, value) && value >= 0 && !ctx.frozen) {
+            advanced_ = tune::detection_preset(static_cast<tune::DetectionPreset>(value));
+            request_detection(advanced_);
+        }
+        if (current == tune::DetectionPreset::Custom) {
+            ImGui::SameLine(0.0F, 8.0F * scale);
+            ImGui::TextDisabled("(custom)");
+        }
+    }
+    if (ImGui::IsWindowAppearing()) {
+        advanced_ = shown;
+    }
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Advanced", advanced_open_ ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+        advanced_open_ = true;
+        struct Row {
+            const char* label;
+            float* value;
+            int field;
+            const char* format;
+            const char* tip;
+        };
+        const Row rows[] = {
+            {"Minimum note length", &advanced_.min_note_seconds, 0, "%.3f s",
+             "Shorter pitched stretches are not notes. Lower it for short words (they are often only 30-60 ms "
+             "of clear pitch)."},
+            {"Voiced / unvoiced bias", &advanced_.unvoiced_bias, 1, "%.3f",
+             "How readily audio counts as sung. Above 1: less (fewer false notes on breaths and noise). "
+             "Below 1: more; it starts to matter below about 0.05 (half-spoken and breathy words)."},
+            {"Minimum level", &advanced_.min_level_db, 2, "%.0f dBFS", "Quieter audio never becomes a note."},
+            {"Split at", &advanced_.split_cents, 3, "%.0f cents", "A pitch step this large starts a new note."},
+            {"Merge below", &advanced_.merge_cents, 4, "%.0f cents",
+             "Neighbouring parts closer than this in pitch are one note."},
+            {"Edge extension", &advanced_.edge_extend_seconds, 5, "%.3f s",
+             "How far a note reaches into the quieter audio around it (consonants, breath before a word)."},
+            {"Edge level range", &advanced_.edge_level_db, 6, "%.0f dB",
+             "... while that audio stays within this many dB of the note."},
+        };
+        for (const Row& r : rows) {
+            const tune::DetectionRange range = tune::detection_range(r.field);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 11.0F);
+            const ImGuiSliderFlags flags = r.field == 1 ? ImGuiSliderFlags_Logarithmic : ImGuiSliderFlags_None;
+            ImGui::SliderFloat(r.label, r.value, range.min, range.max, r.format, flags | ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("%s", r.tip);
+        }
+        advanced_ = tune::clamp(advanced_);
+        ImGui::BeginDisabled(ctx.frozen || advanced_ == ctx.detection);
+        if (ImGui::Button("Analyse with these settings")) {
+            request_detection(advanced_);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Reset")) {
+            advanced_ = tune::DetectionSettings{};
+        }
+        ImGui::SetItemTooltip("Back to Normal (the detection Baccan Tune always used); press Analyse to apply.");
+    }
+    if (pending_detection_.has_value()) {
+        const audio::TuneStatus s = service_.status(ctx.clip.audio_buffer, ctx.map.buffer_scale, *pending_detection_);
+        ImGui::Spacing();
+        ImGui::ProgressBar(s.progress, ImVec2(ImGui::GetFontSize() * 14.0F, 0.0F), "Analysing...");
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            (void)service_.cancel(ctx.clip.audio_buffer, ctx.map.buffer_scale, *pending_detection_);
+            pending_detection_.reset();
+        }
+    }
+    ImGui::EndPopup();
 }
 
 void PitchEditorView::split_at(Context& ctx, std::uint32_t note_id, double source_s) {
@@ -981,7 +1291,7 @@ void PitchEditorView::end_drag() {
     }
     // A plain click on one note of a multi-selection selects just that note.
     const bool note_drag = drag_ == Drag::PitchMove || drag_ == Drag::TimeMove || drag_ == Drag::StartEdge ||
-                           drag_ == Drag::EndEdge;
+                           drag_ == Drag::EndEdge || drag_ == Drag::BoundaryStart || drag_ == Drag::BoundaryEnd;
     if (note_drag && !drag_started_ && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift) {
         select_only(drag_note_);
     }
@@ -1064,6 +1374,9 @@ void PitchEditorView::update_drag(Context& ctx, const Layout& l) {
         }
         return;
     }
+    if (drag_ == Drag::AddSpan) {
+        return; // drawn by draw_unpitched, added on release
+    }
     if (!drag_started_ || drag_base_ == nullptr) {
         return;
     }
@@ -1127,6 +1440,14 @@ void PitchEditorView::update_drag(Context& ctx, const Layout& l) {
             }
         }
         (void)tune::move_notes(next, ids, delta);
+    } else if (drag_ == Drag::BoundaryStart || drag_ == Drag::BoundaryEnd) {
+        // The note takes in or gives back the audio next to it: nothing is stretched.
+        const bool at_start = drag_ == Drag::BoundaryStart;
+        const double from = at_start ? anchor->start_s : anchor->end_s;
+        double target = from + static_cast<double>(dx) * view_.spp * ctx.map.rate;
+        target = std::clamp(target, std::min(from, ctx.map.window_start()), std::max(from, ctx.map.window_end()));
+        (void)tune::set_note_boundary(next, drag_note_, at_start ? tune::NoteEdge::Start : tune::NoteEdge::End,
+                                      target, ctx.contour());
     } else {
         const bool at_start = drag_ == Drag::StartEdge;
         const double from = at_start ? anchor->start_s : anchor->end_s;
@@ -1163,6 +1484,9 @@ void PitchEditorView::handle_grid_input(Context& ctx, const Layout& l) {
         } else if (held) {
             update_drag(ctx, l);
         } else {
+            if (drag_ == Drag::AddSpan && drag_started_) {
+                add_note_over(ctx, add_from_s_, source_of_x(ctx, l, m.x), add_midi_);
+            }
             end_drag();
         }
     }
@@ -1184,7 +1508,17 @@ void PitchEditorView::handle_grid_input(Context& ctx, const Layout& l) {
 
     // Cursor shape.
     const Drag active = drag_;
-    if (active == Drag::StartEdge || active == Drag::EndEdge || active == Drag::TimeMove ||
+    const int block_under = drag_ == Drag::None && hovered && under == 0 ? hit_block(ctx, l, m) : -1;
+    if (active == Drag::None && tool_ == Tool::Add && l.grid.contains(m)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    } else if (active == Drag::AddSpan) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    } else if (active == Drag::BoundaryStart || active == Drag::BoundaryEnd ||
+               (active == Drag::None && under != 0 && tool_ == Tool::Boundary)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    } else if (active == Drag::None && block_under >= 0 && tool_ != Tool::Split) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    } else if (active == Drag::StartEdge || active == Drag::EndEdge || active == Drag::TimeMove ||
         (active == Drag::None && under != 0 && part != 0 && tool_ != Tool::Split) ||
         (active == Drag::None && under != 0 && tool_ == Tool::Time)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
@@ -1239,6 +1573,31 @@ void PitchEditorView::handle_grid_input(Context& ctx, const Layout& l) {
     if (!l.grid.contains(m) || ctx.edit == nullptr) {
         return;
     }
+    if (tool_ == Tool::Add && !ctx.frozen) {
+        // Drag over audio to add a note there (at the pitch where the drag starts).
+        add_from_s_ = source_of_x(ctx, l, m.x);
+        add_midi_ = midi_of_y(l, m.y);
+        begin_drag(ctx, l, Drag::AddSpan, 0);
+        return;
+    }
+    if (under == 0 && block_under >= 0 && !ctx.frozen) {
+        // Audio without a note: stored on first touch, then moved like a note (one undo step).
+        const double at = source_of_x(ctx, l, m.x);
+        begin_drag(ctx, l, Drag::TimeMove, 0);
+        const std::uint32_t id = store_block(ctx, block_under);
+        if (id == 0) {
+            cancel_drag();
+            return;
+        }
+        select_only(id);
+        drag_base_ = ctx.edit;
+        drag_note_ = id;
+        if (tool_ == Tool::Split) {
+            end_drag();
+            split_at(ctx, id, at);
+        }
+        return;
+    }
     if (under == 0) {
         if (!io.KeyCtrl && !io.KeyShift) {
             selected_.clear();
@@ -1274,7 +1633,18 @@ void PitchEditorView::handle_grid_input(Context& ctx, const Layout& l) {
         select_only(under);
     }
     Drag mode = tool_ == Tool::Time ? Drag::TimeMove : Drag::PitchMove;
-    if (part < 0) {
+    const tune::EditNote* grabbed = ctx.edit->find(under);
+    if (grabbed != nullptr && grabbed->unpitched && mode == Drag::PitchMove) {
+        mode = Drag::TimeMove; // no pitch to drag: an unpitched block moves in time
+    }
+    if (tool_ == Tool::Boundary) {
+        // The nearest edge of the note moves; no audio moves with it.
+        if (part == 0 && grabbed != nullptr) {
+            const float mid = 0.5F * (x_of_source(ctx, l, grabbed->start_s) + x_of_source(ctx, l, grabbed->end_s));
+            part = m.x < mid ? -1 : 1;
+        }
+        mode = part < 0 ? Drag::BoundaryStart : Drag::BoundaryEnd;
+    } else if (part < 0) {
         mode = Drag::StartEdge;
     } else if (part > 0) {
         mode = Drag::EndEdge;
@@ -1297,6 +1667,9 @@ void PitchEditorView::note_context_menu(Context& ctx) {
         }
         if (ImGui::MenuItem("Merge selected notes", "Ctrl+J", false, selected_.size() > 1 && !ctx.frozen)) {
             merge_selection(ctx);
+        }
+        if (note->unpitched && ImGui::MenuItem("Convert to note", nullptr, false, !ctx.frozen)) {
+            convert_selection(ctx);
         }
         if (ImGui::MenuItem("Correct to scale (100 %)", "Ctrl+U", false, !ctx.frozen)) {
             correct_selection(ctx, 1.0F);
@@ -1344,6 +1717,12 @@ void PitchEditorView::handle_shortcuts(Context& ctx) {
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_3)) {
         tool_ = Tool::Split;
+    }
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_4)) {
+        tool_ = Tool::Boundary;
+    }
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_5)) {
+        tool_ = Tool::Add;
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_0)) {
         fit_pending_ = true;
@@ -1652,8 +2031,9 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
 
     // 1. Ghosts: where an edited note was found.
     for (const tune::EditNote& n : ctx.edit->notes) {
-        const double detected = n.detected_midi + ctx.map.transpose_semitones;
         const double heard = ctx.heard(n);
+        // An unpitched block has no detected pitch to show: its ghost only marks a move in time.
+        const double detected = n.unpitched ? heard : n.detected_midi + ctx.map.transpose_semitones;
         if (!n.is_moved() && std::fabs(heard - detected) < 0.005) {
             continue;
         }
@@ -1697,6 +2077,9 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
                 continue;
             }
             BlobColors c = muted ? kBlobMuted() : (sel ? kBlobSelected() : kBlobNormal());
+            if (n.unpitched) {
+                c = sel ? kBlobSelected() : kBlobUnpitched();
+            }
             if (!ctx.in_clip(n)) {
                 c = {with_alpha(c.top, 70), with_alpha(c.middle, 70), with_alpha(c.bottom, 70), with_alpha(c.rim, 90)};
             }
@@ -1708,19 +2091,86 @@ void PitchEditorView::draw_notes(const Context& ctx, const Layout& l) {
             }
             fill_blob(dl, xs, halves, cy, c);
             stroke_blob(dl, xs, halves, cy, with_alpha(c.rim, sel ? 255 : 200), (sel ? 1.6F : 1.1F) * l.scale);
+            if (n.unpitched) {
+                hatch(dl, x0, x1, cy, hmax * 0.7F, ink(70), l.scale);
+            }
             // Edge handles of the hovered note.
-            if ((hover_note_ == n.id && drag_ == Drag::None && tool_ != Tool::Split) ||
-                ((drag_ == Drag::StartEdge || drag_ == Drag::EndEdge) && drag_note_ == n.id)) {
+            const bool boundary = tool_ == Tool::Boundary || drag_ == Drag::BoundaryStart || drag_ == Drag::BoundaryEnd;
+            if ((hover_note_ == n.id && drag_ == Drag::None && tool_ != Tool::Split && tool_ != Tool::Add) ||
+                ((drag_ == Drag::StartEdge || drag_ == Drag::EndEdge || drag_ == Drag::BoundaryStart ||
+                  drag_ == Drag::BoundaryEnd) &&
+                 drag_note_ == n.id)) {
                 for (const int side : {-1, 1}) {
                     const bool hot = (drag_ == Drag::None && hover_part_ == side) ||
-                                     (drag_ == Drag::StartEdge && side < 0) || (drag_ == Drag::EndEdge && side > 0);
+                                     ((drag_ == Drag::StartEdge || drag_ == Drag::BoundaryStart) && side < 0) ||
+                                     ((drag_ == Drag::EndEdge || drag_ == Drag::BoundaryEnd) && side > 0);
                     const float x = side < 0 ? x0 + 2.0F * l.scale : x1 - 2.0F * l.scale;
-                    dl->AddLine(ImVec2(x, cy - hmax * 0.8F), ImVec2(x, cy + hmax * 0.8F),
-                                hot ? ink(255) : ink(110),
-                                (hot ? 2.5F : 1.5F) * l.scale);
+                    if (boundary) {
+                        // A full-height bracket in the selection colour: the edge moves, the audio stays.
+                        const ImU32 col = hot || drag_ != Drag::None ? kSea() : with_alpha(kSea(), 150);
+                        const float t = (hot ? 2.5F : 1.8F) * l.scale;
+                        const float hook = 4.0F * l.scale * static_cast<float>(-side);
+                        dl->AddLine(ImVec2(x, cy - hmax * 1.25F), ImVec2(x, cy + hmax * 1.25F), col, t);
+                        dl->AddLine(ImVec2(x, cy - hmax * 1.25F), ImVec2(x + hook, cy - hmax * 1.25F), col, t);
+                        dl->AddLine(ImVec2(x, cy + hmax * 1.25F), ImVec2(x + hook, cy + hmax * 1.25F), col, t);
+                    } else {
+                        dl->AddLine(ImVec2(x, cy - hmax * 0.8F), ImVec2(x, cy + hmax * 0.8F),
+                                    hot ? ink(255) : ink(110), (hot ? 2.5F : 1.5F) * l.scale);
+                    }
                 }
             }
         }
+    }
+    dl->PopClipRect();
+}
+
+void PitchEditorView::draw_unpitched(const Context& ctx, const Layout& l) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(l.grid.min(), l.grid.max(), true);
+    const float hmax = blob_half_height(l) * 0.7F;
+    // Audio the analysis gave no note: a dashed, hatched block on the melody's line.
+    for (const tune::UnpitchedBlock& b : ctx.blocks) {
+        if (b.stored) {
+            continue; // drawn with the notes
+        }
+        const float x0 = x_of_source(ctx, l, b.start_s);
+        const float x1 = std::max(x0 + 3.0F * l.scale, x_of_source(ctx, l, b.end_s));
+        const float cy = y_of_midi(l, ctx.lane_midi(0.5 * (b.start_s + b.end_s)));
+        if (x1 < l.grid.x0 || x0 > l.grid.x1) {
+            continue;
+        }
+        block_rects_.emplace_back(x0, cy, x1, hmax);
+        const bool hot = drag_ == Drag::None && hover_note_ == 0 && ImGui::IsItemHovered() &&
+                         ImGui::GetIO().MousePos.x >= x0 && ImGui::GetIO().MousePos.x < x1 &&
+                         std::fabs(ImGui::GetIO().MousePos.y - cy) <= hmax;
+        dl->AddRectFilled(ImVec2(x0, cy - hmax), ImVec2(x1, cy + hmax), with_alpha(tokens().text_dim, hot ? 70 : 40),
+                          4.0F * l.scale);
+        hatch(dl, x0, x1, cy, hmax, ink(hot ? 90 : 55), l.scale);
+        // Dashed outline: not part of the edit yet.
+        const ImU32 rim = with_alpha(tokens().text_dim, hot ? 230 : 150);
+        for (float x = x0; x < x1; x += 6.0F * l.scale) {
+            const float xe = std::min(x1, x + 3.0F * l.scale);
+            dl->AddLine(ImVec2(x, cy - hmax), ImVec2(xe, cy - hmax), rim, 1.0F * l.scale);
+            dl->AddLine(ImVec2(x, cy + hmax), ImVec2(xe, cy + hmax), rim, 1.0F * l.scale);
+        }
+        dl->AddLine(ImVec2(x0, cy - hmax), ImVec2(x0, cy + hmax), rim, 1.0F * l.scale);
+        dl->AddLine(ImVec2(x1, cy - hmax), ImVec2(x1, cy + hmax), rim, 1.0F * l.scale);
+        if (x1 - x0 > 70.0F * l.scale) {
+            text_at(dl, ImVec2(x0 + 5.0F * l.scale, cy - ImGui::GetFontSize() * 0.4F), rim, "no pitch", 0.8F);
+        }
+    }
+    // The Add tool's span while dragging.
+    if (drag_ == Drag::AddSpan && drag_started_) {
+        const float xa = x_of_source(ctx, l, add_from_s_);
+        const float xb = ImGui::GetIO().MousePos.x;
+        const double midi = snap_ == tune::SnapMode::Off ? add_midi_ : std::round(add_midi_);
+        const float cy = y_of_midi(l, midi);
+        const float h = blob_half_height(l);
+        dl->AddRectFilled(ImVec2(std::min(xa, xb), cy - h), ImVec2(std::max(xa, xb), cy + h),
+                          with_alpha(kSea(), 60), 5.0F * l.scale);
+        dl->AddRect(ImVec2(std::min(xa, xb), cy - h), ImVec2(std::max(xa, xb), cy + h), kSea(), 5.0F * l.scale, 1.5F * l.scale);
+        text_at(dl, ImVec2(std::min(xa, xb) + 4.0F * l.scale, cy - h - ImGui::GetFontSize()), kTextBright(),
+                tune::note_name(midi).c_str(), 0.85F);
     }
     dl->PopClipRect();
 }
@@ -2070,8 +2520,10 @@ void PitchEditorView::draw_canvas(Context& ctx, ImVec2 size) {
     dl->AddRectFilled(l.all.min(), l.all.max(), kCanvasBg());
     dl->AddRectFilled(l.all.min(), ImVec2(l.keys.x1, l.ruler.y1), tokens().window);
     note_rects_.clear();
+    block_rects_.clear();
     grid_rect_ = ImVec4(l.grid.x0, l.grid.y0, l.grid.x1, l.grid.y1);
     draw_grid(ctx, l);
+    draw_unpitched(ctx, l);
     draw_notes(ctx, l);
     draw_curves(ctx, l);
     draw_clip_edges(ctx, l);
@@ -2163,6 +2615,17 @@ void PitchEditorView::draw_toolbar() {
     }
     ImGui::SameLine(0.0F, 16.0F * scale);
     draw_render_notice(ctx);
+    if (pending_detection_.has_value()) {
+        const audio::TuneStatus s = service_.status(ctx.clip.audio_buffer, ctx.map.buffer_scale, *pending_detection_);
+        ImGui::SameLine(0.0F, 12.0F * scale);
+        ImGui::TextDisabled("Analysing with %s detection %.0f %%",
+                            tune::detection_preset_name(tune::preset_of(*pending_detection_)),
+                            static_cast<double>(s.progress) * 100.0);
+    }
+    if (!notice_.empty() && std::chrono::steady_clock::now() - notice_since_ < std::chrono::seconds(8)) {
+        ImGui::SameLine(0.0F, 12.0F * scale);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kTextBright()), "%s", notice_.c_str());
+    }
 }
 
 void PitchEditorView::draw_controls(Context& ctx) {
@@ -2207,15 +2670,21 @@ void PitchEditorView::draw_controls(Context& ctx) {
     }
 
     {
-        static const char* const kTools[] = {"Pitch", "Time", "Split"};
+        static const char* const kTools[] = {"Pitch", "Time", "Split", "Boundary", "Add"};
         static const char* const kTips[] = {
             "Pitch tool (Ctrl+1): drag notes up and down; edges change start and end",
             "Time tool (Ctrl+2): drag notes left and right; edges stretch them",
             "Split tool (Ctrl+3): click a note to cut it in two",
+            "Boundary tool (Ctrl+4): drag where a note starts or ends WITHOUT moving audio, e.g. to give a\n"
+            "syllable its consonant. The edge two notes share moves for both. Nothing is stretched.",
+            "Add tool (Ctrl+5): drag over audio that has no note to add one, at the pitch where you start.\n"
+            "Where the audio has no reliable pitch you get an unpitched block (time and level only).",
         };
-        flow(button_width("Pitch") + button_width("Time") + button_width("Split") + 2.0F, gap);
+        flow(button_width("Pitch") + button_width("Time") + button_width("Split") + button_width("Boundary") +
+                 button_width("Add") + 4.0F,
+             gap);
         int tool = static_cast<int>(tool_);
-        if (segmented("tool", kTools, kTips, 3, tool)) {
+        if (segmented("tool", kTools, kTips, 5, tool)) {
             tool_ = static_cast<Tool>(tool);
         }
     }
@@ -2236,6 +2705,21 @@ void PitchEditorView::draw_controls(Context& ctx) {
         if (segmented("snap", kSnaps, kTips, 3, snap)) {
             snap_ = static_cast<tune::SnapMode>(snap);
         }
+    }
+    {
+        // Note detection: Sensitivity presets and the Advanced settings, per clip.
+        char label[64];
+        std::snprintf(label, sizeof label, "Detection: %s%s###detection",
+                      tune::detection_preset_name(tune::preset_of(ctx.detection)),
+                      pending_detection_.has_value() ? "..." : "");
+        flow(button_width(label) - ImGui::CalcTextSize("###detection").x, gap);
+        if (ImGui::Button(label)) {
+            ImGui::OpenPopup("##detection");
+        }
+        ImGui::SetItemTooltip("How notes are found in this clip: Strict, Normal or Sensitive, and Advanced settings.\n"
+                              "Sensitive finds short, quiet and half-spoken words too. Saved with the project.");
+        draw_detection_popup(ctx);
+        draw_detection_confirm(ctx);
     }
     const tune::Scale current = ctx.edit != nullptr ? ctx.edit->scale : tune::Scale{};
     ImGui::BeginDisabled(ctx.edit == nullptr || ctx.frozen);
@@ -2338,6 +2822,48 @@ void PitchEditorView::draw_controls(Context& ctx) {
         harmony_rect_ = ImVec4(a.x, a.y, b.x, b.y);
         ImGui::SetItemTooltip("Make extra voices (third, fifth, octave...) from this melody,\n"
                               "each on its own new track: \"Create harmony track\".");
+    }
+    {
+        // 0.2: the corrected notes drive a Baccan Vocoder that speaks with this voice. Only adds
+        // or updates a track, so a frozen source is fine.
+        flow(button_width("Vocoder..."), gap);
+        if (ImGui::Button("Vocoder...")) {
+            vocoder_message_.clear();
+            ImGui::OpenPopup("##pitch_vocoder");
+        }
+        ImGui::SetItemTooltip("Send the notes as you corrected them to a Baccan Vocoder:\n"
+                              "its synth sings this melody with this voice, no MIDI keyboard needed.");
+        if (ImGui::BeginPopup("##pitch_vocoder")) {
+            ImGui::TextUnformatted("Send notes to vocoder");
+            ImGui::TextDisabled("A track with a Baccan Vocoder plays these notes; this voice shapes them.\n"
+                                "Send again after more edits: the same track is updated.");
+            ImGui::Separator();
+            ImGui::Checkbox("Mute this voice (hear only the vocoder)", &vocoder_mute_voice_);
+            ImGui::SetNextItemWidth(160.0F * scale);
+            ImGui::SliderInt("Octave", &vocoder_octave_, -2, 2, "%+d");
+            ImGui::BeginDisabled(ctx.edit == nullptr);
+            if (ImGui::Button("Send notes to vocoder")) {
+                ai::VocoderRequest request;
+                request.mute_voice = vocoder_mute_voice_;
+                request.octave = vocoder_octave_;
+                const ai::VocoderResult sent = ai::send_to_vocoder(bus_, track_id_, clip_id_, ctx.seed, request);
+                if (sent.ok()) {
+                    const core::TrackModel* made = bus_.model().find_track(sent.track_id);
+                    vocoder_message_ = std::to_string(sent.notes) + " notes " + (sent.created ? "sent to the new track \"" : "updated on \"") +
+                                       (made != nullptr ? made->name : std::string("vocoder")) + "\".";
+                } else {
+                    vocoder_message_ = sent.error;
+                }
+            }
+            ImGui::EndDisabled();
+            if (ctx.edit == nullptr) {
+                ImGui::TextDisabled("Analyse the clip first.");
+            }
+            if (!vocoder_message_.empty()) {
+                ImGui::TextWrapped("%s", vocoder_message_.c_str());
+            }
+            ImGui::EndPopup();
+        }
     }
     {
         flow(button_width("Fit") + button_width("Follow") + button_width("Inspector") + 6.0F * scale, gap);
@@ -2449,6 +2975,43 @@ void PitchEditorView::draw_inspector_selection(Context& ctx) {
     const double transpose = ctx.map.transpose_semitones;
     const double heard = ctx.heard(n);
     const bool multi = selected_.size() > 1;
+
+    if (n.unpitched && !multi) {
+        // Audio with no reliable pitch: time and level only, until it is converted to a note.
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.7F);
+        ImGui::TextUnformatted("No pitch");
+        ImGui::PopFont();
+        ImGui::PushTextWrapPos(0.0F);
+        ImGui::TextDisabled("Audio the analysis gave no note (a short or spoken word, a consonant, a breath). Drag it "
+                            "in time, split it, or change its level; it is never re-pitched.");
+        ImGui::PopTextWrapPos();
+        ImGui::Text("%.0f ms", n.duration_s() / ctx.map.rate * 1000.0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Level");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        float gain = n.gain_db;
+        ImGui::BeginDisabled(ctx.frozen);
+        if (ImGui::SliderFloat("##block_gain", &gain, tune::kMinNoteGainDb, 12.0F, "%+.1f dB",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+            edit_selected(ctx, [&](tune::EditNote& note) { note.gain_db = gain; });
+        }
+        if (ImGui::IsItemDeactivated()) {
+            bus_.break_coalescing();
+        }
+        const bool pitched = ctx.contour() != nullptr &&
+                             tune::reliable_pitch(*ctx.contour(), n.source_start_s, n.source_end_s).has_value();
+        ImGui::BeginDisabled(!pitched);
+        if (ImGui::Button("Convert to note")) {
+            convert_selection(ctx);
+        }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("%s", pitched ? "Make it a note at the pitch found in it, so it can be re-pitched."
+                                            : "No reliable pitch in this audio: it can only be moved, split and "
+                                              "changed in level. A Sensitive detection may find more.");
+        ImGui::EndDisabled();
+        return;
+    }
 
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.7F);
     if (multi) {

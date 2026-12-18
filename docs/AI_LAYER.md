@@ -47,7 +47,7 @@ flowchart TB
 | `mixer_set_strip`, `send_set_routing`, `track_group`, `plugin_set_sidechain`, `automation_set_lane`, `automation_clear_all` | Mix |
 | `audio_analyze` | Offline render of a track or the Master: peak, true peak, RMS, LUFS, overs, correlation, third-octave spectrum (what Meter, Spectrum and Vectorscope show) |
 | `audio_waveform` | Peaks of a clip or sampler zone and the nearest zero crossing |
-| `export_mix`, `export_stems`, `midi_export` | Files |
+| `export_mix`, `export_stems`, `export_video`, `midi_export` | Files |
 | `sampler_spread_keys`, `sampler_move_slice` (sliced samplers only), `drums_update_pad`, `player_cancel`, `transport_audition` | The remaining editor actions |
 | `midi_edit_controller_point` | Add, move or delete one point of a controller curve |
 | `audio_preview`, `transport_panic` | Play a file or a clip for the person to hear; release stuck notes and stop previews |
@@ -214,6 +214,14 @@ The sound (envelopes, filter, drive, LFOs, modulation matrix, voices) is `baccan
 | `marker_add` | `beat`, `name`, `color` | Timeline section marker; markers are listed in `baccan://project/summary` |
 | `marker_update` | `marker_id`, `beat`, `name`, `color` | Move / rename / recolour |
 | `marker_delete` | `marker_id` | |
+| `video_set` | `path`, `start_beat`, `offset_seconds`, `opacity` | The project's video for scoring to picture (0.2, [VIDEO.md](VIDEO.md)); omitted fields kept; a new `path` is opened first and refused with the reason when it cannot play. `video` in `baccan://project/summary`; CLI `video set` |
+| `video_clear` | — | Removes the video; CLI `video clear` |
+| `video_import_sound` | — | The video's sound on a new audio track, lined up with the picture; returns `track_id`, `clip_id`; CLI `video import-sound` |
+| `lyrics_set_text` | `text`, `start_beat`, `line_beats` | The song's lyrics for the Teleprompter (0.2, [LYRICS.md](LYRICS.md)), one line per non-empty line; lines that stay keep their timing, new ones follow the line before them. `lyrics` in `baccan://project/summary`; CLI `lyrics set` |
+| `lyrics_line_add` | `start_beat`, `length_beats`, `text` | One line; returns `line_id`; CLI `lyrics add` |
+| `lyrics_line_update` | `line_id`, `start_beat`, `length_beats`, `text` | Move / resize / retype (omitted fields kept); CLI `lyrics move`, `lyrics length`, `lyrics text` |
+| `lyrics_line_delete` | `line_id` | CLI `lyrics rm` |
+| `lyrics_clear` | — | Removes every line; CLI `lyrics clear` |
 | `settings_set` | `patch` or `path` + `value` | Changes application settings (merge-patch; refused over the HTTP transport); read them from `baccan://settings` — see [SETTINGS.md](SETTINGS.md). An unknown setting, a wrong type or an unknown choice is refused; a number out of range is limited and listed in `clamped` |
 | `project_import_flp` | `path`, `sample_dirs` | Imports an FL Studio `.flp` (one undo step), returns a conversion report — see [FLP_IMPORT.md](FLP_IMPORT.md) |
 | `plugin_load` | `track_id`, `slot_role`, `slot_index`, `plugin_id`, `replace` | `slot_role` ∈ `instrument`, `insert_fx`; `plugin_id` from `baccan://plugins/catalog` (the old `builtin.*` ids still work), an empty string empties the slot. An unknown or missing id is an error, which lists the built-in ids for that kind of slot (`valid_plugin_ids`); a slot that refuses (no such track, an effect-only track, a frozen one) says why. **Effects are never swapped unasked:** without `slot_index` (0–3) an effect goes into the first free slot, and a slot that holds one is refused, naming it and the free slots, unless `replace` is true; emptying a slot needs its `slot_index`. A track has one instrument, so loading one swaps it. `replaced` (`plugin_id`, `instance_id`) says what left the slot. CLI `load-plugin --track T --slot S [--replace]` |
@@ -271,6 +279,7 @@ nothing changed. See [ACTIVITY.md](ACTIVITY.md).
 | `tune_open_editor` | tool | Show the editor window on a clip with notes selected (needs the app window) |
 | `tune_suggest_harmony` | tool | Read only: suggested key (project MIDI, else the clip's scale, else the melody) and the other candidates, the chords under the clip, voice presets and interval names |
 | `tune_create_harmony` | tool | Harmony voices from an analysed clip: one new audio track per voice, **one undo step**; `preset` or `voices`, `key` / `scale`, `follow_chords`, `timing_ms`, `pitch_cents`, `seed`, `group`. Returns the new track and clip ids with each voice's `render` state ([PITCH_EDITOR.md](PITCH_EDITOR.md#stage-5-harmony-tools)) |
+| `tune_send_to_vocoder` | tool | The clip's corrected notes (rounded to semitones) as a MIDI clip on an instrument track with a Baccan Vocoder keyed from the voice, **one undo step**; sending again updates that track. `mute_voice` (default true), `octave` -2..2. Returns the vocoder's track, clip and instance ids ([PITCH_EDITOR.md](PITCH_EDITOR.md#sending-notes-to-a-vocoder)) |
 
 Workflow: `tune_analyze` → poll the resource until `analysis.state` is `ready` → edit. Times are seconds of
 the source recording; `start_beat` / `end_beat` give the timeline position. Arguments:

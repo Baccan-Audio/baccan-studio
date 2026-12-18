@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <numbers>
+#include <string_view>
 #include <vector>
 
 using namespace baccan;
@@ -154,6 +155,10 @@ TEST_CASE("Analyzer editors fit every window size, with and without audio", "[m2
         {"baccan.vectorscope", {}},
         {"baccan.vectorscope", {{fx::BaccanVectorscope::View, 1.0F}, {fx::BaccanVectorscope::AutoGain, 1.0F}}},
         {"baccan.meter", {}},
+        {"baccan.visualizer", {}},
+        {"baccan.visualizer", {{fx::BaccanVisualizer::Style, 1.0F / 3.0F}, {fx::BaccanVisualizer::Background, 2.0F / 3.0F}}},
+        {"baccan.visualizer", {{fx::BaccanVisualizer::Style, 2.0F / 3.0F}, {fx::BaccanVisualizer::Background, 1.0F}}},
+        {"baccan.visualizer", {{fx::BaccanVisualizer::Style, 1.0F}}},
     };
     const std::vector<ImVec2> sizes{{400.0F, 280.0F}, {600.0F, 360.0F}, {540.0F, 620.0F}, {900.0F, 300.0F},
                                     {1600.0F, 940.0F}};
@@ -177,7 +182,11 @@ TEST_CASE("Analyzer editors fit every window size, with and without audio", "[m2
             }
             INFO("overflow " << editor.overflow_x() << " x " << editor.overflow_y());
             CHECK(editor.fits());
-            CHECK(editor.vertices > silent); // the audio is drawn
+            if (std::string_view(variant.device) != "baccan.visualizer") {
+                CHECK(editor.vertices > silent); // the audio is drawn
+            } else {
+                CHECK(silent > 100); // the visualizer draws the same shapes, still, in silence
+            }
             CHECK(editor.changes.empty());   // drawing alone changes nothing
         }
     }

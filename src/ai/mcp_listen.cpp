@@ -2,15 +2,18 @@
 
 #include "ai/mcp_refusals.hpp"
 #include "audio/track_render.hpp"
+#include "audio/visualizer_export.hpp"
 #include "core/audio_codecs.hpp"
 #include "core/audio_edit.hpp"
 #include "core/clip_channels.hpp"
 #include "core/job_registry.hpp"
 #include "core/loudness.hpp"
 #include "core/sampler_zones.hpp"
+#include "core/video_encoder.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -367,6 +370,91 @@ ListenReply write_mix(const core::ProjectModel& project, const std::filesystem::
             false};
 }
 
+/// export_video: the song with the Baccan Visualizer's picture, as an MP4 (File > Export Video).
+ListenReply export_video(const json& args, ListenContext& ctx) {
+    const auto path = args.find("path");
+    if (path == args.end() || !path->is_string() || path->get<std::string>().empty()) {
+        return fail("path is required: the .mp4 file to write");
+    }
+    const std::filesystem::path file{path->get<std::string>()};
+    if (!file.is_absolute()) {
+        return fail("path must be absolute: " + file.string() + " would be read from the application's own folder");
+    }
+    std::string ext = file.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext != ".mp4") {
+        return fail("the file must end in .mp4");
+    }
+    if (!core::video_export_available()) {
+        return fail("this build cannot write videos: it needs FFmpeg with an H.264 or MPEG-4 encoder and AAC");
+    }
+    std::optional<double> width;
+    std::optional<double> height;
+    std::optional<double> fps;
+    std::optional<double> tail;
+    std::optional<double> kbps;
+    std::optional<double> instance;
+    std::string why;
+    if (!number(args, "width", 160.0, 3840.0, width, why) || !number(args, "height", 90.0, 2160.0, height, why) ||
+        !number(args, "fps", 10.0, 60.0, fps, why) || !number(args, "tail_beats", 0.0, 256.0, tail, why) ||
+        !number(args, "audio_kbps", 64.0, 512.0, kbps, why) || !number(args, "instance_id", 1.0, 4294967295.0, instance, why)) {
+        return fail(why);
+    }
+    audio::VideoExportOptions options;
+    options.width = static_cast<int>(width.value_or(1920.0));
+    options.height = static_cast<int>(height.value_or(1080.0));
+    options.fps = static_cast<int>(fps.value_or(30.0));
+    options.audio_kbps = static_cast<int>(kbps.value_or(192.0));
+    if (options.width % 2 != 0 || options.height % 2 != 0) {
+        return fail("width and height must be even numbers (H.264 needs them)");
+    }
+    if (instance.has_value()) {
+        options.instance_id = static_cast<std::uint32_t>(*instance);
+        bool is_visualizer = false;
+        const auto check = [&](const std::optional<core::DeviceInstanceModel>& slot) {
+            is_visualizer = is_visualizer || (slot.has_value() && slot->instance_id == options.instance_id &&
+                                              slot->plugin_id == "baccan.visualizer");
+        };
+        std::ranges::for_each(ctx.bus.model().master.inserts, check);
+        for (const core::TrackModel& t : ctx.bus.model().tracks) {
+            std::ranges::for_each(t.inserts, check);
+        }
+        if (!is_visualizer) {
+            return fail("instance_id " + std::to_string(options.instance_id) +
+                        " is not a Baccan Visualizer (plugin_load plugin_id baccan.visualizer adds one)");
+        }
+    }
+    const auto range = render_range(args, ctx.bus.model(), tail.value_or(2.0), why);
+    if (!range) {
+        return fail(why);
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(file.parent_path(), ec)) {
+        return fail("the folder " + file.parent_path().string() + " does not exist");
+    }
+    options.start_beat = range->start;
+    options.end_beat = range->end;
+    return run_render(ctx, "export_video", "Exporting video", file.filename().string(),
+                      [file, options](const core::ProjectModel& project) -> ListenReply {
+                          const audio::VideoExportResult r = audio::export_visualizer_video(project, file, options);
+                          if (!r.ok) {
+                              return fail("the video could not be written: " + r.error);
+                          }
+                          return {json{{"ok", true},
+                                       {"path", file.string()},
+                                       {"seconds", r.seconds},
+                                       {"frames", r.frames},
+                                       {"width", options.width},
+                                       {"height", options.height},
+                                       {"fps", options.fps},
+                                       {"encoder", r.encoder},
+                                       {"look", r.used_visualizer ? "the project's Baccan Visualizer"
+                                                                  : "the default look (no Baccan Visualizer in the project)"},
+                                       {"picture_follows_track_id", r.track_id}},
+                                  false};
+                      });
+}
+
 /// The audio of a clip or a sampler zone.
 ListenReply waveform(const json& args, ListenContext& ctx) {
     const auto track = args.find("track_id");
@@ -508,6 +596,17 @@ void append_listen_tools(json& tools) {
          {{"path", text}, {"format", text}, {"range", range}, {"start_beat", number_type}, {"end_beat", number_type},
           {"tail_beats", number_type}, {"sample_rate", integer}, {"kbps", integer}},
          json::array({"path"}));
+    tool("export_video",
+         "Writes the song as an MP4 video (File > Export Video): H.264 picture of the Baccan Visualizer (its style, "
+         "palette and settings; the first one on the Master, else on a track, or instance_id) following the signal "
+         "where it is inserted, with the Master mix as AAC sound. Without a Baccan Visualizer in the project the "
+         "default look follows the Master. path: absolute, ending in .mp4; width / height even (default 1920 x "
+         "1080); fps 10 to 60 (default 30); range project (default) or loop, or start_beat / end_beat; tail_beats "
+         "(default 2); audio_kbps (default 192). The reply comes when the file is written.",
+         {{"path", text}, {"width", integer}, {"height", integer}, {"fps", integer}, {"range", range},
+          {"start_beat", number_type}, {"end_beat", number_type}, {"tail_beats", number_type},
+          {"audio_kbps", integer}, {"instance_id", integer}},
+         json::array({"path"}));
     tool("audio_waveform",
          "The waveform of an audio clip (clip_id) or a sampler / player zone (zone_id): bins (default 200) pairs of "
          "lowest and highest sample between start and end (omitted: all of it). Positions are the ones the other "
@@ -520,7 +619,7 @@ void append_listen_tools(json& tools) {
 }
 
 bool is_listen_tool(std::string_view name) noexcept {
-    return name == "audio_analyze" || name == "export_mix" || name == "audio_waveform";
+    return name == "audio_analyze" || name == "export_mix" || name == "export_video" || name == "audio_waveform";
 }
 
 ListenReply call_listen_tool(const std::string& name, const json& arguments, ListenContext& ctx) {
@@ -530,6 +629,9 @@ ListenReply call_listen_tool(const std::string& name, const json& arguments, Lis
     }
     if (name == "export_mix") {
         return export_mix(args, ctx);
+    }
+    if (name == "export_video") {
+        return export_video(args, ctx);
     }
     return waveform(args, ctx);
 }

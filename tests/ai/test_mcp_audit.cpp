@@ -8,9 +8,11 @@
 #include "core/app_settings.hpp"
 #include "core/audio_codecs.hpp"
 #include "core/command_bus.hpp"
+#include "core/command_catalog.hpp"
 #include "core/job_registry.hpp"
 #include "core/layout_store.hpp"
 #include "core/project_session.hpp"
+#include "core/video_encoder.hpp"
 #include "core/wav_io.hpp"
 
 #include "../player_test_utils.hpp"
@@ -24,6 +26,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -341,6 +344,41 @@ TEST_CASE("MCP: switches list their choices and parameters take the text they sh
         s.ok("plugin_set_param", {{"instance_id", instance}, {"param_name", "pan"}, {"normalized_value", v}});
     }
     CHECK(s.bus.undo_count() == undo + 1);
+}
+
+TEST_CASE("MCP: export_video writes the song with the visualizer's picture as an MP4", "[mcp][audit][visualizer]") {
+    if (!baccan::core::video_export_available()) {
+        SKIP("this FFmpeg cannot write videos");
+    }
+    const baccan::test::TempDir dir{"mcp-video"};
+    Studio s;
+    s.ok("clip_set_length", {{"track_id", s.keys}, {"clip_id", s.clip}, {"length_beats", 2}});
+    const std::string file = (dir.path / "song.mp4").string();
+    // Without a visualizer: the default look on the Master.
+    const json plain = s.ok("export_video", {{"path", file}, {"width", 320}, {"height", 180}, {"fps", 15},
+                                             {"tail_beats", 0}});
+    CHECK(std::filesystem::file_size(file) > 1000);
+    CHECK(plain.at("picture_follows_track_id") == 0);
+    CHECK(says(plain.at("look").get<std::string>(), "default"));
+    CHECK(plain.at("frames").get<int>() >= 10);
+    // With one on the keys track: its look, its signal.
+    const json loaded = s.ok("plugin_load", {{"track_id", s.keys}, {"slot_role", "insert_fx"}, {"slot_index", 0},
+                                             {"plugin_id", "baccan.visualizer"}});
+    s.ok("plugin_load_preset", {{"track_id", s.keys}, {"slot_index", 0}, {"preset_name", "Ocean Ring"}});
+    const json styled = s.ok("export_video", {{"path", file}, {"width", 320}, {"height", 180}, {"fps", 15},
+                                              {"start_beat", 0}, {"end_beat", 1}});
+    CHECK(styled.at("picture_follows_track_id") == s.keys);
+    CHECK(says(styled.at("look").get<std::string>(), "Visualizer"));
+    // Every refusal says why.
+    CHECK(says(s.refused("export_video", json::object()), "path"));
+    CHECK(says(s.refused("export_video", {{"path", "song.mp4"}}), "absolute"));
+    CHECK(says(s.refused("export_video", {{"path", (dir.path / "a.mov").string()}}), ".mp4"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"width", 321}}), "even"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"fps", 500}}), "fps"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"range", "loop"}}), "loop"));
+    CHECK(says(s.refused("export_video", {{"path", (dir.path / "no" / "x.mp4").string()}}), "does not exist"));
+    CHECK(says(s.refused("export_video", {{"path", file}, {"instance_id", 99999}}), "not a Baccan Visualizer"));
+    (void)loaded;
 }
 
 TEST_CASE("MCP: a mix is measured, written to a file and its waveform read", "[mcp][audit]") {
@@ -1007,6 +1045,39 @@ TEST_CASE("MCP: a slow tool answers later without holding the UI thread", "[mcp]
     core::JobRegistry::global().clear();
 }
 
+TEST_CASE("MCP: Help > Search commands finds a command and the tool that does the same", "[mcp][audit][help]") {
+    Studio s;
+    const json found = s.ok("help_search_commands", {{"query", "export mp3"}});
+    REQUIRE(found.at("count").get<int>() >= 1);
+    const json first = found.at("commands").at(0);
+    CHECK(first.at("id") == "file.export_audio");
+    CHECK(first.at("shortcut") == "Ctrl+E");
+    CHECK(first.at("shortcut_works") == "global");
+    CHECK(first.at("mcp_tool") == "export_mix");
+    CHECK(says(first.at("guide").get<std::string>(), "USER_GUIDE.md#"));
+    const json panel = s.ok("help_search_commands", {{"query", "quantize"}, {"category", "Piano Roll"}});
+    REQUIRE(panel.at("count").get<int>() >= 1);
+    CHECK(panel.at("commands").at(0).at("shortcut_works") == "panel");
+    CHECK(s.ok("help_search_commands", json::object()).at("count").get<std::size_t>() ==
+          core::builtin_commands().size());
+    CHECK(s.ok("help_search_commands", {{"query", "zzzzzz"}}).at("count") == 0);
+    CHECK(says(s.refused("help_search_commands", {{"category", "Nowhere"}}), "Timeline"));
+    CHECK(says(s.refused("help_search_commands", {{"limit", 0}}), "1 to 200"));
+    CHECK(says(s.refused("help_search_commands", {{"query", 3}}), "text"));
+
+    // Every tool the catalogue names exists, so the reference never points at nothing.
+    std::set<std::string> offered;
+    for (const json& t : s.tools()) {
+        offered.insert(t.at("name").get<std::string>());
+    }
+    for (const core::CommandInfo& c : core::builtin_commands()) {
+        if (!c.mcp_tool.empty()) {
+            INFO(c.id << " names " << c.mcp_tool);
+            CHECK(offered.contains(c.mcp_tool));
+        }
+    }
+}
+
 TEST_CASE("MCP: layouts are listed, renamed and deleted; saving and loading need the window", "[mcp][audit][layouts]") {
     Studio s;
     // Nothing set up (a server alone): every layout tool says so, and nothing reaches a real folder.
@@ -1108,4 +1179,64 @@ TEST_CASE("MCP: layouts are listed, renamed and deleted; saving and loading need
     s.mcp.set_settings_handlers([] { return core::to_json(core::AppSettings{}); },
                                 [](const std::string&, std::string&) { return true; });
     CHECK(says(s.refused("settings_set", {{"path", "window.width"}, {"value", 800}}), "baccan://window"));
+}
+
+TEST_CASE("MCP: the project's video is set, moved and removed with reasons for every refusal", "[mcp][audit][video]") {
+    Studio s;
+    CHECK(says(s.refused("video_clear", json::object()), "no video"));
+    CHECK(says(s.refused("video_import_sound", json::object()), "no video"));
+    CHECK(says(s.refused("video_set", {{"start_beat", 4}}), "give path"));
+    CHECK(says(s.refused("video_set", {{"path", "/nonexistent/scene.mp4"}}), "cannot play"));
+    CHECK(says(s.refused("video_set", {{"path", ""}}), "video file"));
+
+    // A video already in the project (as a loaded project has it) is placed without reopening it.
+    REQUIRE(s.bus.set_video(core::VideoModel{"/films/scene.mp4", 0.0, 0.0, 1.0F}));
+    CHECK(says(s.refused("video_set", json::object()), "give what to change"));
+    CHECK(says(s.refused("video_set", {{"start_beat", -1}}), "0 or more"));
+    CHECK(says(s.refused("video_set", {{"opacity", 2}}), "0 to 1"));
+    CHECK(s.ok("video_set", {{"start_beat", 8}, {"offset_seconds", 1.5}}).at("changed") == true);
+    CHECK(s.ok("video_set", {{"path", "/films/scene.mp4"}, {"start_beat", 8}}).at("changed") == false);
+    const json summary = json::parse(s.request("resources/read", {{"uri", "baccan://project/summary"}})
+                                         ["result"]["contents"][0]["text"].get<std::string>());
+    CHECK(summary.at("video").at("start_beat") == 8.0);
+    CHECK(summary.at("video").at("offset_seconds") == 1.5);
+    CHECK(says(s.refused("video_import_sound", json::object()), "no sound"));
+    s.ok("video_clear", json::object());
+    CHECK_FALSE(s.bus.model().video.has_value());
+    s.ok("command_undo", json::object());
+    CHECK(s.bus.model().video.has_value());
+}
+
+TEST_CASE("MCP: the song's lyrics are pasted, placed and removed with reasons for every refusal",
+          "[mcp][audit][lyrics]") {
+    Studio s;
+    CHECK(says(s.refused("lyrics_set_text", json::object()), "give text"));
+    CHECK(says(s.refused("lyrics_set_text", {{"text", 4}}), "must be a string"));
+    CHECK(says(s.refused("lyrics_set_text", {{"text", "a"}, {"line_beats", 0}}), "above 0"));
+    CHECK(says(s.refused("lyrics_set_text", {{"text", "a"}, {"start_beat", -1}}), "0 or more"));
+    CHECK(says(s.refused("lyrics_clear", json::object()), "no lyrics"));
+    CHECK(says(s.refused("lyrics_line_update", {{"line_id", 9}}), "no lyrics line 9"));
+    CHECK(says(s.refused("lyrics_line_delete", {{"line_id", 9}}), "no lyrics line 9"));
+    CHECK(says(s.refused("lyrics_line_add", {{"text", "x"}}), "start_beat"));
+    CHECK(says(s.refused("lyrics_line_add", {{"start_beat", 2}, {"text", " "}}), "text"));
+
+    CHECK(s.ok("lyrics_set_text", {{"text", "Prima\nSeconda\n\nTerza"}, {"start_beat", 4}, {"line_beats", 2}})
+              .at("lines") == 3);
+    CHECK(s.ok("lyrics_set_text", {{"text", "Prima\nSeconda\nTerza"}}).at("changed") == false);
+    const json summary = json::parse(s.request("resources/read", {{"uri", "baccan://project/summary"}})
+                                         ["result"]["contents"][0]["text"].get<std::string>());
+    REQUIRE(summary.at("lyrics").size() == 3);
+    CHECK(summary.at("lyrics")[1].at("start_beat") == 6.0);
+    const std::uint32_t second = summary.at("lyrics")[1].at("line_id").get<std::uint32_t>();
+    CHECK(s.ok("lyrics_line_update", {{"line_id", second}, {"start_beat", 7}, {"text", "Seconda!"}}).at("changed") ==
+          true);
+    CHECK(s.bus.model().find_lyric_line(second)->text == "Seconda!");
+    CHECK(s.bus.model().find_lyric_line(second)->length_beats == 2.0);
+    const json added = s.ok("lyrics_line_add", {{"start_beat", 20}, {"text", "Coda"}});
+    s.ok("lyrics_line_delete", {{"line_id", added.at("line_id")}});
+    CHECK(s.bus.model().lyrics.size() == 3);
+    s.ok("lyrics_clear", json::object());
+    CHECK(s.bus.model().lyrics.empty());
+    s.ok("command_undo", json::object());
+    CHECK(s.bus.model().lyrics.size() == 3);
 }

@@ -86,6 +86,10 @@ public:
         open_audio_editor_ = std::move(open);
     }
 
+    /// 0.2 Teleprompter: the Lyrics lane's menu shows the Teleprompter panel (`edit`: its text
+    /// editor).
+    void set_lyrics_opener(std::function<void(bool edit)> open) { open_lyrics_ = std::move(open); }
+
     /// Where Freeze / Bounce write their rendered audio (the recordings folder of the project).
     void set_render_directory(std::function<std::filesystem::path()> dir) {
         render_dir_ = std::move(dir);
@@ -115,6 +119,7 @@ private:
     std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> send_to_sampler_;
     std::function<void(std::uint32_t, std::uint32_t)> open_audio_editor_;
     std::function<void(const std::string&)> notify_;
+    std::function<void(bool)> open_lyrics_;
     EmptySongActions empty_actions_;
     std::uint64_t selection_clicks_ = 0;
     std::uint32_t clicked_track_id_ = 0;
@@ -166,6 +171,31 @@ private:
     void handle_ruler(ImDrawList* dl, const RulerGeometry& g, bool hovered, bool& left_clicked,
                       bool& right_clicked, bool double_clicked);
     void draw_ruler_popups();
+    // ---- 0.2 Teleprompter: the Lyrics lane under the time strip (timeline_lyrics.cpp) ----------
+    struct LyricsGeometry {
+        float header_x0;
+        float lane_x0;
+        float end_x;
+        float y0;
+        float y1;
+        float scale;
+    };
+    void handle_lyrics_lane(ImDrawList* dl, const LyricsGeometry& g, bool hovered, bool& left_clicked,
+                            bool& right_clicked, bool double_clicked);
+    void draw_lyrics_popups();
+    enum class LyricDrag : std::uint8_t { None, Move, Start, End };
+    LyricDrag lyric_drag_ = LyricDrag::None;
+    std::uint32_t lyric_drag_id_ = 0;
+    double lyric_anchor_beat_ = 0.0;
+    double lyric_orig_start_ = 0.0;
+    double lyric_orig_len_ = 0.0;
+    bool lyric_moved_ = false;
+    std::uint32_t lyric_ctx_id_ = 0;  ///< line under the right click (0 = empty lane)
+    double lyric_ctx_beat_ = 0.0;
+    std::uint32_t lyric_edit_id_ = 0; ///< line being retyped (0 = a new line at lyric_ctx_beat_)
+    bool lyric_edit_open_ = false;
+    bool lyric_edit_focus_ = false;
+    std::array<char, 512> lyric_edit_buf_{};
     void draw_automation_popup();
     void draw_automation_menu(); ///< right click in the automation rows: delete one or all lanes
     /// Deletes every lane of a track (0 = every track) and says how many.

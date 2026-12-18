@@ -135,4 +135,82 @@ bool CommandBus::clear_pitch_edit(std::uint32_t track_id, std::uint32_t clip_id)
     });
 }
 
+bool CommandBus::set_pitch_detection(std::uint32_t track_id, std::uint32_t clip_id,
+                                     std::shared_ptr<const tune::PitchEdit> edit) {
+    if (edit == nullptr) {
+        return false;
+    }
+    return execute("Change Note Detection", [&](ProjectModel& proj) {
+        ClipModel* clip = proj.find_clip(track_id, clip_id);
+        if (clip == nullptr || clip->kind != ClipKind::Audio) {
+            return false;
+        }
+        if (clip->pitch_edit != nullptr && *clip->pitch_edit == *edit) {
+            return false;
+        }
+        if (clip->pitch_edit == nullptr && edit->detection.is_default() && edit->is_identity()) {
+            return false; // the analysis the clip already uses
+        }
+        clip->pitch_edit = edit;
+        return true;
+    });
+}
+
+std::uint32_t CommandBus::store_unpitched_block(std::uint32_t track_id, std::uint32_t clip_id,
+                                                const PitchSeed& seed, const tune::PitchContour& contour,
+                                                double source_s, PitchGesture coalesce) {
+    std::uint32_t id = 0;
+    // Already stored: nothing to do.
+    if (const ClipModel* clip = model().find_clip(track_id, clip_id); clip != nullptr) {
+        const auto& edit = clip->pitch_edit != nullptr ? clip->pitch_edit : seed;
+        if (edit != nullptr) {
+            for (const tune::EditNote& n : edit->notes) {
+                if (n.unpitched && source_s >= n.source_start_s && source_s < n.source_end_s) {
+                    return n.id;
+                }
+            }
+        }
+    }
+    (void)edit_pitch(
+        track_id, clip_id, seed, "Edit Unpitched Audio",
+        [&](tune::PitchEdit& edit) {
+            id = tune::store_unpitched(edit, contour, source_s);
+            return id != 0;
+        },
+        coalesce);
+    return id;
+}
+
+tune::AddNoteResult CommandBus::add_pitch_note(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                               const tune::PitchContour& contour, double from_s, double to_s,
+                                               std::optional<double> midi) {
+    tune::AddNoteResult result;
+    const bool ok = edit_pitch(track_id, clip_id, seed, "Add Pitch Note", [&](tune::PitchEdit& edit) {
+        result = tune::add_note(edit, contour, from_s, to_s, midi);
+        return result.id != 0;
+    });
+    if (!ok && result.id != 0) {
+        result = {};
+        result.message = "The clip cannot be edited.";
+    }
+    return result;
+}
+
+bool CommandBus::convert_unpitched_block(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                         const tune::PitchContour& contour, std::uint32_t block_id,
+                                         std::optional<double> midi, std::string* why) {
+    return edit_pitch(track_id, clip_id, seed, "Convert to Note", [&](tune::PitchEdit& edit) {
+        return tune::convert_to_note(edit, contour, block_id, midi, why);
+    });
+}
+
+bool CommandBus::set_pitch_note_boundary(std::uint32_t track_id, std::uint32_t clip_id, const PitchSeed& seed,
+                                         std::uint32_t note_id, tune::NoteEdge edge, double t,
+                                         const tune::PitchContour* contour, bool coalesce) {
+    return edit_pitch(
+        track_id, clip_id, seed, "Move Note Boundary",
+        [&](tune::PitchEdit& edit) { return tune::set_note_boundary(edit, note_id, edge, t, contour); },
+        coalesce ? PitchGesture::Boundary : PitchGesture::None);
+}
+
 } // namespace baccan::core

@@ -12,6 +12,8 @@
 | [EXTENSION_SDK.md](EXTENSION_SDK.md) | C ABI for third-party extensions |
 | [PROJECT_FORMAT.md](PROJECT_FORMAT.md) | `.baccan` project file format (JSON text, `format` marker, legacy `.baccan.json`) |
 | [USER_GUIDE.md](USER_GUIDE.md) | **User guide**: projects, plugins, recording, export, MCP, shortcuts |
+| [COMMANDS.md](COMMANDS.md) | Generated: every command, its shortcut, where it lives and the MCP tool that does the same |
+| [HELP_AND_DOCS.md](HELP_AND_DOCS.md) | Help → Search commands, the command catalogue, and how to keep the user documentation current each release |
 | [FEATURE_AUDIT.md](FEATURE_AUDIT.md) | Verified gaps after M20 (MIDI, audio editing, mixer, plugins, workflow) and the suggested next milestones |
 | [ACTIVITY.md](ACTIVITY.md) | Background work and the activity indicator: what runs off the UI thread, what cannot and why, MCP / CLI |
 | [AUDIO_EDITOR.md](AUDIO_EDITOR.md) | The Audio Editor (waveform editing of a clip): operations, non-destructive model, threads, measured cost, MCP / CLI, limits |

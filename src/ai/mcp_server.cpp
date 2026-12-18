@@ -27,6 +27,8 @@
 #include "core/sample_library.hpp"
 #include "core/project_session.hpp"
 #include "core/wav_io.hpp"
+#include "core/video_decoder.hpp"
+#include "core/video_project.hpp"
 #include "plugins/plugin_scanner.hpp"
 
 #include <nlohmann/json.hpp>
@@ -911,6 +913,20 @@ json build_resource_project_summary(
              for (const core::MarkerModel& m : project.markers) {
                  arr.push_back({{"marker_id", m.marker_id}, {"beat", m.beat}, {"name", m.name},
                                 {"color", m.color_rgba}});
+             }
+             return arr;
+         }()},
+        {"video", project.video.has_value()
+                      ? json{{"path", project.video->path},
+                             {"start_beat", project.video->start_beat},
+                             {"offset_seconds", project.video->offset_seconds},
+                             {"opacity", project.video->opacity}}
+                      : json(nullptr)},
+        {"lyrics", [&project]() {
+             json arr = json::array();
+             for (const core::LyricLineModel& l : project.lyrics) {
+                 arr.push_back({{"line_id", l.line_id}, {"start_beat", l.start_beat},
+                                {"length_beats", l.length_beats}, {"text", l.text}});
              }
              return arr;
          }()},
@@ -1930,6 +1946,102 @@ json build_tools_list() {
                 }},
             },
             {
+                {"name", "video_set"},
+                {"description",
+                 "Sets the project's video, shown in the Video panel in sync with the Timeline for scoring to "
+                 "picture (undoable). Give `path` to load a file (MP4/H.264 best; MOV, MKV, WebM too); "
+                 "`start_beat` is where its first shown frame sits on the Timeline, `offset_seconds` how far "
+                 "into the file playback starts, `opacity` 0..1. Omitted fields keep their value (a new "
+                 "video starts at beat 0). The project summary shows the current video."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}, {"description", "video file; relative = project folder"}}},
+                        {"start_beat", {{"type", "number"}, {"minimum", 0},
+                                        {"description", "Timeline beat where the video starts"}}},
+                        {"offset_seconds", {{"type", "number"}, {"minimum", 0},
+                                            {"description", "seconds into the file where playback starts"}}},
+                        {"opacity", {{"type", "number"}, {"minimum", 0}, {"maximum", 1},
+                                     {"description", "0 hides the picture, 1 shows it fully"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "video_clear"},
+                {"description", "Removes the project's video (undoable)."},
+                {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
+            },
+            {
+                {"name", "video_import_sound"},
+                {"description",
+                 "Puts the sound of the project's video on a new audio track, lined up with the picture "
+                 "(clip at the video's start_beat, skipping offset_seconds of the file)."},
+                {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
+            },
+            {
+                {"name", "lyrics_set_text"},
+                {"description",
+                 "Teleprompter (0.2): sets the song's lyrics from text, one line per non-empty line, shown "
+                 "in the Teleprompter panel while the playhead is inside each line (undoable). Lines whose "
+                 "text is unchanged keep their timing and a changed line keeps the place of the line it "
+                 "replaces; new lines follow the line before them, `line_beats` long (default 4), starting "
+                 "at `start_beat` (default 0) when the song had no lyrics. Empty text removes them all. "
+                 "The project summary lists the lines (`lyrics`)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"text"})},
+                    {"properties", {
+                        {"text", {{"type", "string"}, {"description", "the song text, one line per line"}}},
+                        {"start_beat", {{"type", "number"}, {"minimum", 0},
+                                        {"description", "where the first line goes when the song has no lyrics yet"}}},
+                        {"line_beats", {{"type", "number"}, {"exclusiveMinimum", 0},
+                                        {"description", "length of each new line in beats (default 4)"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "lyrics_line_add"},
+                {"description", "Adds one lyrics line at a beat (undoable); returns its line_id."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"start_beat", "text"})},
+                    {"properties", {
+                        {"start_beat", {{"type", "number"}, {"minimum", 0}, {"description", "Timeline beat where the line shows"}}},
+                        {"length_beats", {{"type", "number"}, {"exclusiveMinimum", 0},
+                                          {"description", "how long it stays, in beats (default 4)"}}},
+                        {"text", {{"type", "string"}, {"description", "the words of the line"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "lyrics_line_update"},
+                {"description", "Moves, resizes or rewrites a lyrics line (omitted fields are kept; undoable)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"line_id"})},
+                    {"properties", {
+                        {"line_id", {{"type", "integer"}, {"description", "from `lyrics` in the project summary"}}},
+                        {"start_beat", {{"type", "number"}, {"minimum", 0}, {"description", "new start (Timeline beat)"}}},
+                        {"length_beats", {{"type", "number"}, {"exclusiveMinimum", 0}, {"description", "new length in beats"}}},
+                        {"text", {{"type", "string"}, {"description", "new words (empty keeps them)"}}},
+                    }},
+                }},
+            },
+            {
+                {"name", "lyrics_line_delete"},
+                {"description", "Deletes a lyrics line (undoable)."},
+                {"inputSchema", {
+                    {"type", "object"},
+                    {"required", json::array({"line_id"})},
+                    {"properties", {{"line_id", {{"type", "integer"}, {"description", "from `lyrics` in the project summary"}}}}},
+                }},
+            },
+            {
+                {"name", "lyrics_clear"},
+                {"description", "Removes all the song's lyrics (undoable)."},
+                {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
+            },
+            {
                 {"name", "settings_set"},
                 {"description",
                  "Changes application settings (persisted in settings.json). Pass either `patch` "
@@ -2226,6 +2338,7 @@ json build_tools_list() {
     append_listen_tools(result["tools"]);
     append_app_tools(result["tools"]);
     append_layout_tools(result["tools"]);
+    append_help_tools(result["tools"]); // mcp_help.cpp
     append_activity_tools(result["tools"]); // mcp_activity.cpp
     append_audio_edit_tools(result["tools"]);
     return result;
@@ -2718,6 +2831,12 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
         }
 
+        if (is_help_tool(tool_name)) { // Help → Search commands (mcp_help.cpp)
+            const HelpReply reply =
+                call_help_tool(tool_name, args, command_source_ ? command_source_() : core::builtin_commands());
+            return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
+        }
+
         if (is_layout_tool(tool_name)) { // named layouts of the panels (mcp_layouts.cpp)
             const LayoutReply reply = call_layout_tool(tool_name, args, layout_host_, over_http);
             return make_jsonrpc_result(id, make_tool_response(reply.content, reply.is_error)).dump();
@@ -3078,6 +3197,141 @@ std::string McpServer::dispatch_message(std::string_view request_json, bool over
         if (tool_name == "marker_delete") {
             const bool ok = bus_.delete_marker(args.value("marker_id", 0U));
             return make_jsonrpc_result(id, make_tool_response({{"ok", ok}}, !ok)).dump();
+        }
+
+        if (tool_name == "video_set") {
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const auto& current = bus_.model().video;
+            if (!current.has_value() && !args.contains("path")) {
+                return refuse("the project has no video yet: give path");
+            }
+            if (!args.contains("path") && !args.contains("start_beat") && !args.contains("offset_seconds") &&
+                !args.contains("opacity")) {
+                return refuse("give what to change: path, start_beat, offset_seconds or opacity");
+            }
+            core::VideoModel v = current.value_or(core::VideoModel{});
+            for (const char* key : {"start_beat", "offset_seconds", "opacity"}) {
+                if (args.contains(key) && (!args[key].is_number() || args[key].get<double>() < 0.0 ||
+                                           !std::isfinite(args[key].get<double>()))) {
+                    return refuse(std::string(key) + " must be a number of 0 or more");
+                }
+            }
+            if (args.contains("opacity") && args["opacity"].get<double>() > 1.0) {
+                return refuse("opacity goes from 0 to 1");
+            }
+            if (args.contains("path")) {
+                if (!args["path"].is_string() || args["path"].get<std::string>().empty()) {
+                    return refuse("path must name a video file");
+                }
+                const std::string path = args["path"].get<std::string>();
+                if (!current.has_value() || current->path != path) {
+                    std::string why;
+                    if (core::VideoDecoder::open(core::resolve_video_path(bus_.model(), path), &why) == nullptr) {
+                        return refuse("cannot play that file: " + why);
+                    }
+                    v.offset_seconds = 0.0;
+                }
+                v.path = path;
+            }
+            v.start_beat = args.value("start_beat", v.start_beat);
+            v.offset_seconds = args.value("offset_seconds", v.offset_seconds);
+            v.opacity = static_cast<float>(args.value("opacity", static_cast<double>(v.opacity)));
+            if (current.has_value() && *current == v) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", false}}, false)).dump();
+            }
+            if (!bus_.set_video(v)) {
+                return refuse("the video could not be set");
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}, {"changed", true}}, false)).dump();
+        }
+
+        if (tool_name == "video_clear") {
+            if (!bus_.clear_video()) {
+                return make_jsonrpc_result(id, make_tool_response(
+                    {{"ok", false}, {"error", "the project has no video"}}, true)).dump();
+            }
+            return make_jsonrpc_result(id, make_tool_response({{"ok", true}}, false)).dump();
+        }
+
+        if (tool_name == "video_import_sound") {
+            std::string why;
+            const auto made = core::import_video_sound(bus_, &why);
+            if (made.clip_id == 0U) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            }
+            return make_jsonrpc_result(id, make_tool_response(
+                {{"ok", true}, {"track_id", made.track_id}, {"clip_id", made.clip_id}}, false)).dump();
+        }
+
+        if (tool_name.starts_with("lyrics_")) {
+            const auto refuse = [&](const std::string& why) {
+                return make_jsonrpc_result(id, make_tool_response({{"ok", false}, {"error", why}}, true)).dump();
+            };
+            const auto done = [&](json result) {
+                result["ok"] = true;
+                return make_jsonrpc_result(id, make_tool_response(std::move(result), false)).dump();
+            };
+            const auto bad_number = [&](const char* key, bool positive) {
+                if (!args.contains(key)) {
+                    return false;
+                }
+                const json& v = args[key];
+                return !v.is_number() || !std::isfinite(v.get<double>()) || v.get<double>() < 0.0 ||
+                       (positive && v.get<double>() <= 0.0);
+            };
+            if (bad_number("start_beat", false)) {
+                return refuse("start_beat must be a number of 0 or more");
+            }
+            if (bad_number("line_beats", true) || bad_number("length_beats", true)) {
+                return refuse("the length must be a number above 0 (beats)");
+            }
+            if (args.contains("text") && !args["text"].is_string()) {
+                return refuse("text must be a string");
+            }
+            if (tool_name == "lyrics_set_text") {
+                if (!args.contains("text")) {
+                    return refuse("give text: the song's lyrics, one line per line");
+                }
+                const bool changed = bus_.set_lyrics_text(args["text"].get<std::string>(),
+                                                          args.value("start_beat", 0.0), args.value("line_beats", 4.0));
+                return done({{"changed", changed}, {"lines", bus_.model().lyrics.size()}});
+            }
+            if (tool_name == "lyrics_line_add") {
+                if (!args.contains("start_beat")) {
+                    return refuse("give start_beat");
+                }
+                const std::uint32_t line = bus_.add_lyric_line(args["start_beat"].get<double>(),
+                                                               args.value("length_beats", 4.0),
+                                                               args.value("text", std::string{}));
+                if (line == 0U) {
+                    return refuse("give the line's text");
+                }
+                return done({{"line_id", line}});
+            }
+            if (tool_name == "lyrics_clear") {
+                if (!bus_.clear_lyrics()) {
+                    return refuse("the song has no lyrics");
+                }
+                return done(json::object());
+            }
+            const std::uint32_t line_id = args.value("line_id", 0U);
+            const core::LyricLineModel* line = bus_.model().find_lyric_line(line_id);
+            if (line == nullptr) {
+                return refuse("there is no lyrics line " + std::to_string(line_id) +
+                              " (`lyrics` in baccan://project/summary lists them)");
+            }
+            if (tool_name == "lyrics_line_update") {
+                const bool changed = bus_.update_lyric_line(line_id, args.value("start_beat", line->start_beat),
+                                                            args.value("length_beats", line->length_beats),
+                                                            args.value("text", std::string{}));
+                return done({{"changed", changed}});
+            }
+            if (tool_name == "lyrics_line_delete") {
+                (void)bus_.delete_lyric_line(line_id);
+                return done(json::object());
+            }
         }
 
         if (tool_name == "settings_set") {

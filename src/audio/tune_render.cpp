@@ -71,7 +71,8 @@ std::shared_ptr<const core::AudioClipBuffer> render_tuned_audio(const core::Clip
     }
     const core::ClipTuneMap map = core::clip_tune_map(clip, tempo);
     try {
-        const auto analysis = TuneService::analyze_now(*clip.audio_buffer, map.buffer_scale, options);
+        const auto analysis = TuneService::analyze_now(*clip.audio_buffer, map.buffer_scale, options, nullptr,
+                                                       clip.pitch_edit->detection);
         if (analysis == nullptr) {
             return nullptr;
         }
@@ -444,10 +445,12 @@ void TuneRenderService::process(Clip& clip, const Target& target, std::uint64_t 
         return;
     }
 
-    TuneStatus status = analysis_.status(target.buffer, target.scale);
+    // The analysis the clip's notes come from (its detection settings): the same voiced frames.
+    const tune::DetectionSettings& detection = target.edit->detection;
+    TuneStatus status = analysis_.status(target.buffer, target.scale, detection);
     const bool stale = status.state == TuneState::Cancelled || status.state == TuneState::Failed;
     if (status.state == TuneState::None || (stale && clip.requested_serial != serial)) {
-        status = analysis_.request(target.buffer, target.scale);
+        status = analysis_.request(target.buffer, target.scale, false, detection);
         clip.requested_serial = serial;
     }
     if (status.state == TuneState::Queued || status.state == TuneState::Running) {

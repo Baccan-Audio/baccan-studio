@@ -35,7 +35,7 @@ std::optional<core::KeyEstimate> melody_key(const core::ClipModel& clip, const c
     for (const tune::EditNote& n : lead.notes) {
         const double from = std::max(n.start_s, map.window_start());
         const double to = std::min(n.end_s, map.window_end());
-        if (to - from <= 1e-6 || n.gain_db <= tune::kMinNoteGainDb) {
+        if (to - from <= 1e-6 || n.unpitched || n.gain_db <= tune::kMinNoteGainDb) {
             continue;
         }
         const double heard =

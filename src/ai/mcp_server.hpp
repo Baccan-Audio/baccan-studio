@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/command_catalog.hpp"
+
 #include "audio/audio_engine.hpp"
 #include "audio/automation_recorder.hpp"
 #include "audio/midi_learn.hpp"
@@ -11,6 +13,7 @@
 #include "ai/mcp_activity.hpp"
 #include "ai/mcp_app.hpp"
 #include "ai/mcp_layouts.hpp"
+#include "ai/mcp_help.hpp"
 #include "ai/mcp_compose.hpp"
 #include "ai/mcp_player.hpp"
 #include "ai/mcp_presets.hpp"
@@ -201,6 +204,11 @@ public:
     void set_app_host(AppHost host) { app_host_ = std::move(host); }
     /// Named layouts and the main window (mcp_layouts.cpp): what the application offers of them.
     void set_layout_host(LayoutHost host) { layout_host_ = std::move(host); }
+    /// The commands `help_search_commands` searches: the application's registry (panels and
+    /// extensions included). Unset: the built-in catalogue.
+    void set_command_source(std::function<std::vector<core::CommandInfo>()> source) {
+        command_source_ = std::move(source);
+    }
 
     [[nodiscard]] bool is_running() const noexcept {
         return running_.load(std::memory_order_acquire);
@@ -300,6 +308,7 @@ private:
     ProjectHost project_host_;
     AppHost app_host_;
     LayoutHost layout_host_;
+    std::function<std::vector<core::CommandInfo>()> command_source_;
     std::uint64_t saved_revision_ = 0; ///< without a host: the revision last saved or opened
     std::filesystem::path saved_file_;  ///< without a host: the project's file
 

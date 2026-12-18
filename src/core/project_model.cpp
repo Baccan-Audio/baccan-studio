@@ -170,6 +170,24 @@ MarkerModel* ProjectModel::find_marker(std::uint32_t marker_id) noexcept {
     return nullptr;
 }
 
+LyricLineModel* ProjectModel::find_lyric_line(std::uint32_t line_id) noexcept {
+    for (LyricLineModel& l : lyrics) {
+        if (l.line_id == line_id) {
+            return &l;
+        }
+    }
+    return nullptr;
+}
+
+const LyricLineModel* ProjectModel::find_lyric_line(std::uint32_t line_id) const noexcept {
+    for (const LyricLineModel& l : lyrics) {
+        if (l.line_id == line_id) {
+            return &l;
+        }
+    }
+    return nullptr;
+}
+
 const MarkerModel* ProjectModel::find_marker(std::uint32_t marker_id) const noexcept {
     for (const MarkerModel& m : markers) {
         if (m.marker_id == marker_id) {
@@ -184,7 +202,7 @@ bool ProjectModel::operator==(const ProjectModel& other) const noexcept {
         !doubles_close(transport.bpm, other.transport.bpm) ||
         transport.time_sig_num != other.transport.time_sig_num ||
         transport.time_sig_den != other.transport.time_sig_den ||
-        midi_mappings != other.midi_mappings ||
+        midi_mappings != other.midi_mappings || video != other.video || lyrics != other.lyrics ||
         transport.tempo_points != other.transport.tempo_points ||
         transport.signature_points != other.transport.signature_points ||
         transport.loop_enabled != other.transport.loop_enabled ||

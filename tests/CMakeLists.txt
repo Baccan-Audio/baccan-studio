@@ -72,6 +72,7 @@ add_executable(baccan_tests
     core/test_app_settings.cpp
     core/test_window_state.cpp
     core/test_layout_store.cpp
+    core/test_command_catalog.cpp
     core/test_demo_projects.cpp
     core/test_sample_library.cpp
     core/test_pad_samples.cpp
@@ -90,6 +91,8 @@ add_executable(baccan_tests
     ai/test_mcp_player.cpp
     ai/test_mcp_drums.cpp
     core/test_video_driver.cpp
+    core/test_video.cpp
+    core/test_lyrics.cpp
     core/test_project_session.cpp
     core/test_audio_codecs.cpp
     core/test_project_container.cpp
@@ -119,6 +122,8 @@ add_executable(baccan_tests
     audio/test_devices.cpp
     audio/test_equalizer.cpp
     audio/test_voice_dsp.cpp
+    audio/test_vocoder_dsp.cpp
+    audio/test_livetune_dsp.cpp
     audio/test_audio_graph.cpp
     audio/test_audio_engine_rt.cpp
     audio/test_first_playable.cpp
@@ -128,6 +133,7 @@ add_executable(baccan_tests
     audio/test_midi_controllers_m22.cpp
     audio/test_aftertouch_m26.cpp
     audio/test_analyzers_m26.cpp
+    audio/test_visualizer.cpp
     audio/test_analyzer_meters_m26.cpp
     ai/test_mcp_analyzers.cpp
     ai/test_mcp_voice_eq.cpp
@@ -210,6 +216,7 @@ add_executable(baccan_tune_tests
     tune/test_edit.cpp
     tune/test_render.cpp
     tune/test_harmony.cpp
+    tune/test_detection.cpp
     isolated_user_dirs.cpp
 )
 target_include_directories(baccan_tune_tests PRIVATE tune)
@@ -220,6 +227,10 @@ catch_discover_tests(baccan_tune_tests PROPERTIES LABELS "tune")
 add_executable(baccan_tune_render_report EXCLUDE_FROM_ALL ../tools/tune_render_report.cpp)
 target_include_directories(baccan_tune_render_report PRIVATE tune)
 target_link_libraries(baccan_tune_render_report PRIVATE baccan_tune baccan::warnings)
+
+add_executable(baccan_tune_detection_report EXCLUDE_FROM_ALL ../tools/tune_detection_report.cpp)
+target_include_directories(baccan_tune_detection_report PRIVATE tune)
+target_link_libraries(baccan_tune_detection_report PRIVATE baccan_tune baccan::warnings)
 
 add_executable(baccan_tune_report EXCLUDE_FROM_ALL ../tools/tune_report.cpp)
 target_include_directories(baccan_tune_report PRIVATE tune)
@@ -243,4 +254,5 @@ target_sources(baccan_ui_tests PRIVATE ui/test_kit_ui.cpp) # docs/UI_DESIGN.md
 target_sources(baccan_ui_tests PRIVATE ui/test_readouts_ui.cpp)
 target_sources(baccan_ui_tests PRIVATE ui/test_main_window_ui.cpp) # stage 2: layout classes, panel chrome
 target_sources(baccan_ui_tests PRIVATE ui/test_layouts_ui.cpp) # named layouts (docs/UI_WINDOWING.md)
+target_sources(baccan_ui_tests PRIVATE ui/test_command_palette_ui.cpp) # Help → Search commands
 catch_discover_tests(baccan_ui_tests PROPERTIES LABELS "ui")

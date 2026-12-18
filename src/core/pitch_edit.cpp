@@ -122,6 +122,9 @@ json pitch_edit_to_json(const tune::PitchEdit& edit) {
         if (n.hard) {
             j["hard"] = true;
         }
+        if (n.unpitched) {
+            j["unpitched"] = true;
+        }
         notes.push_back(std::move(j));
     }
     json out{{"duration_s", edit.source_duration_s}, {"next_id", edit.next_note_id}, {"notes", std::move(notes)}};
@@ -129,7 +132,44 @@ json pitch_edit_to_json(const tune::PitchEdit& edit) {
         out["key"] = edit.scale.key;
         out["scale"] = tune::scale_type_slug(edit.scale.type);
     }
+    if (!edit.detection.is_default()) { // older projects (and Normal) have none
+        out["detection"] = detection_to_json(edit.detection);
+    }
     return out;
+}
+
+json detection_to_json(const tune::DetectionSettings& d) {
+    // Every value is written (the preset name is informational), so a later change of a preset's
+    // values never changes the notes of a saved project.
+    json out = json::object();
+    const float values[] = {d.min_note_seconds, d.unvoiced_bias, d.min_level_db, d.split_cents,
+                            d.merge_cents,      d.edge_extend_seconds, d.edge_level_db};
+    out["preset"] = tune::detection_preset_slug(tune::preset_of(d));
+    for (int i = 0; i < tune::kDetectionFieldCount; ++i) {
+        out[tune::detection_field_slug(i)] = values[i];
+    }
+    return out;
+}
+
+tune::DetectionSettings detection_from_json(const json& in, tune::DetectionSettings base) {
+    if (!in.is_object()) {
+        return base;
+    }
+    if (const auto it = in.find("preset"); it != in.end() && it->is_string()) {
+        if (const auto p = tune::parse_detection_preset(it->get<std::string>());
+            p.has_value() && *p != tune::DetectionPreset::Custom) {
+            base = tune::detection_preset(*p);
+        }
+    }
+    float* fields[] = {&base.min_note_seconds, &base.unvoiced_bias, &base.min_level_db, &base.split_cents,
+                       &base.merge_cents,      &base.edge_extend_seconds, &base.edge_level_db};
+    for (int i = 0; i < tune::kDetectionFieldCount; ++i) {
+        const auto it = in.find(tune::detection_field_slug(i));
+        if (it != in.end() && it->is_number()) {
+            *fields[i] = static_cast<float>(std::clamp(it->get<double>(), -1e6, 1e6));
+        }
+    }
+    return tune::clamp(base);
 }
 
 std::shared_ptr<const tune::PitchEdit> pitch_edit_from_json(const json& in) {
@@ -154,6 +194,9 @@ std::shared_ptr<const tune::PitchEdit> pitch_edit_from_json(const json& in) {
         edit->scale.type = tune::parse_scale_type(it->get<std::string>()).value_or(tune::ScaleType::Chromatic);
     }
     edit->next_note_id = std::max(1U, id_of(in, "next_id"));
+    if (const auto it = in.find("detection"); it != in.end()) {
+        edit->detection = detection_from_json(*it, tune::DetectionSettings{});
+    }
     if (const auto it = in.find("notes"); it != in.end() && it->is_array()) {
         for (const json& j : *it) {
             if (!j.is_object()) {
@@ -181,6 +224,8 @@ std::shared_ptr<const tune::PitchEdit> pitch_edit_from_json(const json& in) {
             n.is_glide = glide != j.end() && glide->is_boolean() && glide->get<bool>();
             const auto hard = j.find("hard");
             n.hard = hard != j.end() && hard->is_boolean() && hard->get<bool>();
+            const auto unpitched = j.find("unpitched");
+            n.unpitched = unpitched != j.end() && unpitched->is_boolean() && unpitched->get<bool>();
             edit->notes.push_back(n);
         }
     }

@@ -50,10 +50,12 @@ public:
     /// Count-in / punch toggles (persisted by the owner via the getters).
     bool count_in = false;
     bool punch = false;
+    /// The Record button (Help → Search commands runs it too).
+    void toggle_record();
+    /// The Stop button.
+    void stop_and_commit();
 
 private:
-    void toggle_record();
-    void stop_and_commit();
     void cycle_automation_mode();
     [[nodiscard]] static float readout_block_width();
     void draw_readout_block();

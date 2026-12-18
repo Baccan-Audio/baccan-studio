@@ -201,6 +201,7 @@ curve is still loading.
 | `tune_open_editor` | `open T C [ID...]` | show the editor with notes selected |
 | `tune_suggest_harmony` | `harmony-suggest T C` | key, chords and voice presets for [harmony voices](#stage-5-harmony-tools) |
 | `tune_create_harmony` | `harmony T C --preset P \| --voice I[:DB[:PAN[:F]]] ... [--wait]` | create the harmony tracks |
+| `tune_send_to_vocoder` | `vocoder T C [--octave N] [--keep-voice]` | the corrected notes to a [Baccan Vocoder](#sending-notes-to-a-vocoder) |
 
 Every change is one `CommandBus` step. `T C` are the track and clip ids.
 
@@ -489,6 +490,31 @@ always contain the harmony.
   the renderer's limits); a little formant shift helps.
 - Chords are read from MIDI only (not from audio), per bar or half bar.
 
+## Sending notes to a vocoder
+
+0.2. *Vocoder...* in the editor (MCP `tune_send_to_vocoder`, CLI `tune vocoder T C`) hands the
+corrected melody to a **Baccan Vocoder** (`baccan.vocoder`, baccan-fx), so the clip can be heard as a
+vocoder part without playing it on a keyboard. Code: `src/ai/tune_vocoder.*` (shared by the window
+and MCP) and `CommandBus::vocoder_notes_track`.
+
+- **Notes.** Each note of the edit that the clip plays becomes a MIDI note: the pitch heard
+  (`target_midi` plus the varispeed transposition, plus the chosen octave) rounded to the nearest
+  semitone, from the note's start to its end on the Timeline (beats through the clip's time map, so
+  tempo-following clips work), velocity from the note's level (64..127). Muted notes and notes outside
+  the clip's window are left out; a note is trimmed to end before the next note of the same pitch.
+- **Track.** An Instrument track with no instrument, named "*voice* (vocoder)", right after the voice
+  track, with the vocoder in insert slot 1 keyed (sidechain) from the voice track and a MIDI clip
+  "*clip* (notes)" covering the audio clip. The engine passes a track's notes to an effect whose
+  `accepts_notes()` is true, so the vocoder's synth plays the clip. *Mute this voice* mutes the voice
+  track: a muted track's pre-fader signal still feeds its sidechain keys.
+- **Again.** Sending from the same clip again looks for an Instrument track with a vocoder keyed from
+  the voice and a MIDI clip of that name, and replaces the clip's notes (and position) instead of
+  adding a track. One undo step either way.
+- **What it does not do.** The link is a snapshot: edits made afterwards reach the vocoder when the
+  notes are sent again. Pitch inside a note (vibrato, drift, glides) is not sent: the vocoder holds the
+  note, the classic hard-tuned vocoder sound. The voice the vocoder hears is the track's sound, so it
+  is the pitch-corrected voice once rendered (for the vocoder only its spectrum matters).
+
 ## Hard tune, styles and the drag preview
 
 Correction pulls a note's **centre** to the scale and keeps the sung movement around it, so even at 100 %
@@ -512,6 +538,120 @@ on real voices has not been judged here.
 The **preview** (setting `pitch_preview`: `voice`, `tone`, `off`) plays the grabbed note on a click and
 at each new pitch of a drag, at most about ten times a second. *Voice* auditions the note through the
 live render (the new pitch follows as soon as it is rendered) and stays silent while the transport runs.
+
+## Note detection settings and audio without a note
+
+Short, quiet or half-spoken syllables used to vanish: no note, so nothing to select or move. This
+section says where they were lost and what the editor does about it now.
+
+### Where syllables were lost
+
+`tools/tune_detection_report.cpp` (`ninja -C build/release baccan_tune_detection_report`) builds a
+phrase in a low male range (`tests/tune/phrase_gen.hpp`: syllables of 50-120 ms, quiet ones at -18 and
+-30 dB, a breathy one at 0 dB SNR, a half-spoken one falling 400 cents, an "s" before a vowel, one at
+82 Hz, a breath) and reports per syllable whether the tracker or the segmenter dropped it. With the
+defaults:
+
+| Syllable | Lost by | Why |
+|---|---|---|
+| 50 ms | segmenter, `min_note_seconds` 0.06 | only 3 voiced frames |
+| 70-120 ms, quiet -18 / -30 dB, 82 Hz | (found) | |
+| breathy, 0 dB SNR | tracker, `unvoiced_bias` | voiced probability about 0.25: the HMM stays unvoiced |
+| half-spoken, falling | tracker, `unvoiced_bias` | as above |
+| "s" + vowel | (found, late) | the note starts 73 ms after the audible onset: `edge_extend_seconds` 0.04 |
+| breath | (no note: right) | |
+
+`unvoiced_bias` hardly matters above 0.05: staying voiced already costs about log(1/8) per frame in the
+HMM, so the bias only tips frames with a voiced probability near 0.2-0.3 once it is below about 0.05.
+`switch_probability` 0.05, `min_level_db` -75 and other pYIN threshold priors changed nothing on the
+phrase. The disk cache key also missed several settings (`switch_probability`, `bin_cents`, the
+threshold priors, the glide and edge settings...): every setting is in it now (`kCacheVersion` 2).
+
+On a real vocal (the "Voce pulita" take of a cover, 189 s, 48 kHz; read only, not listened to) no
+voiced run lost its note to the length limit: what was missing was audio the tracker never called
+voiced. Normal: 231 notes, 37.7 s audible without a note; Sensitive: 308 notes, 7.1 s left as
+unpitched blocks; Strict: 210 notes. A second take: 235 / 58.1 s and 330 / 26.1 s.
+
+### Detection settings per clip
+
+`tune::DetectionSettings` (`src/tune/detection.*`) holds the seven values the user can change:
+
+| Setting | Normal | Strict | Sensitive | Range |
+|---|---|---|---|---|
+| `min_note_seconds` | 0.06 | 0.10 | 0.03 | 0.02-0.5 |
+| `unvoiced_bias` | 1 | 2 | 0.01 | 0.005-4 |
+| `min_level_db` | -60 | -50 | -70 | -90..-20 |
+| `split_cents` / `merge_cents` | 70 / 45 | 70 / 45 | 70 / 45 | 20-300 / 10-290, merge < split |
+| `edge_extend_seconds` / `edge_level_db` | 0.04 / 14 | 0.03 / 14 | 0.10 / 24 | 0-0.2 / 3-40 |
+
+Normal is exactly the analysis Baccan Tune always ran (a test compares the notes). The settings live in
+`PitchEdit::detection`; the file has a `"detection"` object (the preset name and all seven values, so a
+later change of a preset never changes a saved project) only when they are not Normal, so old projects
+are byte for byte the same and open as Normal. `TuneService` keys its memory and disk cache on the
+buffer, the time scale and a hash of the settings; the seed it returns carries them.
+
+In the editor, **Detection: Normal** (top bar) opens Sensitivity (Strict / Normal / Sensitive) and
+Advanced (each value with a tooltip, *Analyse with these settings*, *Reset*). The clip is analysed in
+the background with a progress bar and *Cancel*; when it is ready the new notes replace the old ones in
+one undo step (`CommandBus::set_pitch_detection`). Edits are carried over by `tune::rebase_edit`: an
+edited note keeps its edits when exactly one new note covers most of it and it covers most of that
+note (slivers under 20 % are not rivals); an edited unpitched block stays where the new notes leave
+it free, or passes its move and level to the note that took it over. If anything would be lost the
+editor asks first (*Apply and lose them* / *Keep the current notes*) and lists what; MCP refuses
+with `edits_lost` and `lost_note_ids` unless `discard_lost` is given.
+
+### Unpitched blocks
+
+Audible audio that no note covers is found by `find_unpitched_regions` (level gate: the higher of
+`min_level_db` and the 95th percentile level minus 45 dB; gaps up to 40 ms bridged, at least 30 ms,
+snapped to the neighbouring notes' edges, never over a note). The editor draws these as dashed,
+hatched blocks on the melody's line, labelled *no pitch*. They are not part of the edit, so an
+untouched project renders exactly as before.
+
+The first touch (a click, a drag or the Split tool) stores the block as an `EditNote` with
+`unpitched = true`, in the same undo step as the drag that follows. A stored block moves in time,
+splits and has a level, like a note, but it is never re-pitched: offset, correction, drift, vibrato,
+formant and hard stay neutral (`sanitize`), scale correction, styles, pitch drags, harmony voices and
+the vocoder skip it, and merging it with a note is refused. A stored block that was not changed renders
+bit-identical. *Convert to note* (right-click or Inspector) makes it a note when its audio has a
+reliable pitch (`reliable_pitch`: at least 3 voiced frames that are a fifth of the frames, or agree
+within a semitone), and says why not otherwise.
+
+### Add note and note boundaries
+
+- **Add** tool (`Ctrl+5`, `tune::add_note`): drag over audio; the note gets the pitch where the drag
+  started (the detected pitch over MCP when none is given), cut to the gap between the pitched notes
+  around it; unpitched blocks under it give way. Without a reliable pitch it becomes an unpitched
+  block and the editor says so.
+- **Boundary** tool (`Ctrl+4`, `tune::set_note_boundary`): drag a note's start or end without moving
+  audio. The note keeps its own source-to-output map, so it takes in (or gives back) the audio next to
+  it, e.g. the consonant before a syllable; a note sharing that edge gives the same audio up; an
+  unpitched block in the way is shortened. The detected pitch is measured again; an edited note keeps
+  the pitch it was moved to. Dragging an edge with the Pitch or Time tool still stretches the audio.
+
+### MCP and CLI
+
+`tune_analyze` takes `sensitivity` (`strict` / `normal` / `sensitive`) and `detection` (any of the seven
+values): the first call starts the analysis, a call once it is ready applies it. `tune_get_notes` lists
+`detection` and `unpitched`; `tune_unpitched` lists the blocks (`block_id` 0 = found, not stored);
+`tune_edit_unpitched` moves (`move_s`), sets the level, splits or converts one (by `block_id` or
+`at_s`); `tune_add_note`, `tune_set_boundary`. CLI: `tune analyze --sensitivity sensitive --wait`,
+`--detection unvoiced_bias=0.02`, `--discard-lost`; `tune unpitched`, `tune edit-unpitched --at 12.4
+--move -0.03`, `tune add-note --span 3.1 3.3 --pitch A3`, `tune boundary T C NOTE start --at 8.13`.
+
+### Verification and limits
+
+Tests: `tests/tune/test_detection.cpp` (presets, every audible syllable of the phrase reachable as a
+note or block with Normal and Sensitive, breaths and silence not notes, Sensitive finds the 50 ms
+syllable and starts the "s" syllable at its consonant, store / move / never re-pitch, bit-identical
+render, add note, convert, boundaries, rebase), `tests/core/test_pitch_edit.cpp` (undo steps, save /
+load, old files, split / merge clips), `tests/audio/test_tune_service.cpp` (one cache entry per
+setting), `tests/ai/test_mcp_tune.cpp`, `tests/ui/test_pitch_editor_ui.cpp` (find a word with no note,
+drag it earlier: one undo step, the clip not split) and the CLI in `tools/test_mcp_song.py`.
+
+Not judged by ear: whether the extra notes Sensitive finds on real singing are the right notes, and how
+moved consonants and blocks sound. A block right against a note cannot move towards it until that
+note's boundary is moved first.
 
 ## Stage 1: the analysis library
 

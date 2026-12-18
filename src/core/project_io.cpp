@@ -2,6 +2,7 @@
 #include "core/project_io.hpp"
 
 #include "core/audio_stretch.hpp"
+#include "core/lyrics.hpp"
 #include "core/pitch_edit.hpp"
 #include "core/sample_processing.hpp"
 #include "core/sampler_zones.hpp"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -822,6 +824,22 @@ std::string project_to_json_string(const ProjectModel& project, const AudioPathM
              {"inserts", std::move(master_inserts)},
          }},
     };
+    // 0.2: like the M25 keys below, written only when there is a video.
+    if (project.video.has_value()) {
+        root["video"] = {{"path", project.video->path},
+                         {"start_beat", project.video->start_beat},
+                         {"offset_seconds", project.video->offset_seconds},
+                         {"opacity", project.video->opacity}};
+    }
+    // 0.2 Teleprompter: written only when the song has lyrics.
+    if (!project.lyrics.empty()) {
+        json lines = json::array();
+        for (const LyricLineModel& l : project.lyrics) {
+            lines.push_back({{"id", l.line_id}, {"start_beat", l.start_beat}, {"length_beats", l.length_beats},
+                             {"text", l.text}});
+        }
+        root["lyrics"] = std::move(lines);
+    }
     // M25: the keys exist only when there is something to say, so ordinary projects stay readable
     // (and byte-compatible) for older builds.
     if (!project.midi_mappings.empty()) {
@@ -932,6 +950,49 @@ std::optional<ProjectModel> parse_project(std::string_view json_text,
             proj.markers.push_back(std::move(m));
         }
         std::ranges::stable_sort(proj.markers, {}, &MarkerModel::beat);
+    }
+
+    if (root.contains("video") && root["video"].is_object()) {
+        const json& vj = root["video"];
+        const auto path_it = vj.find("path");
+        if (path_it != vj.end() && path_it->is_string() && !path_it->get<std::string>().empty()) {
+            VideoModel v;
+            v.path = path_it->get<std::string>();
+            const auto number = [&vj](const char* key, double fallback) {
+                const auto it = vj.find(key);
+                return it != vj.end() && it->is_number() && std::isfinite(it->get<double>()) ? it->get<double>()
+                                                                                           : fallback;
+            };
+            v.start_beat = std::max(0.0, number("start_beat", 0.0));
+            v.offset_seconds = std::max(0.0, number("offset_seconds", 0.0));
+            v.opacity = static_cast<float>(std::clamp(number("opacity", 1.0), 0.0, 1.0));
+            proj.video = std::move(v);
+        }
+    }
+
+    if (root.contains("lyrics") && root["lyrics"].is_array()) {
+        for (const auto& lj : root["lyrics"]) {
+            if (!lj.is_object()) {
+                continue;
+            }
+            const auto text_it = lj.find("text");
+            if (text_it == lj.end() || !text_it->is_string() || text_it->get<std::string>().empty()) {
+                continue;
+            }
+            const auto number = [&lj](const char* key, double fallback) {
+                const auto it = lj.find(key);
+                return it != lj.end() && it->is_number() && std::isfinite(it->get<double>()) ? it->get<double>()
+                                                                                           : fallback;
+            };
+            LyricLineModel l;
+            const auto id_it = lj.find("id");
+            l.line_id = id_it != lj.end() && id_it->is_number_unsigned() ? id_it->get<std::uint32_t>() : 0U;
+            l.start_beat = number("start_beat", 0.0);
+            l.length_beats = number("length_beats", 4.0);
+            l.text = text_it->get<std::string>();
+            proj.lyrics.push_back(std::move(l));
+        }
+        sanitize_lyrics(proj.lyrics);
     }
 
     if (root.contains("midi_mappings") && root["midi_mappings"].is_array()) {
@@ -1047,6 +1108,17 @@ std::optional<ProjectModel> parse_project(std::string_view json_text,
         max_marker = std::max(max_marker, m.marker_id);
     }
     proj.next_marker_id = max_marker + 1;
+    std::uint32_t max_lyric = 0;
+    for (const LyricLineModel& l : proj.lyrics) {
+        max_lyric = std::max(max_lyric, l.line_id);
+    }
+    for (LyricLineModel& l : proj.lyrics) {
+        // Missing or repeated ids (hand-edited files) get fresh ones.
+        if (l.line_id == 0U || std::ranges::count(proj.lyrics, l.line_id, &LyricLineModel::line_id) > 1) {
+            l.line_id = ++max_lyric;
+        }
+    }
+    proj.next_lyric_id = max_lyric + 1;
     {
         // normalise the tempo / signature points through the map (sorted, clamped, bar-snapped)
         const TempoMap map = proj.transport.tempo_map();

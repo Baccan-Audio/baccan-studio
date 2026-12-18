@@ -30,6 +30,7 @@ Example: `feat(audio): add lock-free SpscQueue with concurrency tests`
 - [ ] [ROADMAP.md](ROADMAP.md) updated (items ticked, date bumped)
 - [ ] [CHANGELOG.md](CHANGELOG.md) updated under `[Unreleased]`
 - [ ] Docs in `docs/` updated if an interface or behaviour changed
+- [ ] A new user action is in the command catalogue, `docs/COMMANDS.md` is regenerated and the user guide explains it ([docs/HELP_AND_DOCS.md](docs/HELP_AND_DOCS.md))
 - [ ] New architectural decisions recorded in [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ## Code style

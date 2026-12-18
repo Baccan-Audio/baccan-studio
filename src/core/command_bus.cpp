@@ -1,4 +1,5 @@
 #include "core/command_bus.hpp"
+#include "core/lyrics.hpp"
 
 #include "core/audio_stretch.hpp"
 
@@ -1238,6 +1239,141 @@ bool CommandBus::delete_marker(std::uint32_t marker_id) {
     });
 }
 
+bool CommandBus::set_video(VideoModel video, bool coalesce) {
+    if (video.path.empty()) {
+        return false;
+    }
+    video.start_beat = std::isfinite(video.start_beat) ? std::max(0.0, video.start_beat) : 0.0;
+    video.offset_seconds = std::isfinite(video.offset_seconds) ? std::max(0.0, video.offset_seconds) : 0.0;
+    video.opacity = std::isfinite(video.opacity) ? std::clamp(video.opacity, 0.0F, 1.0F) : 1.0F;
+    const std::uint64_t key = coalesce ? make_coalesce_key(31, 1) : 0;
+    const bool replacing = model().video.has_value() && model().video->path != video.path;
+    return execute(
+        model().video.has_value() && !replacing ? "Edit Video" : "Load Video",
+        [&](ProjectModel& proj) {
+            if (proj.video == video) {
+                return false;
+            }
+            proj.video = video;
+            return true;
+        },
+        key);
+}
+
+bool CommandBus::clear_video() {
+    return execute("Remove Video", [](ProjectModel& proj) {
+        if (!proj.video.has_value()) {
+            return false;
+        }
+        proj.video.reset();
+        return true;
+    });
+}
+
+bool CommandBus::set_lyrics_text(std::string_view text, double start_beat, double line_beats) {
+    const std::vector<std::string> new_text = split_lyrics_text(text);
+    return execute(model().lyrics.empty() ? "Paste Lyrics" : "Edit Lyrics", [&](ProjectModel& proj) {
+        std::uint32_t next = proj.next_lyric_id;
+        std::vector<LyricLineModel> lines = retext_lyrics(proj.lyrics, new_text, start_beat, line_beats, next);
+        if (lines == proj.lyrics) {
+            return false;
+        }
+        proj.lyrics = std::move(lines);
+        proj.next_lyric_id = next;
+        return true;
+    });
+}
+
+std::uint32_t CommandBus::add_lyric_line(double start_beat, double length_beats, std::string text) {
+    std::vector<std::string> parts = split_lyrics_text(text);
+    if (parts.empty()) {
+        return 0;
+    }
+    std::uint32_t created = 0;
+    const bool ok = execute("Add Lyric Line", [&](ProjectModel& proj) {
+        LyricLineModel l;
+        l.line_id = proj.next_lyric_id++;
+        l.start_beat = start_beat;
+        l.length_beats = length_beats;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            l.text += (i > 0 ? " " : "") + parts[i];
+        }
+        created = l.line_id;
+        proj.lyrics.push_back(std::move(l));
+        sanitize_lyrics(proj.lyrics);
+        return true;
+    });
+    return ok ? created : 0;
+}
+
+bool CommandBus::update_lyric_line(std::uint32_t line_id, double start_beat, double length_beats, std::string text,
+                                   bool coalesce) {
+    const std::uint64_t key = coalesce ? make_coalesce_key(47, line_id) : 0;
+    std::string clean;
+    for (const std::string& part : split_lyrics_text(text)) {
+        clean += (clean.empty() ? "" : " ") + part;
+    }
+    return execute(
+        "Edit Lyric Line",
+        [&](ProjectModel& proj) {
+            LyricLineModel* l = proj.find_lyric_line(line_id);
+            if (l == nullptr) {
+                return false;
+            }
+            LyricLineModel next = *l;
+            next.start_beat = start_beat;
+            next.length_beats = length_beats;
+            if (!clean.empty()) {
+                next.text = clean;
+            }
+            std::vector<LyricLineModel> one{next};
+            sanitize_lyrics(one);
+            if (one.front() == *l) {
+                return false;
+            }
+            *l = one.front();
+            sanitize_lyrics(proj.lyrics);
+            return true;
+        },
+        key);
+}
+
+bool CommandBus::tap_lyric_line(std::uint32_t line_id, double beat, std::uint32_t end_line_id) {
+    if (!std::isfinite(beat)) {
+        return false;
+    }
+    beat = std::max(0.0, beat);
+    return execute("Sync Lyric Line", [&](ProjectModel& proj) {
+        const auto it = std::ranges::find(proj.lyrics, line_id, &LyricLineModel::line_id);
+        if (it == proj.lyrics.end()) {
+            return false;
+        }
+        if (LyricLineModel* prev = proj.find_lyric_line(end_line_id);
+            prev != nullptr && prev->line_id != line_id && prev->start_beat < beat) {
+            prev->length_beats = beat - prev->start_beat;
+        }
+        it->start_beat = beat; // keeps its length until the next tap ends it
+        sanitize_lyrics(proj.lyrics);
+        return true;
+    });
+}
+
+bool CommandBus::delete_lyric_line(std::uint32_t line_id) {
+    return execute("Delete Lyric Line", [line_id](ProjectModel& proj) {
+        return std::erase_if(proj.lyrics, [line_id](const LyricLineModel& l) { return l.line_id == line_id; }) > 0;
+    });
+}
+
+bool CommandBus::clear_lyrics() {
+    return execute("Remove Lyrics", [](ProjectModel& proj) {
+        if (proj.lyrics.empty()) {
+            return false;
+        }
+        proj.lyrics.clear();
+        return true;
+    });
+}
+
 std::uint32_t CommandBus::create_midi_clip(std::uint32_t track_id, std::string name,
                                            double start_beat, double length_beats,
                                            std::vector<MidiNote> initial_notes,
@@ -1378,6 +1514,88 @@ CommandBus::HarmonyTracksResult CommandBus::create_harmony_tracks(std::uint32_t 
             }
             return true;
         });
+    if (!ok) {
+        result = {};
+    }
+    return result;
+}
+
+CommandBus::VocoderTrackResult CommandBus::vocoder_notes_track(std::uint32_t track_id, std::uint32_t clip_id,
+                                                               std::vector<MidiNote> notes,
+                                                               const std::string& track_name,
+                                                               const std::string& clip_name, bool mute_voice) {
+    VocoderTrackResult result;
+    const bool ok = execute("Send Notes to Vocoder", [&](ProjectModel& proj) {
+        result = {};
+        const TrackModel* source = proj.find_track(track_id);
+        const ClipModel* voice_clip = proj.find_clip(track_id, clip_id);
+        if (source == nullptr || voice_clip == nullptr || voice_clip->kind != ClipKind::Audio ||
+            !source->is_source()) {
+            return false;
+        }
+        const double start_beat = voice_clip->start_beat;
+        const double length_beats = voice_clip->length_beats;
+        const std::uint32_t color = source->color_rgba;
+        for (MidiNote& n : notes) {
+            n.note_id = proj.next_note_id++; // note ids are unique in the project
+        }
+
+        // An earlier vocoder track of this clip: same key track, same clip name.
+        const auto keyed_vocoder = [track_id](const TrackModel& t) -> const DeviceInstanceModel* {
+            for (const auto& ins : t.inserts) {
+                if (ins.has_value() && ins->plugin_id == "baccan.vocoder" && ins->sidechain_track_id == track_id) {
+                    return &*ins;
+                }
+            }
+            return nullptr;
+        };
+        for (TrackModel& t : proj.tracks) {
+            const DeviceInstanceModel* vocoder = keyed_vocoder(t);
+            if (t.kind != TrackCategory::Instrument || vocoder == nullptr) {
+                continue;
+            }
+            for (ClipModel& c : t.clips) {
+                if (c.kind == ClipKind::Midi && c.name == clip_name) {
+                    c.start_beat = start_beat;
+                    c.length_beats = length_beats;
+                    c.notes = std::move(notes);
+                    result = {t.track_id, c.clip_id, vocoder->instance_id, false};
+                    break;
+                }
+            }
+            if (result.track_id != 0) {
+                break;
+            }
+        }
+
+        if (result.track_id == 0) {
+            const std::uint32_t tid = append_track(proj, TrackCategory::Instrument, track_name, color, "");
+            TrackModel* trk = proj.find_track(tid);
+            DeviceInstanceModel vocoder{proj.next_instance_id++, "baccan.vocoder", {}, ""};
+            vocoder.sidechain_track_id = track_id;
+            trk->inserts[0] = vocoder;
+            ClipModel clip;
+            clip.clip_id = proj.next_clip_id++;
+            clip.kind = ClipKind::Midi;
+            clip.name = clip_name;
+            clip.start_beat = start_beat;
+            clip.length_beats = length_beats;
+            clip.notes = std::move(notes);
+            result = {tid, clip.clip_id, vocoder.instance_id, true};
+            trk->clips.push_back(std::move(clip));
+            // Right after the voice track.
+            const auto it = std::ranges::find_if(proj.tracks, [tid](const TrackModel& t) { return t.track_id == tid; });
+            TrackModel moved = std::move(*it);
+            proj.tracks.erase(it);
+            const auto anchor =
+                std::ranges::find_if(proj.tracks, [track_id](const TrackModel& t) { return t.track_id == track_id; });
+            proj.tracks.insert(anchor + 1, std::move(moved));
+        }
+        if (mute_voice) {
+            proj.find_track(track_id)->strip.mute = true;
+        }
+        return true;
+    });
     if (!ok) {
         result = {};
     }

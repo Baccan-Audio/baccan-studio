@@ -169,7 +169,9 @@ void TimelineView::draw() {
     const float marker_h = time_h * 0.95F * ruler_k;
     const float loop_h = time_h * 0.55F * ruler_k;
     const float tempo_h = time_h * 0.85F * ruler_k; // M25 tempo / signature strip
-    const float ruler_h = tempo_h + marker_h + loop_h + time_h;
+    // 0.2 Teleprompter: the Lyrics lane, under the time strip, only when the song has lyrics.
+    const float lyrics_h = proj.lyrics.empty() ? 0.0F : time_h * 1.05F * ruler_k;
+    const float ruler_h = tempo_h + marker_h + loop_h + time_h + lyrics_h;
     const float tempo_y0 = origin.y;
     const float marker_y0 = origin.y + tempo_h;
     const float loop_y0 = marker_y0 + marker_h;
@@ -361,7 +363,7 @@ void TimelineView::draw() {
         const float cur_play_x =
             lane_x0 + (static_cast<float>(engine_.transport().beat_position()) - scroll_beats_) *
                           pixels_per_beat_;
-        const bool on_ruler = io.MousePos.y >= time_y0 && io.MousePos.y <= origin.y + ruler_h;
+        const bool on_ruler = io.MousePos.y >= time_y0 && io.MousePos.y <= time_y0 + time_h;
         const bool near_playhead = std::fabs(io.MousePos.x - cur_play_x) <= 5.0F * scale;
         if (hovered && io.MousePos.x >= lane_x0 && (on_ruler || near_playhead)) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
@@ -410,6 +412,10 @@ void TimelineView::draw() {
     handle_ruler(dl, RulerGeometry{tempo_y0, lane_x0, end.x, marker_y0, loop_y0, time_y0,
                                    origin.y + ruler_h, scale},
                  hovered, left_clicked, right_clicked, double_clicked);
+    if (lyrics_h > 0.0F) {
+        handle_lyrics_lane(dl, LyricsGeometry{origin.x, lane_x0, end.x, time_y0 + time_h, origin.y + ruler_h, scale},
+                           hovered, left_clicked, right_clicked, double_clicked);
+    }
 
     // Track headers, lanes and clips
     std::uint32_t hovered_clip_track = 0;
@@ -1401,6 +1407,7 @@ void TimelineView::draw() {
     draw_clip_context_menu();
     draw_automation_menu();
     draw_ruler_popups();
+    draw_lyrics_popups();
 }
 
 bool TimelineView::song_is_empty() const {
@@ -2482,6 +2489,21 @@ void TimelineView::handle_ruler(ImDrawList* dl, const RulerGeometry& g, bool hov
     // ---- Markers ----------------------------------------------------------------------------
     std::uint32_t hovered_marker = 0;
     const float label_pad = 4.0F * g.scale;
+    // 0.2: where the project's video starts (moved in the Video panel), drawn under the markers.
+    if (proj.video.has_value()) {
+        const float x = beat_to_x(proj.video->start_beat, g.lane_x0);
+        const char* tag = "Video";
+        const float tw = ImGui::CalcTextSize(tag).x;
+        if (x + tw + 2.0F * label_pad >= g.lane_x0 && x <= g.end_x) {
+            const ImU32 col = IM_COL32(70, 110, 190, 200);
+            dl->AddRectFilled(ImVec2(x, g.marker_y0 + 2.0F), ImVec2(x + tw + 2.0F * label_pad, g.loop_y0 - 2.0F),
+                              col, 3.0F);
+            dl->AddText(ImVec2(x + label_pad,
+                               g.marker_y0 + 2.0F + (g.loop_y0 - g.marker_y0 - 4.0F - ImGui::GetTextLineHeight()) * 0.5F),
+                        IM_COL32(255, 255, 255, 235), tag);
+            dl->AddLine(ImVec2(x, g.marker_y0), ImVec2(x, g.bottom + 10000.0F), IM_COL32(70, 110, 190, 90), 1.0F);
+        }
+    }
     for (const core::MarkerModel& m : proj.markers) {
         const float x = beat_to_x(m.beat, g.lane_x0);
         const float tw = ImGui::CalcTextSize(m.name.c_str()).x;

@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -30,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import baccan_ctl as ctl  # noqa: E402
 
 PLUGINS = ["baccan.synth", "baccan.drums", "baccan.sampler", "baccan.player", "baccan.delay", "baccan.reverb",
-           "baccan.chorus", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
+           "baccan.chorus", "baccan.vocoder", "baccan.livetune", "baccan.eq3", "baccan.voice", "baccan.compressor", "baccan.limiter", "baccan.spectrum",
            "baccan.scope", "baccan.vectorscope", "baccan.meter"]
 RATE = 48000
 
@@ -151,12 +152,15 @@ def compose(studio: Studio, folder: Path) -> Path:
     effect(tracks["Lead"], "baccan.chorus", 1)
     effect(tracks["Lead"], "baccan.compressor", 2)
     effect(tracks["Chops"], "baccan.voice", 0)
+    effect(tracks["Chops"], "baccan.livetune", 1)
     effect(tracks["Drums"], "baccan.limiter", 0)
     effect(tracks["Room"], "baccan.reverb", 0)
     effect(tracks["Echo"], "baccan.delay", 0)
     for slot, analyzer in enumerate(["baccan.spectrum", "baccan.scope", "baccan.vectorscope", "baccan.meter"]):
         effect(0, analyzer, slot)
     do("plugin_set_sidechain", track_id=tracks["Lead"], slot_index=2, key_track_id=tracks["Drums"])
+    effect(tracks["Lead"], "baccan.vocoder", 3)  # its synth plays the Lead's notes, the Chops speak
+    do("plugin_set_sidechain", track_id=tracks["Lead"], slot_index=3, key_track_id=tracks["Chops"])
 
     catalog = {p["plugin_id"]: p for p in studio.read("baccan://plugins/catalog")["plugins"]}
     assert set(PLUGINS) <= set(instances), f"not loaded: {set(PLUGINS) - set(instances)}"
@@ -221,6 +225,8 @@ def compose(studio: Studio, folder: Path) -> Path:
             break
         time.sleep(0.05)
     do("tune_correct", track_id=tracks["Take"], clip_id=take, amount=1.0, key="C", scale="major")
+    sent = do("tune_send_to_vocoder", track_id=tracks["Take"], clip_id=take, mute_voice=False)["vocoder"]
+    assert sent["created"] and sent["notes"] >= 1, sent
 
     # ---- the mix ------------------------------------------------------------------------------
     for name, gain, pan in [("Lead", -6, 0.2), ("Drums", -3, 0), ("Chops", -9, -0.3), ("Keys", -8, 0)]:
@@ -236,6 +242,38 @@ def compose(studio: Studio, folder: Path) -> Path:
        param_id=studio.parameters(instances["baccan.synth"])[0]["id"],
        points=[{"beat": 0, "value": 0.4}, {"beat": 8, "value": 0.6}])
     do("marker_add", beat=0, name="Start")
+
+    # ---- scoring to picture (0.2) -------------------------------------------------------------
+    assert "no video" in studio.refused("video_clear")
+    assert "no video" in studio.refused("video_import_sound")
+    assert "give path" in studio.refused("video_set", start_beat=4)
+    assert "cannot play" in studio.refused("video_set", path=str(folder / "missing.mp4"))
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:  # a two-second clip with picture and sound, made on the spot
+        clip = folder / "picture.mp4"
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-pix_fmt",
+                        "yuv420p", "-c:a", "aac", "-shortest", str(clip)], check=True)
+        do("video_set", path=str(clip), start_beat=4, offset_seconds=0.5)
+        assert studio.read("baccan://project/summary")["video"]["start_beat"] == 4
+        assert do("video_set", opacity=0.5)["changed"]
+        sound = do("video_import_sound")
+        assert sound["clip_id"] > 0
+        do("command_undo")
+        do("command_undo")
+        do("video_clear")
+
+    # ---- lyrics for the Teleprompter (0.2) ----------------------------------------------------
+    assert "no lyrics" in studio.refused("lyrics_clear")
+    assert "give text" in studio.refused("lyrics_set_text")
+    assert do("lyrics_set_text", text="Prima riga\nSeconda riga\n\nTerza riga", start_beat=0, line_beats=2)["lines"] == 3
+    lines = studio.read("baccan://project/summary")["lyrics"]
+    assert [line["start_beat"] for line in lines] == [0, 2, 4]
+    do("lyrics_line_update", line_id=lines[1]["line_id"], start_beat=2.5, length_beats=1.5)
+    assert do("lyrics_set_text", text="Prima riga\nSeconda riga!\nTerza riga")["lines"] == 3
+    assert studio.read("baccan://project/summary")["lyrics"][1]["start_beat"] == 2.5
+    extra = do("lyrics_line_add", start_beat=6, text="Coda")["line_id"]
+    do("lyrics_line_delete", line_id=extra)
     do("transport_set_loop", enabled=True, start_beat=0, end_beat=8)
 
     # ---- listen without speakers, then keep it ------------------------------------------------
@@ -328,6 +366,20 @@ def write_layout(config: Path, name: str) -> None:
     (folder / "broken.json").write_text("{")
 
 
+def help_search(studio: Studio) -> None:
+    """Help > Search commands for an assistant: a command is found by what it does, with where it lives,
+    its shortcut and the tool that does the same; a wrong category or limit is refused with the reason."""
+    found = studio.do("help_search_commands", query="export mp3")
+    assert found["commands"][0]["id"] == "file.export_audio", found
+    assert found["commands"][0]["shortcut"] == "Ctrl+E" and found["commands"][0]["mcp_tool"] == "export_mix", found
+    split = studio.do("help_search_commands", query="split", category="Timeline")
+    assert all(c["category"] == "Timeline" for c in split["commands"]) and split["count"] >= 1, split
+    everything = studio.do("help_search_commands")
+    assert everything["count"] == everything["total_matches"] > 100, everything["count"]
+    assert "Piano Roll" in studio.refused("help_search_commands", category="Nowhere")
+    assert "1 to 200" in studio.refused("help_search_commands", query="save", limit=0)
+
+
 def layouts(studio: Studio, config: Path) -> None:
     """Named layouts in a session without a window: listed, renamed and deleted; saving, loading and
     the reset need the window, and say so."""
@@ -412,12 +464,19 @@ def command_line(binary: str, folder: Path, song: Path) -> None:
     command("set-batch", "--track", track, "cutoff=800 Hz", "resonance=0.3")
     command("audio", "edit", bounce, clip, "gain", "--gain-db", "-1")
     command("audio", "info", bounce, clip)
+    command("tune", "analyze", bounce, clip, "--wait")
+    command("tune", "analyze", bounce, clip, "--sensitivity", "sensitive", "--wait")  # analyses, then applies
+    command("tune", "analyze", bounce, clip, "--detection", "volume=3", fails=True)
+    command("tune", "boundary", bounce, clip, "987654", "start", "--at", "0.5", fails=True)
+    command("tune", "edit-unpitched", bounce, clip, "--at", "9999", "--move", "-0.01", fails=True)
     command("sampler", "add", str(folder / "cli.wav"))
     command("sampler", "add", str(folder / "cli.wav"), str(folder / "missing.wav"), fails=True)
     command("play-scope")
     command("play-scope", "clip", track, str(replies[4]["result"]["clip_id"]))
     command("play-scope", "clip", track, "987654321", fails=True)
     command("play-scope", "song")
+    command("commands", "split", "clips")
+    command("commands", "--category", "Nowhere", fails=True)
     command("readings", "--track", track, "--slot", "0")
     command("readings", "--track", track, "--slot", "0", "--reset")
     command("readings", "--track", track, "--slot", "3", fails=True)
@@ -484,6 +543,7 @@ def main() -> int:
             song = compose(studio, folder)
             presets_and_instruments(studio, folder)
             layouts(studio, config)
+            help_search(studio)
             offered = set(ctl.list_tools(client))
         finally:
             client.close()

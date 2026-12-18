@@ -3,7 +3,7 @@
 > **Living document.** Update it in every PR that completes (or changes) an item.
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-12-09 · **Released:** `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
+**Last updated:** 2026-12-18 · **Released:** `v0.2.0` (2026-12-18); `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
 
 ## Legend
 
@@ -568,6 +568,7 @@ Five stages, each its own commit (green release + asan builds, tests, MCP / CLI,
   - [x] **Stage 3 — renderer and live preview**: TD-PSOLA for voiced audio (formant shift), similarity-search overlap-add with locked onsets for moved unvoiced audio, silence for pulled-apart notes; only edited segments are processed (the rest is bit identical) and any chunking renders the same samples; a worker publishes versions into a per-clip slot (atomic swap, 12 ms crossfade, graveyard), preview window for long changes, latest-wins cancellation — measured quality and latency in [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#stage-3-the-renderer-and-the-live-preview) (D-020). **Not yet judged by ear, synthetic voices only**
   - [x] **Stage 4 — clip integration**: timeline playback, editor Play / Solo, export / stems / freeze / bounce / Save as sample, split / trim / merge / duplicate / undo, rebuilt after load, "rendering" indicator, MCP render status and `tune wait`
   - [x] **Stage 5 — harmony tools**: *Harmony...* in the editor with a *Create harmony track* button: voices by steps of the key, octaves or semitones, presets, level / pan / formant, seeded timing and tuning variation, optional group; key suggested from the project's MIDI, the clip's scale or the melody and editable, voices fitted to the project's chords; each voice a new audio track with an editable pitch-edited copy of the clip, all in one undo step; MCP `tune_suggest_harmony` / `tune_create_harmony`, CLI `tune harmony` — [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#stage-5-harmony-tools) (D-021). **Not yet judged by ear, synthetic voices only**
+  - [x] **Note detection and audio without a note (0.2):** per-clip detection settings (Strict / Normal / Sensitive, Advanced; Normal = before) analysed in the background and applied keeping the edits that still match, saved with the project; audible audio without a note as selectable unpitched blocks (move, split, level, convert to note, never re-pitched); Boundary tool (note edges without moving audio) and Add tool; MCP / CLI; cache key covers every setting — [docs/PITCH_EDITOR.md](docs/PITCH_EDITOR.md#note-detection-settings-and-audio-without-a-note). **Not judged by ear on real singing**
   - [ ] Stage 6 (polyphonic research)
 - Out of scope for M26: ARA, third-party plugin editors drawn with ImGui
 
@@ -852,3 +853,30 @@ A true limiter, apart from the Bus Compressor (whose soft limiter has no ceiling
 3. New items discovered during development: add them to the right milestone or to the Backlog.
 4. Bump the "Last updated" date and the status table at the top.
 5. When a milestone closes: a [CHANGELOG](CHANGELOG.md) entry under *Unreleased*.
+
+## Video panel — scoring to picture (0.2, unreleased)
+
+- [x] `ProjectModel::video` (path, Timeline start, offset into the file, opacity) through the CommandBus, saved in the project
+- [x] FFmpeg + libswscale decoder on a worker thread; forward decoding, keyframe seeks; ImGui managed texture (OpenGL and Vulkan)
+- [x] Video panel: open, place (drag / at playhead / use current frame), opacity, import the sound as an aligned audio clip; *Video* tag on the Timeline
+- [x] MCP `video_set` / `video_clear` / `video_import_sound`, CLI `video`, tests (`tests/core/test_video.cpp`, MCP audit, MCP song)
+- [ ] Checked by hand with real footage, OpenGL and Vulkan
+- [ ] Embed or collect the video when saving a container; drag and drop of video files onto the window
+
+## Vocoder and live pitch correction (0.2, unreleased)
+
+- [x] **Baccan Vocoder** (`baccan.vocoder`, baccan-fx): 8..32 bands, formant shift, consonants, stereo, dry voice; voice from the sidechain or the track, carrier from its own synth played by the track's notes, the track or the sidechain; 10 presets; in the CLAP bundle with a note input
+- [x] Effects that receive their track's notes (`AudioDevice::accepts_notes`), on instrument tracks with or without an instrument
+- [x] Baccan Tune *Vocoder... → Send notes to vocoder*: the corrected notes as a MIDI clip on a vocoder track keyed from the voice, updated by sending again; MCP `tune_send_to_vocoder`, CLI `tune vocoder`; tests (`tests/audio/test_vocoder_dsp.cpp`, `tests/ai/test_mcp_tune.cpp`)
+- [ ] Listened to on real singing (synthetic voices only so far)
+- [x] **Baccan Live Tune** (`baccan.livetune`, baccan-fx): real-time pitch correction (key, 9 scales, speed, humanize, amount, transpose, 4 ranges, mix); YIN + TD-PSOLA, latency reported; 6 presets; in the CLAP bundle; tests (`tests/audio/test_livetune_dsp.cpp`)
+- [ ] Live Tune listened to on real singing, and an editor view with the detected and target notes
+
+## Teleprompter — lyrics on the Timeline (0.2, unreleased)
+
+- [x] `ProjectModel::lyrics` (lines with start, length, text) through the CommandBus, saved in the project
+- [x] Teleprompter panel: paste / edit the text keeping the timing of unchanged lines, prompt view (big current line, progress, next line, count-in), text size, tap sync
+- [x] Lyrics lane in the Timeline: move, resize, retype, add, delete, start / end at the playhead
+- [x] MCP `lyrics_*`, CLI `lyrics`, command catalogue and user guide, tests (`tests/core/test_lyrics.cpp`, MCP audit, MCP song)
+- [ ] Checked by hand while singing (readability, tap sync timing)
+- [ ] Per-word (karaoke) timing; lyrics in exported videos

@@ -46,8 +46,9 @@ AppImage exactly as from a native install.
 **FFmpeg.** The audio layer links FFmpeg (`libavformat`, `libavcodec`, `libswresample`) for wide
 audio input and the extra export formats, and zlib for the project container. The AppImage bundles
 the FFmpeg libraries. A minimal build without FFmpeg is possible with `-DBACCAN_WITH_FFMPEG=OFF`
-(only WAV, MP3, FLAC and Ogg input; WAV export). Build packages on Debian/Ubuntu:
-`libavformat-dev libavcodec-dev libavutil-dev libswresample-dev zlib1g-dev`.
+(only WAV, MP3, FLAC and Ogg input; WAV export; no Video panel). The Video panel (0.2) also needs
+`libswscale`; without it the build still succeeds and the panel says video is not supported. Build packages on Debian/Ubuntu:
+`libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev zlib1g-dev`.
 
 **JACK / PipeWire note.** The AppImage uses the host's `libjack.so.0`. If the status line says
 `JACK: fallback` while PipeWire is running, your system `libjack` is the one from `jackd2`: install
