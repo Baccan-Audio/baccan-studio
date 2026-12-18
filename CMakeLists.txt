@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-studio
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Open-source Linux DAW"
     HOMEPAGE_URL "https://github.com/Baccan-Audio/baccan-studio"
     LANGUAGES C CXX)

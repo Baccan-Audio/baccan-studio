@@ -3,7 +3,7 @@
 > **Living document.** Update it in every PR that completes (or changes) an item.
 > Update rules at the bottom of this file and in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Last updated:** 2026-12-09 · **Released:** `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
+**Last updated:** 2026-12-18 · **Released:** `v0.2.0` (2026-12-18); `v0.1.0`, the first public release · **Next:** the open items marked `[ ]`
 
 ## Legend
 

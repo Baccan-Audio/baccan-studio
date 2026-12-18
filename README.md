@@ -32,7 +32,7 @@ It is built **for Linux first**, in C++20, rather than ported to it. It borrows 
 - from **FL Studio**, flexible windows: every main view and every plugin editor can be detached into its own native window, across as many monitors as you have;
 - from **Bitwig and Ableton**, a tidy mixer: every track has exactly one channel strip, and shared effects live on Aux returns fed by pre- or post-fader sends.
 
-> **Early release (0.1.0).** Baccan Studio works and is used to make music, but it is young: expect rough edges, and file-format changes between versions. Keep backups of projects you care about.
+> **Early release (0.2.0).** Baccan Studio works and is used to make music, but it is young: expect rough edges, and file-format changes between versions. Keep backups of projects you care about.
 
 ## Features
 

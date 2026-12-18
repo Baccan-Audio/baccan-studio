@@ -9,6 +9,7 @@
 
 ## Current state (keep at the top, overwrite as you go)
 
+- **0.2.0 (2026-12-18):** released from `release/0.2`, merged into `main`, tag `v0.2.0` in Studio and baccan-fx (synth and drums unchanged at 0.1.0). The items below are what it contains. Next: Windows support (0.3).
 - **0.2 in progress (branch `release/0.2`):** Help → Search commands and the command catalogue ([HELP_AND_DOCS.md](HELP_AND_DOCS.md)): `core/command_catalog.*` (125 built-in entries) + `core/command_registry.cpp`, `ui/command_palette.*`, MCP `help_search_commands`, CLI `commands`, generated [COMMANDS.md](COMMANDS.md), guide pictures in `docs/images/` (`take_screenshots.py --only guide`). Global shortcuts are now dispatched from the catalogue. Gotcha: offscreen screenshots need the release build (the debug build asserts on monitor work bounds offscreen).
 - **0.2 Baccan Tune note detection (branch `claude/project-thread-tinhg1` → `release/0.2`):** per-clip detection settings, unpitched blocks, Boundary and Add tools, see [PITCH_EDITOR.md](PITCH_EDITOR.md#note-detection-settings-and-audio-without-a-note). Built and tested in the cloud; analysed on the maintainer's real vocal (read only) with `baccan_tune_detection_report`; not listened to, not tried with a real mouse.
 - **0.2 Teleprompter (branch `claude/project-thread-fjrdur` → `release/0.2`):** lyrics on the Timeline, see [LYRICS.md](LYRICS.md). Built and tested in the cloud (release build); not tried by hand yet.

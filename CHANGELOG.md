@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+The second early release for Linux x86_64: singing and video. Baccan Tune finds more of the voice,
+a vocoder and a live autotune join the effects, a teleprompter shows the lyrics while you record, a
+video panel plays picture in sync, and the music visualizer exports the song as an MP4. Every command
+can now be searched from the Help menu.
+
 ### Added
 
 - **Baccan Tune: missing notes and audio without a note.** Note detection per clip (**Detection**
@@ -65,7 +72,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 
 - Baccan Tune's analysis cache is keyed on every analysis setting (some were missing), so cached notes made with other settings are not reused.
-
+- The first-party plugin bundle `baccan-fx` is now 0.2.0 (Visualizer, Vocoder, Live Tune); `baccan-synth`
+  and `baccan-drums` are unchanged at 0.1.0.
 - The website calls 0.1.0 an early release, as the README does, instead of alpha.
 - New screenshots of the current interface in the README and on the website (and its social card),
   taken from the Scrapyard Orbit demo song by `tools/take_screenshots.py`, offscreen and silent.
